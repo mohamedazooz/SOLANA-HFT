@@ -193,6 +193,28 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         Some(StableAdapter::mainnet(slot_skew))
     };
 
+    // Registry order mirrors `router.rs` production construction.
+    let mut adapters: Vec<Arc<dyn DexAdapter>> = vec![Arc::new(dlmm.clone())];
+    if let Some(damm) = &damm {
+        adapters.push(Arc::new(damm.clone()));
+    }
+    adapters.push(Arc::new(cpmm.clone()));
+    adapters.push(Arc::new(clmm.clone()));
+    adapters.push(Arc::new(PumpFunAdapter::new(slot_skew)));
+    if let Some(damm_v1) = damm_v1 {
+        adapters.push(Arc::new(damm_v1));
+    }
+    if let Some(dlmm_pro) = dlmm_pro {
+        adapters.push(Arc::new(dlmm_pro));
+    }
+    if let Some(amm_v4) = amm_v4 {
+        adapters.push(Arc::new(amm_v4));
+    }
+    if let Some(stable) = stable {
+        adapters.push(Arc::new(stable));
+    }
+    let dex_router = Arc::new(MultiDexRouter::new(adapters)?);
+
     let targeted_mainnet_inventory = targeted_mainnet_inventory_mode(
         &cluster,
         std::env::var("SCAN_INVENTORY_MODE").ok().as_deref(),
@@ -221,6 +243,18 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             .ok_or("Mainnet DAMM v2 adapter is not configured")?;
         discover_mainnet_inventory(&rpc_urls, &dlmm, &clmm, &cpmm, damm_adapter, &flash_source)?
     };
+    // Explicit Phase-4 curated discovery + 10-point on-chain verification
+    // (`SCAN_CURATED_REFRESH=1`, default OFF). Normal runs read local
+    // inventory without waiting on Data APIs.
+    let curated_refresh_provenance = refresh_curated_inventory_if_requested(
+        &rpc_urls,
+        dex_router.as_ref(),
+        &mut pools,
+        &reserves,
+    )?;
+    if curated_refresh_only_enabled() {
+        return Ok(());
+    }
     let pools_before_entry_dedupe = pools.len();
     pools.sort_by_key(|pool| (pool.dex, pool.key));
     pools.dedup_by_key(|pool| pool.key);
@@ -273,9 +307,19 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     // Stage 0 hygiene (batched Mint Token-2022 checks + TVL/volume/fee and
     // allow/denylist filtering; Agent 1 seam in `discovery.rs`) runs before
     // graph construction and may also prune reserves from `best_reserve`.
+    let pre_hygiene_pools = if curated_markets_enabled() {
+        pools.clone()
+    } else {
+        Vec::new()
+    };
     let pre_hygiene_pool_count = pools.len();
     let (hygiene_filtered_pools, mint_hygiene_summary) =
         discovery::filter_pools_by_hygiene(pools, &mut best_reserve, &rpc_urls, &risk_config)?;
+    let curated_hygiene_dropped = if curated_markets_enabled() {
+        mint_hygiene_summary.dropped_pool_keys.clone()
+    } else {
+        Vec::new()
+    };
     pools = hygiene_filtered_pools;
     // Second hygiene pass (entry-side): merge its drops into the funnel and
     // dormant retention. Counts ADD to the discovery-internal pass — the
@@ -492,52 +536,36 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     );
 
     let discovered_route_candidate_count = candidates.len();
-
-    // Registry order mirrors `router.rs` production construction.
-    let mut adapters: Vec<Arc<dyn DexAdapter>> = vec![Arc::new(dlmm.clone())];
-    if let Some(damm) = &damm {
-        adapters.push(Arc::new(damm.clone()));
-    }
-    adapters.push(Arc::new(cpmm.clone()));
-    adapters.push(Arc::new(clmm.clone()));
-    adapters.push(Arc::new(PumpFunAdapter::new(slot_skew)));
-    if let Some(damm_v1) = damm_v1 {
-        adapters.push(Arc::new(damm_v1));
-    }
-    if let Some(dlmm_pro) = dlmm_pro {
-        adapters.push(Arc::new(dlmm_pro));
-    }
-    if let Some(amm_v4) = amm_v4 {
-        adapters.push(Arc::new(amm_v4));
-    }
-    if let Some(stable) = stable {
-        adapters.push(Arc::new(stable));
-    }
-    let dex_router = Arc::new(MultiDexRouter::new(adapters)?);
     // Every discovered candidate is eligible for exact evaluation. There is
     // no route-level exact-quote quota: the candidate-universe cap above is
     // the only total bound. Startup quotes and subsequent refreshes use the
     // same evaluate_candidate implementation.
     prioritize_candidates_with_reserves(&mut candidates, &strategy_reserves);
     candidates.truncate(max_route_candidates);
+    let pre_spot_candidates = if curated_markets_enabled() {
+        candidates.clone()
+    } else {
+        Vec::new()
+    };
     // Integer U256 spot pre-screener: batch-hydrate candidate pools and prune
     // negative-spread cycles before WS subscriptions and exact-quote
     // queueing. `Pass` routes are ordered first, `Unknown` routes fail open
     // to exact quoting (preserving their relative priority), and only
     // `RejectNegativeSpread` routes are dropped here.
-    let (mut spot_table, spot_summary) = spot_filter::PoolSpotTable::hydrate_and_screen(
-        &rpc_urls,
-        &pools,
-        &mut candidates,
-        &strategy_reserves,
-        &dex_router,
-        &dlmm,
-        &clmm,
-        &cpmm,
-        slot_skew,
-        spot_filter::configured_prefilter_max_pools(),
-        spot_filter::configured_prefilter_tolerance_bps(),
-    );
+    let (mut spot_table, spot_summary, spot_rejected_candidates) =
+        spot_filter::PoolSpotTable::hydrate_and_screen_with_rejected(
+            &rpc_urls,
+            &pools,
+            &mut candidates,
+            &strategy_reserves,
+            &dex_router,
+            &dlmm,
+            &clmm,
+            &cpmm,
+            slot_skew,
+            spot_filter::configured_prefilter_max_pools(),
+            spot_filter::configured_prefilter_tolerance_bps(),
+        );
     eprintln!(
         "Spot pre-screener: unique_pools_considered={}, hydrated_pools={}, routes_total={}, pass={}, reject={}, unknown={}, elapsed_us={}",
         spot_summary.unique_pools_considered,
@@ -1244,6 +1272,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             .as_deref(),
     ));
     let mut candidate_lifecycle = CandidateLifecycle::new();
+    let mut harvest_accounting = HarvestLifecycleAccounting::default();
     for route_index in 0..candidates.len() {
         candidate_lifecycle.note_discovered(route_index);
     }
@@ -1263,6 +1292,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let mut quote_queue_full_events = 0usize;
     let mut quote_inflight_stalled_recovered = 0usize;
     let mut scheduler_dedup_inflight_skips = 0usize;
+    let mut curated_queued_routes: HashSet<usize> = HashSet::new();
+    let mut curated_dispatched_routes: HashSet<usize> = HashSet::new();
+    let mut curated_snapshots_completed_routes: HashSet<usize> = HashSet::new();
     let mut last_health_log = Instant::now();
     let provider_quotas: Vec<Value> = ws_urls
         .iter()
@@ -1361,7 +1393,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 in_flight_since.remove(&route_index);
                 in_flight_routes.remove(&route_index);
                 if let Some(candidate) = candidates.get(route_index) {
-                    quote_scheduler.note_dispatch_abandoned(DexFamily::of(candidate));
+                    quote_scheduler.note_dispatch_abandoned(
+                        DexFamily::of(candidate),
+                        MarketPairKey::of(candidate),
+                    );
                 }
                 dirty_routes.insert(route_index);
                 dirty_since.entry(route_index).or_insert_with(Instant::now);
@@ -2607,8 +2642,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         // Harvest completed quotes without blocking the event loop. Account
         // updates may invalidate an in-flight result; such results are dropped
         // and the route remains dirty for a fresh coherent snapshot.
+        let harvest_started_at = Instant::now();
+        let mut harvested_any = false;
         let mut evaluated_batch = Vec::new();
         while let Ok(result) = quote_workers.try_result() {
+            harvested_any = true;
             in_flight_routes.remove(&result.route_index);
             in_flight_since.remove(&result.route_index);
             if quote_queue_wait_samples_us.len() >= 4_096 {
@@ -2619,9 +2657,23 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 quote_scheduler_wait_samples_us.drain(..2_048);
             }
             quote_scheduler_wait_samples_us.push(result.scheduler_wait_us);
+            if result
+                .evaluation
+                .get("quote_slot")
+                .and_then(Value::as_u64)
+                .is_some()
+                && result
+                    .evaluation
+                    .get("all_quote_accounts_same_slot")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+            {
+                curated_snapshots_completed_routes.insert(result.route_index);
+            }
             if let Some(candidate) = candidates.get(result.route_index) {
                 quote_scheduler.record_completion_classified(
                     DexFamily::of(candidate),
+                    MarketPairKey::of(candidate),
                     result.duration_us,
                     result.queue_wait_us,
                     result.fast_reject,
@@ -2659,6 +2711,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     result.route_index,
                     lifecycle_phase_for_evaluation(&result.evaluation),
                 );
+                harvest_accounting.note_harvested_accepted(
+                    result.route_index,
+                    result.revision,
+                    &result.evaluation,
+                );
                 // Retention: pools in any positive-net accepted route are
                 // previously-profitable (survives later invalidation).
                 if result
@@ -2677,6 +2734,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 evaluated_batch.push((result.route_index, result.evaluation, result.duration_us));
             } else {
                 stale_quote_results = stale_quote_results.saturating_add(1);
+                harvest_accounting.note_harvested_stale(result.route_index, result.revision);
                 let latest_update_slot = route_latest_update_slots
                     .get(result.route_index)
                     .copied()
@@ -2900,6 +2958,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             exact_evaluations[route_index] = evaluation;
             exact_route_reevaluations += 1;
         }
+        if harvested_any {
+            record_stage_sample("harvest_cpu", harvest_started_at.elapsed());
+        }
 
         // Submit new quotes without waiting. The queue and worker count are
         // bounded; in-flight routes cannot be submitted twice.
@@ -3065,6 +3126,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     Instant::now(),
                 ) {
                     EnqueueOutcome::Queued | EnqueueOutcome::Coalesced => {
+                        curated_queued_routes.insert(route_index);
                         candidate_lifecycle.note_queued(route_index);
                     }
                     EnqueueOutcome::Full => {
@@ -3101,6 +3163,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     PopOutcome::Empty => break,
                     PopOutcome::Expired { route_index } => {
                         candidate_lifecycle.note_phase(route_index, CandidatePhase::QueueExpired);
+                        harvest_accounting.note_queue_expired();
                         if accepting_live_work {
                             dirty_routes.insert(route_index);
                             dirty_since.entry(route_index).or_insert_with(Instant::now);
@@ -3119,12 +3182,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     }
                     PopOutcome::Dispatched(mut dispatch) => {
                         let route_index = dispatch.task.route_index;
+                        let dispatch_revision = dispatch.task.revision;
                         dispatch.task.submitted_at = Instant::now();
                         // Clone for submission so a Full channel can return
                         // the original dispatch to the scheduler untouched.
                         let submission = dispatch.task.clone();
                         match quote_workers.try_submit(submission) {
                             Ok(()) => {
+                                harvest_accounting.note_dispatched(route_index, dispatch_revision);
                                 let was_awaiting_exact_quote = exact_evaluations
                                     .get(route_index)
                                     .and_then(|value| value.get("status"))
@@ -3132,6 +3197,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                     == Some("awaiting_exact_quote");
                                 in_flight_routes.insert(route_index);
                                 in_flight_since.insert(route_index, Instant::now());
+                                curated_dispatched_routes.insert(route_index);
                                 if accepting_live_work {
                                     stale_quote_routes.remove(&route_index);
                                 }
@@ -3780,6 +3846,64 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     );
     // Phase B: per-stage snapshot latency (RPC vs CPU stages labelled).
     put!("stage_latency", stage_latency_summary());
+    let rpc_summary_json = rpc_concurrency_and_dedup_summary();
+    put!("rpc_singleflight_and_concurrency", rpc_summary_json.clone());
+    let harvest_summary_json = harvest_accounting.summary(
+        quote_workers.jobs_started(),
+        quote_workers.jobs_completed(),
+        quote_workers.stale_cancellations(),
+        candidate_lifecycle.invariant_holds(),
+    );
+    put!("harvest_accounting", harvest_summary_json);
+    let total_rpc_batches = rpc_summary_json
+        .get("key_coalescing")
+        .and_then(|kc| kc.get("batch_requests"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let unique_keys_requested = rpc_summary_json
+        .get("key_coalescing")
+        .and_then(|kc| kc.get("unique_account_keys_requested"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let account_level_requests = rpc_summary_json
+        .get("key_coalescing")
+        .and_then(|kc| kc.get("account_level_requests"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total_provider_requests: u64 = rpc_summary_json
+        .get("per_provider")
+        .and_then(Value::as_object)
+        .map(|map| {
+            map.values()
+                .filter_map(|v| v.get("requests_issued").and_then(Value::as_u64))
+                .sum()
+        })
+        .unwrap_or(0);
+    let accepted_evals = harvest_accounting.accepted.max(1);
+    let completed_exact = harvest_accounting.exact_quote_completed.max(1);
+    put!(
+        "rpc_efficiency",
+        serde_json::json!({
+            "total_provider_requests": total_provider_requests,
+            "coalescer_batch_requests": total_rpc_batches,
+            "unique_account_keys_requested": unique_keys_requested,
+            "account_level_requests": account_level_requests,
+            "accepted_evaluations": harvest_accounting.accepted,
+            "exact_quote_completed": harvest_accounting.exact_quote_completed,
+            "rpc_requests_per_accepted_eval_x100": total_provider_requests.saturating_mul(100) / accepted_evals,
+            "rpc_requests_per_exact_quote_x100": total_provider_requests.saturating_mul(100) / completed_exact,
+            "unique_account_fetches_per_accepted_eval_x100": unique_keys_requested.saturating_mul(100) / accepted_evals,
+            "unique_account_fetches_per_exact_quote_x100": unique_keys_requested.saturating_mul(100) / completed_exact,
+        })
+    );
+    put!(
+        "worker_utilization",
+        serde_json::json!({
+            "workers": parallel_reeval_workers,
+            "busy_ms": quote_workers.worker_busy_ms(),
+            "utilization_permille": quote_workers.worker_utilization_permille(),
+        })
+    );
     // Phase A: controlled fault-injection record (present only when armed).
     if let Some(cfg) = fault_config {
         put!(
@@ -3862,8 +3986,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "ws_head_slot": ws_head_slot
         })
     );
-    // F-03 per-market funnel (explicit state per curated market; emitted
-    // only in curated mode so default reports are unchanged).
+    // F-03 / Phase-4 12-metric per-market funnel (explicit state per curated
+    // market; emitted only in curated mode so default reports are unchanged).
     if curated_markets_enabled() {
         let curated_ws_confirmed = !feeds.is_empty()
             && feeds
@@ -3876,16 +4000,28 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let funnels = build_market_funnels(
-            &pools,
-            &candidates,
-            &exact_evaluations,
-            &subscribed_keys,
-            &observed_snapshot,
-            curated_ws_confirmed,
-        );
+        let funnels = build_market_funnels_v2(&CuratedFunnelInputs {
+            pre_hygiene_pools: &pre_hygiene_pools,
+            hygiene_dropped: &curated_hygiene_dropped,
+            eligible_pools: &pools,
+            pre_spot_candidates: &pre_spot_candidates,
+            spot_rejected_candidates: &spot_rejected_candidates,
+            candidates: &candidates,
+            evaluations: &exact_evaluations,
+            queued_routes: &curated_queued_routes,
+            dispatched_routes: &curated_dispatched_routes,
+            snapshots_completed_routes: &curated_snapshots_completed_routes,
+            subscribed_keys: &subscribed_keys,
+            observed_keys: &observed_snapshot,
+            ws_confirmed: curated_ws_confirmed,
+            provenance: curated_refresh_provenance.as_deref(),
+        });
         put!("curated_market_funnel", funnels);
     }
+    put!(
+        "stage0_mint_hygiene",
+        mint_hygiene_summary.as_json(schedulable_route_count)
+    );
     put!(
         "route_quote_scheduling",
         serde_json::json!({
@@ -4188,6 +4324,64 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     );
     // Phase B: per-stage snapshot latency (RPC vs CPU stages labelled).
     put!("stage_latency", stage_latency_summary());
+    let rpc_summary_json = rpc_concurrency_and_dedup_summary();
+    put!("rpc_singleflight_and_concurrency", rpc_summary_json.clone());
+    let harvest_summary_json = harvest_accounting.summary(
+        quote_workers.jobs_started(),
+        quote_workers.jobs_completed(),
+        quote_workers.stale_cancellations(),
+        candidate_lifecycle.invariant_holds(),
+    );
+    put!("harvest_accounting", harvest_summary_json);
+    let total_rpc_batches = rpc_summary_json
+        .get("key_coalescing")
+        .and_then(|kc| kc.get("batch_requests"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let unique_keys_requested = rpc_summary_json
+        .get("key_coalescing")
+        .and_then(|kc| kc.get("unique_account_keys_requested"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let account_level_requests = rpc_summary_json
+        .get("key_coalescing")
+        .and_then(|kc| kc.get("account_level_requests"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total_provider_requests: u64 = rpc_summary_json
+        .get("per_provider")
+        .and_then(Value::as_object)
+        .map(|map| {
+            map.values()
+                .filter_map(|v| v.get("requests_issued").and_then(Value::as_u64))
+                .sum()
+        })
+        .unwrap_or(0);
+    let accepted_evals = harvest_accounting.accepted.max(1);
+    let completed_exact = harvest_accounting.exact_quote_completed.max(1);
+    put!(
+        "rpc_efficiency",
+        serde_json::json!({
+            "total_provider_requests": total_provider_requests,
+            "coalescer_batch_requests": total_rpc_batches,
+            "unique_account_keys_requested": unique_keys_requested,
+            "account_level_requests": account_level_requests,
+            "accepted_evaluations": harvest_accounting.accepted,
+            "exact_quote_completed": harvest_accounting.exact_quote_completed,
+            "rpc_requests_per_accepted_eval_x100": total_provider_requests.saturating_mul(100) / accepted_evals,
+            "rpc_requests_per_exact_quote_x100": total_provider_requests.saturating_mul(100) / completed_exact,
+            "unique_account_fetches_per_accepted_eval_x100": unique_keys_requested.saturating_mul(100) / accepted_evals,
+            "unique_account_fetches_per_exact_quote_x100": unique_keys_requested.saturating_mul(100) / completed_exact,
+        })
+    );
+    put!(
+        "worker_utilization",
+        serde_json::json!({
+            "workers": parallel_reeval_workers,
+            "busy_ms": quote_workers.worker_busy_ms(),
+            "utilization_permille": quote_workers.worker_utilization_permille(),
+        })
+    );
     // Phase A: controlled fault-injection record (present only when armed).
     if let Some(cfg) = fault_config {
         put!(
@@ -4273,6 +4467,43 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         })
         .collect::<Vec<_>>();
     put!("exact_quote_evaluations", redacted_evaluations);
+    if std::env::var("SCAN_FEE_DIAGNOSTIC_PROBE").is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    }) {
+        let mut probe_sets: Vec<Vec<Pubkey>> = Vec::new();
+        let mut seen_sets: HashSet<Vec<Pubkey>> = HashSet::new();
+        for cand in &candidates {
+            let mut keys = Vec::new();
+            for hop in &cand.route_hops {
+                keys.push(hop.pool);
+                if let Some((vx, vy)) = pool_vaults_by_key.get(&hop.pool) {
+                    if *vx != Pubkey::default() {
+                        keys.push(*vx);
+                    }
+                    if *vy != Pubkey::default() {
+                        keys.push(*vy);
+                    }
+                }
+            }
+            keys.push(cand.flash_reserve);
+            keys.push(cand.loan_mint);
+            keys.sort_unstable();
+            keys.dedup();
+            if seen_sets.insert(keys.clone()) {
+                probe_sets.push(keys);
+                if probe_sets.len() >= 5 {
+                    break;
+                }
+            }
+        }
+        put!(
+            "fee_diagnostic_probe",
+            crate::scanner::pricing::run_fee_diagnostic_probe(&rpc_urls, &probe_sets)
+        );
+    }
     put!("positive_candidate_count", positive_candidate_count);
     put!(
         "positive_selected_route_identity_count",

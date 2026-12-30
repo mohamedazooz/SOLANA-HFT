@@ -293,7 +293,9 @@ use candidates::{
 #[cfg(test)]
 use candidates::{build_candidates_bounded, prioritize_candidates, route_kind};
 use curated::{
-    build_market_funnels, curated_markets_enabled, curated_pair_pools, priority_market_pool_keys,
+    build_market_funnels_v2, curated_markets_enabled, curated_pair_pools,
+    curated_refresh_only_enabled, priority_market_pool_keys,
+    refresh_curated_inventory_if_requested, CuratedFunnelInputs,
 };
 #[cfg(test)]
 use discovery::take_dirty_budget;
@@ -323,7 +325,8 @@ use simulation::{
 use smoke::run_devnet_smoke;
 use snapshot::{
     ensure_pool_unchanged, fetch_snapshot_view, live_or_rpc_snapshot_view, merge_discovered_keys,
-    recover_account_store_watermark, stage_latency_summary, warm_snapshot_providers,
+    record_stage_sample, recover_account_store_watermark, rpc_concurrency_and_dedup_summary,
+    stage_latency_summary, warm_snapshot_providers,
 };
 
 #[cfg(test)]

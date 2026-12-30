@@ -638,6 +638,7 @@ fn evaluate_candidate_inner(
     monitored_keys: &mut HashSet<Pubkey>,
     used_account_digests: &mut Vec<UsedAccountDigest>,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
+    let inner_started_at = Instant::now();
     validate_candidate_route(candidate)?;
     let mut base_keys = vec![
         candidate.flash_reserve,
@@ -1005,7 +1006,7 @@ fn evaluate_candidate_inner(
         keys
     };
     let external_costs_started_at = Instant::now();
-    let cost_quote = external_costs(
+    let mut cost_quote = external_costs(
         urls,
         dex,
         flash,
@@ -1017,13 +1018,13 @@ fn evaluate_candidate_inner(
     )?;
     let external_costs_elapsed_us =
         u64::try_from(external_costs_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
-    let min_required_profit_raw = super::pricing::configured_minimum_profit_raw(
+    let mut min_required_profit_raw = super::pricing::configured_minimum_profit_raw(
         candidate.loan_mint,
         cost_quote.costs.raw_per_lamport,
     )?;
-    let max_notional_raw =
+    let mut max_notional_raw =
         super::pricing::configured_max_notional_raw(cost_quote.costs.raw_per_lamport)?;
-    let max_loan_amount = reserve_available.min(max_notional_raw);
+    let mut max_loan_amount = reserve_available.min(max_notional_raw);
     if min_loan_amount > max_loan_amount {
         return Err(format!(
             "minimum loan amount {min_loan_amount} exceeds effective normalized notional / reserve cap {max_loan_amount}"
@@ -1042,77 +1043,114 @@ fn evaluate_candidate_inner(
         .route_hops
         .len()
         .clamp(2, arb_strategy::graph::MAX_ROUTE_HOPS);
-    let tip_bps = cost_quote.jito_tip_profit_bps;
-    let fixed_tip_lamports = modeled_costs.tip_lamports;
     let route = arb_strategy::graph::MultiHopRoute {
         flash_reserve: candidate.flash_reserve,
         loan_mint: candidate.loan_mint,
         hops: candidate.route_hops.clone(),
     };
-    let convergence = arb_strategy::graph::converge_multi_hop_tip_with_sizing_scored_and_impact_limit(
-        &route,
-        flash,
-        dex,
-        &view,
-        SizingBounds {
-            min_loan_amount,
-            max_loan_amount,
-        },
-        max_loan_size_evaluations,
-        &mut modeled_costs,
-        |gross_profit_raw| match tip_bps {
-            Some(bps) => resolve_dynamic_tip(gross_profit_raw, bps, &cost_quote)
-                .map_err(|error| arb_errors::ArbError::Optimizer(error.to_string())),
-            None => Ok(fixed_tip_lamports),
-        },
-        4,
-        Some(max_price_impact_limit_bps),
-        |plan, modeled_tip_lamports| {
-            let candidate_price_impacts = plan
-                .legs
-                .iter()
-                .map(|leg| leg.price_impact_bps)
-                .collect::<Vec<_>>();
-            // Price impact is a sizing constraint, not a post-selection
-            // filter. The scorer marks unsafe sizes below every profitable
-            // candidate, allowing a smaller in-cap principal to win.
-            score_with_price_impact_guard(
-                &candidate_price_impacts,
-                plan.route.hops.len(),
-                max_price_impact_limit_bps,
-                || {
-                    score_multi_hop_after_candidate_tip(
-                        plan,
-                        modeled_tip_lamports,
-                        &candidate.loan_mint,
-                        tip_bps,
-                        fixed_tip_lamports,
-                        &cost_quote,
-                    )
-                },
-            )
-        },
-    )
-    .map_err(|error| -> Box<dyn Error> {
-        format!(
-            "{error}; bounded exact multi-hop sizing failed closed; priority_fee_source={} priority_fee_samples={} priority_fee_percentile_bps={} jito_tip_source={} jito_tip_profit_bps={:?} valuation_source={} valuation_fallback_reason={:?} costs_incomplete_reasons={:?} base_network_fee_lamports={} priority_fee_lamports={} configured_jito_tip_lamports={} external_cost_total_lamports={}",
-            cost_quote.priority_fee_source,
-            cost_quote.priority_fee_sample_count,
-            cost_quote.priority_fee_percentile_bps,
-            cost_quote.jito_tip_source,
-            cost_quote.jito_tip_profit_bps,
-            cost_quote.valuation_source,
-            cost_quote.valuation_fallback_reason,
-            cost_quote.incomplete_reasons(),
-            cost_quote.costs.network_fee_lamports,
-            cost_quote.costs.priority_fee_lamports,
-            cost_quote.costs.tip_lamports,
-            cost_quote.costs.total_lamports().unwrap_or(u64::MAX)
+    let run_sizing = |active_cost_quote: &super::pricing::ExternalCostQuote,
+                      active_modeled_costs: &mut ExternalCosts,
+                      upper_loan: u64|
+     -> Result<arb_strategy::graph::MultiHopTipConvergence, Box<dyn Error>> {
+        let tip_bps = active_cost_quote.jito_tip_profit_bps;
+        let fixed_tip_lamports = active_modeled_costs.tip_lamports;
+        arb_strategy::graph::converge_multi_hop_tip_with_sizing_scored_and_impact_limit(
+            &route,
+            flash,
+            dex,
+            &view,
+            SizingBounds {
+                min_loan_amount,
+                max_loan_amount: upper_loan,
+            },
+            max_loan_size_evaluations,
+            active_modeled_costs,
+            |gross_profit_raw| match tip_bps {
+                Some(bps) => resolve_dynamic_tip(gross_profit_raw, bps, active_cost_quote)
+                    .map_err(|error| arb_errors::ArbError::Optimizer(error.to_string())),
+                None => Ok(fixed_tip_lamports),
+            },
+            4,
+            Some(max_price_impact_limit_bps),
+            |plan, modeled_tip_lamports| {
+                let candidate_price_impacts = plan
+                    .legs
+                    .iter()
+                    .map(|leg| leg.price_impact_bps)
+                    .collect::<Vec<_>>();
+                score_with_price_impact_guard(
+                    &candidate_price_impacts,
+                    plan.route.hops.len(),
+                    max_price_impact_limit_bps,
+                    || {
+                        score_multi_hop_after_candidate_tip(
+                            plan,
+                            modeled_tip_lamports,
+                            &candidate.loan_mint,
+                            tip_bps,
+                            fixed_tip_lamports,
+                            active_cost_quote,
+                        )
+                    },
+                )
+            },
         )
-        .into()
-    })?;
+        .map_err(|error| -> Box<dyn Error> {
+            format!(
+                "{error}; bounded exact multi-hop sizing failed closed; priority_fee_source={} priority_fee_samples={} priority_fee_percentile_bps={} jito_tip_source={} jito_tip_profit_bps={:?} valuation_source={} valuation_fallback_reason={:?} costs_incomplete_reasons={:?} base_network_fee_lamports={} priority_fee_lamports={} configured_jito_tip_lamports={} external_cost_total_lamports={}",
+                active_cost_quote.priority_fee_source,
+                active_cost_quote.priority_fee_sample_count,
+                active_cost_quote.priority_fee_percentile_bps,
+                active_cost_quote.jito_tip_source,
+                active_cost_quote.jito_tip_profit_bps,
+                active_cost_quote.valuation_source,
+                active_cost_quote.valuation_fallback_reason,
+                active_cost_quote.incomplete_reasons(),
+                active_cost_quote.costs.network_fee_lamports,
+                active_cost_quote.costs.priority_fee_lamports,
+                active_cost_quote.costs.tip_lamports,
+                active_cost_quote.costs.total_lamports().unwrap_or(u64::MAX)
+            )
+            .into()
+        })
+    };
+
+    let mut convergence = run_sizing(&cost_quote, &mut modeled_costs, max_loan_amount)?;
+
+    // Scope Lock #2 (Conditional Sync Priority Fee): only if the exact quote is
+    // gross-positive AND priority fee lacked a fresh market observation, fetch
+    // bounded <=400ms live priority fee once, rebuild ONE immutable FeeSnapshot,
+    // and recompute net sizing using that unified immutable snapshot.
+    if convergence.plan.gross_profit_raw > 0
+        && !cost_quote.costs_complete
+        && cost_quote
+            .priority_fee_status
+            .eligible_for_conditional_sync()
+    {
+        if let Ok(refreshed) = super::pricing::sync_refresh_external_costs_on_gross_positive(
+            urls,
+            &route_pool_keys,
+            &cost_quote,
+        ) {
+            if refreshed.priority_fee_status.is_fresh_market_observation() {
+                cost_quote = refreshed;
+                min_required_profit_raw = super::pricing::configured_minimum_profit_raw(
+                    candidate.loan_mint,
+                    cost_quote.costs.raw_per_lamport,
+                )?;
+                max_notional_raw =
+                    super::pricing::configured_max_notional_raw(cost_quote.costs.raw_per_lamport)?;
+                max_loan_amount = reserve_available.min(max_notional_raw);
+                modeled_costs = cost_quote.costs;
+                if min_loan_amount <= max_loan_amount {
+                    convergence = run_sizing(&cost_quote, &mut modeled_costs, max_loan_amount)?;
+                }
+            }
+        }
+    }
     let route_quote_count = convergence.plan.legs.len();
     let elapsed_ns = u64::try_from(optimizer_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    super::snapshot::record_stage_sample("quote_execution_cpu", Duration::from_nanos(elapsed_ns));
     let bounded = BoundedExactSizingReport {
         plan: convergence.plan,
         candidates_evaluated: convergence.candidates_evaluated,
@@ -1537,9 +1575,26 @@ fn evaluate_candidate_inner(
         "signature_count": final_fee_snapshot.signature_count,
         "compute_unit_limit": final_fee_snapshot.compute_unit_limit,
         "priority_fee_source": final_fee_snapshot.priority_fee_source,
+        "priority_fee_status": cost_quote.priority_fee_status.as_str(),
+        "priority_fee_provider": cost_quote.priority_fee_provider,
+        "priority_fee_observation_timestamp_ms": cost_quote.priority_fee_observation_timestamp_ms,
+        "priority_fee_observation_slot": cost_quote.priority_fee_observation_slot,
+        "priority_fee_sample_age_ms": cost_quote.priority_fee_sample_age_ms,
+        "priority_fee_raw_cu_price_micro_lamports": cost_quote.priority_fee_raw_cu_price_micro_lamports,
+        "priority_fee_budget_capped": cost_quote.priority_fee_budget_capped,
         "jito_tip_source": final_fee_snapshot.jito_tip_source,
+        "jito_tip_status": cost_quote.jito_tip_status,
+        "jito_tip_applicable": cost_quote.jito_tip_applicable,
         "observation_timestamp_ms": final_fee_snapshot.observation_timestamp_ms,
+        "observation_slot": view.clock.slot.0,
         "bundle_enabled": final_fee_snapshot.bundle_enabled,
+        "kamino_flash_loan_fee_source": flash_loan_fee_source,
+        "kamino_flash_loan_fee_floor_applied": reserve_flash_loan_fee_sf < minimum_flash_loan_fee_sf,
+        "kamino_reserve_flash_loan_fee_sf": reserve_flash_loan_fee_sf,
+        "kamino_minimum_flash_loan_fee_sf": minimum_flash_loan_fee_sf,
+        "ata_rent_deducted_from_route_profit": false,
+        "costs_complete": costs_complete,
+        "costs_incomplete_reasons": cost_quote.incomplete_reasons(),
         "fallback_flags": {
             "priority_fallback": final_fee_snapshot.fallback_flags.priority_fallback,
             "priority_stale": final_fee_snapshot.fallback_flags.priority_stale,
@@ -2104,6 +2159,14 @@ fn evaluate_candidate_inner(
         })
     );
 
+    let network_wait_us = bootstrap_snapshot_elapsed_us
+        .saturating_add(discovery_snapshot_elapsed_us)
+        .saturating_add(final_snapshot_elapsed_us)
+        .saturating_add(external_costs_elapsed_us);
+    let route_eval_cpu = inner_started_at
+        .elapsed()
+        .saturating_sub(Duration::from_micros(network_wait_us));
+    super::snapshot::record_stage_sample("multi_hop_route_eval_cpu", route_eval_cpu);
     Ok(Value::Object(report))
 }
 
@@ -2583,11 +2646,20 @@ mod evaluation_helper_tests {
             tip_configured: true,
             conversion_complete: true,
             priority_fee_source: "test".to_string(),
+            priority_fee_status: super::pricing::PriorityFeeStatus::LiveObserved,
+            priority_fee_provider: Some("test-provider".to_string()),
+            priority_fee_observation_timestamp_ms: Some(0),
+            priority_fee_observation_slot: Some(100),
+            priority_fee_sample_age_ms: Some(0),
+            priority_fee_raw_cu_price_micro_lamports: Some(1_000),
+            priority_fee_budget_capped: false,
             priority_fee_sample_count: 1,
             priority_fee_percentile_bps: 7_500,
             priority_fee_basis: "flat_fallback",
             fee_snapshot: super::pricing::test_fee_snapshot(1_000, 0),
             jito_tip_source: "jito-dynamic-profit-share",
+            jito_tip_status: "configured_dynamic",
+            jito_tip_applicable: true,
             jito_tip_profit_bps: Some(5_000),
             max_tip_lamports,
             min_jito_tip_lamports,

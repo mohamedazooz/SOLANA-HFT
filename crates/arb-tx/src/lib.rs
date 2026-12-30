@@ -2862,4 +2862,297 @@ mod tests {
         assert!(!ix.accounts[0].is_writable);
         assert!(!ix.accounts[0].is_signer);
     }
+
+    #[test]
+    fn offline_multi_hop_v1_composition_orders_instructions_validates_metas_and_seals_v1() {
+        struct MockFlash {
+            program: Pubkey,
+        }
+        impl FlashLoanSource for MockFlash {
+            fn program_id(&self) -> Pubkey {
+                self.program
+            }
+            fn flash_loan_terms(
+                &self,
+                _reserve: &Pubkey,
+                _view: &SnapshotView,
+                amount: u64,
+            ) -> ArbResult<FlashLoanTerms> {
+                Ok(FlashLoanTerms {
+                    principal: amount,
+                    repay_amount: amount,
+                    origination_fee: 0,
+                    mint: Pubkey::default(),
+                    required_accounts: vec![],
+                    provenance: QuoteProvenance {
+                        slot: arb_types::Slot(1),
+                        provider: arb_types::ProviderId::new("test"),
+                        account_digests: vec![],
+                        computed_at_ns: arb_types::UnixTimestampNs(0),
+                    },
+                })
+            }
+            fn build_flash_instructions(
+                &self,
+                reserve: &Pubkey,
+                _view: &SnapshotView,
+                _terms: &FlashLoanTerms,
+                user: &Pubkey,
+                user_dest: &Pubkey,
+                user_repay: &Pubkey,
+                borrow_ix_index: u8,
+            ) -> ArbResult<(Instruction, Instruction)> {
+                let borrow = Instruction::new_with_bytes(
+                    self.program,
+                    &[0xAA, borrow_ix_index],
+                    vec![
+                        AccountMeta::new(*user, true),
+                        AccountMeta::new(*reserve, false),
+                        AccountMeta::new(*user_dest, false),
+                    ],
+                );
+                let repay = Instruction::new_with_bytes(
+                    self.program,
+                    &[0xBB, borrow_ix_index],
+                    vec![
+                        AccountMeta::new(*user, true),
+                        AccountMeta::new(*reserve, false),
+                        AccountMeta::new(*user_repay, false),
+                    ],
+                );
+                Ok((borrow, repay))
+            }
+            fn required_accounts(
+                &self,
+                _reserve: &Pubkey,
+                _view: &SnapshotView,
+            ) -> ArbResult<Vec<Pubkey>> {
+                Ok(vec![])
+            }
+        }
+
+        struct MockDex {
+            program: Pubkey,
+        }
+        impl DexAdapter for MockDex {
+            fn program_id(&self) -> Pubkey {
+                self.program
+            }
+            fn pool_mints(&self, _pool: &Pubkey, _view: &SnapshotView) -> ArbResult<TokenPair> {
+                Err(ArbError::Protocol("unused".into()))
+            }
+            fn discover_account_keys(
+                &self,
+                _pool: &Pubkey,
+                _view: &SnapshotView,
+                _swap_for_y: SwapForY,
+            ) -> ArbResult<DiscoveredKeys> {
+                Err(ArbError::Protocol("unused".into()))
+            }
+            fn quote_exact_in(
+                &self,
+                _pool: &Pubkey,
+                _view: &SnapshotView,
+                _amount_in: u64,
+                _swap_for_y: SwapForY,
+            ) -> ArbResult<ProtocolQuote> {
+                Err(ArbError::Protocol("unused".into()))
+            }
+            fn build_swap_instruction(
+                &self,
+                pool: &Pubkey,
+                _view: &SnapshotView,
+                quote: &ProtocolQuote,
+                min_amount_out: u64,
+                user: &Pubkey,
+                token_in: &Pubkey,
+                token_out: &Pubkey,
+            ) -> ArbResult<Instruction> {
+                let mut data = vec![0xCC];
+                data.extend_from_slice(&quote.consumed_input.to_le_bytes());
+                data.extend_from_slice(&min_amount_out.to_le_bytes());
+                Ok(Instruction::new_with_bytes(
+                    self.program,
+                    &data,
+                    vec![
+                        AccountMeta::new(*user, true),
+                        AccountMeta::new(*pool, false),
+                        AccountMeta::new(*token_in, false),
+                        AccountMeta::new(*token_out, false),
+                    ],
+                ))
+            }
+        }
+
+        let user = Pubkey::new_unique();
+        let wsol = Pubkey::new_unique();
+        let usdc = Pubkey::new_unique();
+        let mid_b = Pubkey::new_unique();
+        let reserve = Pubkey::new_unique();
+        let pool_0 = Pubkey::new_unique();
+        let pool_1 = Pubkey::new_unique();
+        let pool_2 = Pubkey::new_unique();
+        let flash_prog = Pubkey::new_unique();
+        let dex_prog = Pubkey::new_unique();
+        let user_loan_ata = Pubkey::new_unique();
+        let ata_mid_0 = Pubkey::new_unique();
+        let ata_mid_1 = Pubkey::new_unique();
+
+        let prov = QuoteProvenance {
+            slot: arb_types::Slot(500),
+            provider: arb_types::ProviderId::new("offline-test"),
+            account_digests: vec![],
+            computed_at_ns: arb_types::UnixTimestampNs(0),
+        };
+        let leg = |consumed: u64, out: u64, fee_mint: Pubkey, dir: SwapForY| ProtocolQuote {
+            amount_out: out,
+            consumed_input: consumed,
+            fee: 10,
+            fee_mint,
+            protocol_fee: 0,
+            creator_fee: 0,
+            creator_fee_mint: Pubkey::default(),
+            creator_fee_on_output: false,
+            input_transfer_fee: 0,
+            output_transfer_fee: 0,
+            execution_price_x64: None,
+            spot_price_x64: None,
+            price_impact_bps: Some(1),
+            next_initialized_tick: None,
+            swap_for_y: dir,
+            end_bin: None,
+            traversed_aux_accounts: vec![],
+            required_accounts: vec![],
+            provenance: prov.clone(),
+        };
+        let legs = vec![
+            leg(1_000_000, 500_000, wsol, SwapForY::X_TO_Y),
+            leg(500_000, 250_000, usdc, SwapForY::X_TO_Y),
+            leg(250_000, 1_050_000, mid_b, SwapForY::Y_TO_X),
+        ];
+        let route = arb_strategy::graph::MultiHopRoute {
+            flash_reserve: reserve,
+            loan_mint: wsol,
+            hops: vec![
+                arb_strategy::RouteHop {
+                    pool: pool_0,
+                    direction: arb_strategy::LegDirection {
+                        swap_for_y: SwapForY::X_TO_Y,
+                        input_mint: wsol,
+                        output_mint: usdc,
+                    },
+                },
+                arb_strategy::RouteHop {
+                    pool: pool_1,
+                    direction: arb_strategy::LegDirection {
+                        swap_for_y: SwapForY::X_TO_Y,
+                        input_mint: usdc,
+                        output_mint: mid_b,
+                    },
+                },
+                arb_strategy::RouteHop {
+                    pool: pool_2,
+                    direction: arb_strategy::LegDirection {
+                        swap_for_y: SwapForY::Y_TO_X,
+                        input_mint: mid_b,
+                        output_mint: wsol,
+                    },
+                },
+            ],
+        };
+        let plan = arb_strategy::graph::MultiHopArbPlan {
+            route,
+            loan_amount: 1_000_000,
+            flash_terms: FlashLoanTerms {
+                principal: 1_000_000,
+                repay_amount: 1_000_000,
+                origination_fee: 10,
+                mint: wsol,
+                required_accounts: vec![],
+                provenance: prov.clone(),
+            },
+            legs,
+            total_repayment: 1_000_010,
+            cost_lamports: 15_000,
+            gross_profit_raw: 49_990,
+            net_profit_raw: 34_990,
+            max_price_impact_bps: Some(1),
+            total_required_accounts: 0,
+            fee_ledger: FeeLedger::new(),
+            provenance: prov,
+        };
+        let spl_token_prog = Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+        let setup_ix = create_associated_token_account(&user, &user, &usdc, &spl_token_prog);
+        let accounts = MultiHopFlashArbAccounts {
+            user,
+            user_loan_ata,
+            intermediate_atas: vec![ata_mid_0, ata_mid_1],
+            ata_setup_instructions: vec![setup_ix],
+            temporary_token_accounts: vec![],
+        };
+        let composed = compose_multi_hop_flash_arb(
+            &MockFlash {
+                program: flash_prog,
+            },
+            &MockDex { program: dex_prog },
+            &empty_view(),
+            &plan,
+            &accounts,
+            &constraints(),
+            10_000,
+            None,
+            &[500_000, 250_000, 1_050_000],
+            ComposeOptions::default(),
+        )
+        .expect("3-hop v1 composition must succeed");
+
+        // Instruction order: [ATA setup, borrow(index=1), swap0, swap1, swap2, repay].
+        assert_eq!(composed.borrow_index, 1);
+        assert_eq!(composed.instructions.len(), 6);
+        assert_eq!(composed.instructions[1].program_id, flash_prog);
+        assert_eq!(composed.instructions[1].data, vec![0xAA, 1]);
+        assert_eq!(composed.instructions[2].program_id, dex_prog);
+        assert_eq!(composed.instructions[3].program_id, dex_prog);
+        assert_eq!(composed.instructions[4].program_id, dex_prog);
+        assert_eq!(composed.instructions[5].program_id, flash_prog);
+        assert_eq!(composed.instructions[5].data, vec![0xBB, 1]);
+        // Account metas on swaps must chain user_loan_ata -> ata_mid_0 -> ata_mid_1 -> user_loan_ata.
+        assert_eq!(composed.instructions[2].accounts[2].pubkey, user_loan_ata);
+        assert_eq!(composed.instructions[2].accounts[3].pubkey, ata_mid_0);
+        assert_eq!(composed.instructions[3].accounts[2].pubkey, ata_mid_0);
+        assert_eq!(composed.instructions[3].accounts[3].pubkey, ata_mid_1);
+        assert_eq!(composed.instructions[4].accounts[2].pubkey, ata_mid_1);
+        assert_eq!(composed.instructions[4].accounts[3].pubkey, user_loan_ata);
+
+        // Seal as V1-only unsigned wire: no ComputeBudget instructions, <= 64 accounts, <= 4096 bytes.
+        let sealed = seal_message_v1(
+            &user,
+            &composed.instructions,
+            &budget(),
+            blockhash(),
+            &constraints(),
+        )
+        .expect("v1 seal must succeed");
+        assert!(sealed.size_bytes <= TX_V1_MAX_SIZE);
+        assert_eq!(sealed.unsigned_wire()[0], TX_V1_VERSION_BYTE);
+        let msg = match &sealed.message {
+            VersionedMessageV1::V1(m) => m,
+            other => panic!("must be V1, got {other:?}"),
+        };
+        assert!(msg.account_keys.len() <= TX_V1_MAX_ADDRESSES);
+        assert_eq!(
+            msg.config.priority_fee,
+            Some(budget().priority_fee_lamports)
+        );
+        assert_eq!(
+            msg.config.compute_unit_limit,
+            Some(budget().compute_unit_limit)
+        );
+        let compute_budget_prog =
+            Pubkey::from_str_const("ComputeBudget111111111111111111111111111111");
+        assert!(composed
+            .instructions
+            .iter()
+            .all(|ix| ix.program_id != compute_budget_prog));
+    }
 }

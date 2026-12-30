@@ -46,7 +46,11 @@ pub use majors::{
     SEED_POOLS,
 };
 pub use metrics::FilterMetrics;
-pub use static_gate::{evaluate_static, evaluate_static_metered, parse_mint_meta};
+pub use static_gate::{
+    classify_mint_with_policy, evaluate_static, evaluate_static_metered, parse_mint_meta,
+    transfer_hook_extra_account_meta_list_pda, validate_transfer_hook_extra_account_metas,
+    ClassifiedMintSafety, DexToken2022SupportPolicy, MintExtensionEntry, TokenExtensionSupport,
+};
 pub use types::{
     flash_fee_raw, kamino_flash_fee_ppm_from_sf60, transfer_fee_raw, CandidateRoute, CurveKind,
     KaminoReserveMeta, LegView, MintMeta, PoolLifecycle, PoolMeta, RejectReason, RouteView,

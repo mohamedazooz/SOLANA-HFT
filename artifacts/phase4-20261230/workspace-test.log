@@ -1,0 +1,2021 @@
+﻿cargo :    Compiling arb-errors v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-errors)
+At line:11 char:1
++ cargo test --workspace > artifacts/phase4-20261230/workspace-test.log ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (   Compiling ar...tes\arb-errors):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+
+   Compiling arb-protocol-interface v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-protocol-interface)
+   Compiling arb-math v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-math)
+   Compiling arb-config v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-config)
+   Compiling arb-meteora-dlmm v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-meteora-dlmm)
+   Compiling arb-provider v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-provider)
+   Compiling arb-kamino-klend v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-kamino-klend)
+   Compiling arb-damm-v2 v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-damm-v2)
+   Compiling arb-meteora-dlmm-pro v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-meteora-dlmm-pro)
+   Compiling arb-raydium-stable v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-raydium-stable)
+   Compiling arb-meteora-damm-v1 v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-meteora-damm-v1)
+   Compiling arb-strategy v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-strategy)
+   Compiling arb-ingestion v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-ingestion)
+   Compiling arb-raydium-amm-v4 v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-raydium-amm-v4)
+   Compiling arb-raydium v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-raydium)
+   Compiling arb-pump v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-pump)
+   Compiling arb-pool-filter v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-pool-filter)
+   Compiling arb-tx v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-tx)
+   Compiling arb-state v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-state)
+   Compiling arb-executor v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-executor)
+   Compiling notifier v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\apps\notifier)
+   Compiling bot v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\apps\bot)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 23s
+     Running unittests src\lib.rs (target\debug\build\arb-config/bfec6965a4200808\out\arb_config-bfec6965a4200808.exe)
+
+running 48 tests
+test default_kamino_flash_fee_tests::default_flash_loan_fee_is_zero_live_rate_only ... ok
+test tests::canary_requires_signer_and_rpc ... ok
+test tests::dbi_requires_endpoint_and_separate_nonempty_credential ... ok
+test tests::damm_config_program_id_overridable_and_unknown_fields_rejected ... ok
+test tests::dbi_secret_debug_output_is_redacted ... ok
+test tests::damm_config_defaults_to_pinned_program ... ok
+test tests::default_min_flash_loan_fee_sf_is_zero_live_rate_only ... ok
+test tests::default_price_age_matches_the_documented_shared_policy ... ok
+test tests::defaults_are_shadow_without_live_submission ... ok
+test tests::agreeing_profile_and_app_mode_are_accepted ... ok
+test tests::jito_defaults_are_canonical_mainnet ... ok
+test tests::json_canary_config_with_production_caps_is_rejected ... ok
+test tests::http_rpc_primary_and_fallbacks_require_http_schemes ... ok
+test tests::landing_prior_must_be_a_probability ... ok
+test tests::json_round_trip ... ok
+test tests::kamino_reserve_must_match_a_loop ... ok
+test tests::app_mode_canary_clamps_exposure_without_a_profile ... ok
+test tests::live_submit_flag_rejected_outside_the_live_mode_rung ... ok
+test tests::live_authorization_matrix_rejects_every_incomplete_combination ... ok
+test tests::mainnet_production_rejects_file_keypair_without_override ... ok
+test tests::mainnet_shadow_accepts_explicit_unlimited_borrow_and_loss_caps ... ok
+test tests::message_size_cap_is_hard ... ok
+test tests::meteora_quote_bin_array_count_is_bounded_by_risk_cap ... ok
+test tests::conflicting_profile_and_app_mode_are_rejected ... ok
+test tests::min_net_profit_must_fit_the_onchain_u64_output_floor ... ok
+test tests::negative_min_net_profit_is_rejected_in_all_modes ... ok
+test tests::devnet_cluster_isolates_devnet_endpoints_from_mainnet_env_vars ... ok
+test tests::normalized_notional_cap_converts_per_mint_and_fails_closed ... ok
+test tests::devnet_cluster_prefers_devnet_urls_even_when_mainnet_rpc_and_ws_are_set ... ok
+test tests::legacy_live_flags_never_grant_live_authorization ... ok
+test tests::live_authorization_ack_parsing_is_exact ... ok
+test tests::live_gate_requires_explicit_env_authorization ... ok
+test tests::min_flash_loan_fee_sf_env_override_is_honored_and_unset_is_zero ... ok
+test tests::shadow_profile_keeps_signer_without_live_submit ... ok
+test tests::load_or_default_live_json_with_conflicting_env_stays_fail_closed ... ok
+test tests::strict_env_rejects_unknown_keys_and_dump_redacts_secrets ... ok
+test tests::unknown_fields_rejected ... ok
+test tests::testnet_validation_rejects_live_signer_and_bundle_config_even_programmatically ... ok
+test tests::testnet_cluster_is_read_only_and_ignores_mainnet_endpoint_and_signer_env ... ok
+test tests::validate_rejects_out_of_range_slot_skew_micro_batch_max ... ok
+test tests::zero_caps_are_rejected_and_unlimited_must_be_explicit ... ok
+test tests::websocket_endpoints_require_a_websocket_scheme ... ok
+test tests::validate_rejects_processed_ws_commitment_on_live_modes_only ... ok
+test tests::runtime_env_overrides_drive_the_full_unlock_policy ... ok
+test tests::risk_env_overrides_cannot_widen_a_canary_run ... ok
+test tests::no_single_source_enables_live_submission_alone ... ok
+test tests::operator_env_aliases_build_distinct_rpc_and_pubsub_pools ... ok
+test tests::underscores_are_rejected_in_numeric_env_values ... ok
+
+test result: ok. 48 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+     Running tests\pins.rs (target\debug\build\arb-config/5115f957d77aa8a8\out\pins-5115f957d77aa8a8.exe)
+
+running 2 tests
+test mainnet_tip_accounts_match_base58 ... ok
+test pinned_program_ids_match_base58 ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs
+(target\debug\build\arb-damm-v2/2643ef3b81bb89f1\out\arb_damm_v2-2643ef3b81bb89f1.exe)
+
+running 53 tests
+test fees::tests::dynamic_fee_reference_fully_decays_after_decay_period ... ok
+test fees::tests::dynamic_fee_uses_ceiling_scale_to_1e9 ... ok
+test fees::tests::linear_time_scheduler_decays_and_clamps ... ok
+test fees::tests::dynamic_fee_pre_and_post_swap_reference_cycle_matches_meteora ... ok
+test fees::tests::fee_on_amount_rounds_up ... ok
+test fees::tests::flat_fee_when_scheduler_inactive ... ok
+test fees::tests::exponential_fee_fails_closed_when_q64_power_underflows ... ok
+test fees::tests::exponential_scheduler_matches_geometric_series ... ok
+test fees::tests::market_cap_scheduler_scales_with_price_move ... ok
+test fees::tests::split_rounds_protocol_down ... ok
+test fees::tests::total_numerator_caps_at_version_max ... ok
+test fees::tests::sqrt_ratio_q64_is_floor_sqrt_of_scaled_ratio ... ok
+test state::tests::decodes_sane_defaults ... ok
+test state::tests::decodes_complete_dynamic_fee_reference_state ... ok
+test state::tests::rejects_compounding_fee_outside_the_official_range ... ok
+test state::tests::live_mainnet_pool_decodes_to_published_state ... ok
+test state::tests::rejects_nonzero_compounding_fee_outside_compounding_mode ... ok
+test state::tests::rejects_unknown_enums_and_versions ... ok
+test swap_math::tests::compounding_matches_constant_product_floor ... ok
+test state::tests::rejects_price_outside_range ... ok
+test state::tests::rejects_short_and_wrong_discriminator ... ok
+test swap_math::tests::compounding_rejects_overflow_and_zero ... ok
+test swap_math::tests::concentrated_btoa_matches_constant_product_within_rounding ... ok
+test swap_math::tests::concentrated_atob_matches_constant_product_within_rounding ... ok
+test swap_math::tests::concentrated_range_violation_is_typed ... ok
+test swap_math::tests::concentrated_rejects_zero_liquidity_and_zero_input ... ok
+test swap_math::tests::max_absorbable_caps_at_u64_max ... ok
+test swap_math::tests::max_absorbable_is_direction_specific_and_matches_exact_quote_boundaries ... ok
+test tests::load_mint_accepts_pausable_unpaused_and_scaled_ui_extensions ... ok
+test tests::build_swap_instruction_emits_exact_swap2_bytes ... ok
+test tests::load_mint_allows_revoked_transfer_hook_and_rejects_active_or_malformed ... ok
+test tests::custom_program_id_is_used_for_referral_none_sentinel ... ok
+test tests::build_swap_instruction_allows_rate_limiter_pools ... ok
+test tests::load_mint_rejects_permanent_delegate_confidential_transfer_and_frozen_default_accounts ... ok
+test u256::equivalence_tests::div_rem_edge_cases_match_reference ... ok
+test u256::equivalence_tests::isqrt_zero_one_and_domain_top ... ok
+test u256::tests::div_ceil_rounds_up_only_on_remainder ... ok
+test u256::tests::div_rem_rejects_zero_divisor ... ok
+test u256::tests::high_half_is_exact_floor_shift_128 ... ok
+test u256::tests::div_rem_exact_and_with_remainder ... ok
+test u256::tests::div_rem_handles_256_bit_quotient ... ok
+test u256::equivalence_tests::isqrt_perfect_square_boundaries ... ok
+test u256::tests::isqrt_is_floor_of_true_sqrt ... ok
+test u256::tests::isqrt_matches_known_values ... ok
+test u256::tests::ordering_is_high_then_low ... ok
+test u256::tests::shifted_up_places_value_in_high_half ... ok
+test u256::tests::widening_multiply_max_operand ... ok
+test u256::tests::widening_multiply_scatters_64_bit_limbs ... ok
+test u256::tests::shr64_rejects_values_with_bits_above_192 ... ok
+test u256::tests::widening_multiply_matches_naive_small ... ok
+test u256::equivalence_tests::div_rem_pathological_regime_stays_on_reference ... ok
+test u256::equivalence_tests::isqrt_matches_reference_binary_search ... ok
+test u256::equivalence_tests::div_rem_matches_reference_bit_loop ... ok
+
+test result: ok. 53 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+
+     Running tests\fixtures.rs (target\debug\build\arb-damm-v2/92a09b4ad1b03d1b\out\fixtures-92a09b4ad1b03d1b.exe)
+
+running 14 tests
+test build_rejects_provenance_drift ... ok
+test compounding_both_token_quote_matches_hand_computation ... ok
+test compounding_fee_bps_does_not_change_trader_amount_out ... ok
+test build_swap_instruction_shape_and_encoding ... ok
+test only_b_fee_on_input_matches_hand_computation ... ok
+test compounding_b_to_a_fee_on_input_matches_hand_computation ... ok
+test concentrated_quote_matches_constant_product_within_rounding ... ok
+test depth_profile_reports_reserves_and_first_step ... ok
+test quote_rejects_noncanonical_vault_pda_before_using_balances ... ok
+test rejects_unsupported_token_2022_mints ... ok
+test real_mainnet_pool_decodes_and_quotes ... ok
+test rejects_disabled_and_pre_activation_pools ... ok
+test rejects_zero_amount_and_wrong_owner ... ok
+test transfer_fees_are_applied_on_both_legs ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\marginal_rate.rs
+(target\debug\build\arb-damm-v2/e3efbc6a7b348980\out\marginal_rate-e3efbc6a7b348980.exe)
+
+running 9 tests
+test depth_profile_none_on_invalid_bounds ... ok
+test marginal_rate_at_price_one_is_one_both_directions ... ok
+test mechanism_only_b_and_malformed ... ok
+test marginal_rate_scales_correctly_above_and_below_one ... ok
+test marginal_rate_extreme_prices_and_zero_liquidity ... ok
+test mechanism_classifies_from_pool_state ... ok
+test concentrated_range_has_one_finite_boundary_and_compounding_has_none ... ok
+test marginal_rate_reverse_consistency ... ok
+test rate_limiter_pool_quotes_flat_cliff_fee ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src\lib.rs (target\debug\build\arb-errors/9e9fd3f232494479\out\arb_errors-9e9fd3f232494479.exe)
+
+running 5 tests
+test tests::rejection_messages_are_explicit ... ok
+test tests::risk_rejection_typed_mapping_is_total ... ok
+test tests::snapshot_rejection_converts ... ok
+test tests::price_impact_or_sizing_with_stale_priority_fee_metadata_is_not_misclassified_as_stale_snapshot ... ok
+test tests::canonical_classifier_covers_unified_stages ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs
+(target\debug\build\arb-executor/4d95764de0b889b7\out\arb_executor-4d95764de0b889b7.exe)
+
+running 92 tests
+test engine::cycle::tests::bench_shadow_run_once ... ignored, benchmark: run with --ignored; measures hot-path latency percentiles
+test engine::cycle::tests::kill_switch_blocks_the_two_pool_cycle ... ok
+test engine::cycle::tests::canary_cycle_submits_after_simulation ... ok
+test engine::cycle::tests::fixed_cu_mode_simulates_once_and_stale_oracle_rejects ... ok
+test engine::cycle::tests::discovery_round_budget_enforces_minimum_and_upper_bound ... ok
+test engine::cycle::tests::bundle_keys_excludes_slot_inconsistent_optional_keys ... ok
+test engine::cycle::tests::canary_cycle_rejects_unverified_adapter_via_multi_dex_router_while_shadow_allows ... ok
+test engine::cycle::tests::missing_pool_state_rejects_before_sizing ... ok
+test engine::discovery::discovery_tests::multiple_discovery_rounds_converge_and_include_revealed_account ... ok
+test engine::discovery::discovery_tests::non_converging_discovery_is_rejected ... ok
+test engine::discovery::discovery_tests::missing_optional_account_is_tolerated ... ok
+test engine::discovery::discovery_tests::missing_required_account_rejects ... ok
+test engine::cycle::tests::shadow_cycle_stays_simulation_only ... ok
+test engine::final_output_floor_tests::final_swap_floor_checks_negative_threshold_and_overflow ... ok
+test engine::cycle::tests::measured_cu_preflight_uses_final_fee_instead_of_ceiling_fee ... ok
+test engine::final_output_floor_tests::final_swap_floor_covers_repayment_costs_and_minimum_net_profit ... ok
+test engine::discovery::discovery_tests::slot_inconsistency_is_rejected ... ok
+test engine::discovery::discovery_tests::stale_snapshot_is_rejected ... ok
+test engine::final_output_floor_tests::final_swap_floor_rejects_inconsistent_profit_ledger ... ok
+test engine::reserve_sizing_bounds_tests::loan_size_is_bounded_only_by_live_reserve_liquidity ... ok
+test engine::reserve_sizing_bounds_tests::unknown_or_insufficient_reserve_liquidity_fails_closed ... ok
+test engine::cycle::tests::measured_cu_reprice_revokes_funnel_verdict_when_net_drops_below_floor ... ok
+test funnel::tests::revoke_execution_eligible_decrements_and_saturates ... ok
+test engine::multihop::tests::select_best_multi_hop_route_prefilter_rejects_losing_3hop_before_sizing ... ok
+test landing::tests::all_schemes_handle_zero_boundaries_and_u64_max_without_overflow ... ok
+test engine::seal::tests::cu_cache_key_distinguishes_route_shape_and_aux_count ... ok
+test engine::seal::tests::cu_estimate_cache_evicts_lru_when_bounded ... ok
+test landing::tests::alpha_one_hundred_percent_tracks_last_outcome ... ok
+test engine::cycle::tests::cu_cache_hit_skips_duplicate_exploratory_probe_simulation ... ok
+test landing::tests::ewma_moves_toward_observations ... ok
+test landing::tests::fee_bucket_falls_back_to_global ... ok
+test landing::tests::import_rejects_mixing_legacy_and_v2_without_migration_and_migration_preserves_global ... ok
+test landing::tests::sparse_buckets_fall_back_without_empty_bucket_bias_and_are_deterministic ... ok
+test landing::tests::bucket_diagnostics_report_ranges_and_warmth ... ok
+test landing::tests::hybrid_separates_observed_jito_percentiles_while_legacy_collapses_them ... ok
+test landing::tests::fee_buckets_are_pruned_to_the_cap ... ok
+test loop_eval::landing_ev_tests::landing_ev_score_does_not_double_charge_tip_during_convergence ... ok
+test loop_eval::landing_ev_tests::two_pool_tip_floor_and_cap_are_applied_once ... ok
+test tests::bundle_dispatch_failure_falls_back_to_rpc_same_signature ... ok
+test metrics::tests::latency_histogram_exports_cumulative_buckets_count_and_sum ... ok
+test metrics::tests::counters_and_gauges_render_prometheus_names_and_values ... ok
+test tests::compute_unit_overrun_is_rejected_fail_closed ... ok
+test tests::canary_mode_submits_after_simulation ... ok
+test tests::jito_bundle_dispatcher_routes_supported_signed_wire_and_reports_bundle ... ok
+test tests::executor_delegates_large_v1_to_size_aware_dispatcher ... ok
+test tests::block_engine_dispatch_sends_optional_x_jito_auth_header ... ok
+test tests::deterministic_pre_accept_jito_error_submits_and_journals_tip_free_fallback ... ok
+test tests::jito_rate_limiter_enforces_min_interval_and_429_cooldown ... ok
+test tests::kill_switch_blocks_before_any_transport_call ... ok
+test tests::jito_transaction_size_limits_follow_wire_version ... ok
+test tests::jito_transport_errors_redact_path_query_and_userinfo ... ok
+test tests::ambiguous_jito_timeout_fails_closed_without_submitting_second_signature ... ok
+test tests::large_v1_without_dbi_fails_fast_with_actionable_error ... ok
+test tests::live_submit_rejected_when_any_pool_adapter_is_not_live_approved_while_simulate_only_succeeds ... ok
+test tests::live_submit_without_submitter_is_a_typed_error ... ok
+test tests::mode_ladder_gates_live_submission ... ok
+test tests::mainnet_live_is_always_refused_at_executor_boundary ... ok
+test tests::live_submit_without_signer_policy_fails_closed ... ok
+test tests::shadow_mode_stays_simulation_only ... ok
+test tests::simulation_failure_is_typed_and_blocks_submission ... ok
+test tip_floor::tests::aggressive_strategy_targets_p95 ... ok
+test tip_floor::tests::budget_below_market_floor_is_rejected_instead_of_underbidding ... ok
+test tests::unsafe_landing_window_blocks_before_simulation ... ok
+test tests::jito_bundle_rejects_empty_and_over_five_txs_and_parses_tip_and_statuses ... ok
+test tests::large_v1_uses_authenticated_dbi_json_rpc ... ok
+test tip_floor::tests::clamp_respects_protocol_minimum_and_profit_ceiling ... ok
+test tip_floor::tests::missing_snapshot_is_stale_but_keeps_the_protocol_minimum ... ok
+test tip_floor::tests::efficiency_floor_can_force_a_higher_required_tip ... ok
+test tip_floor::tests::percentile_selection_uses_p75_by_default_and_p95_only_when_asked ... ok
+test tip_floor::tests::send_transaction_split_allocates_70_30_with_integer_caps ... ok
+test tip_floor::tests::stale_snapshot_falls_back_to_protocol_minimum_and_is_not_competitive ... ok
+test tests::jito_query_bundle_statuses_chunks_more_than_five_ids ... ok
+test tip_floor::tests::tip_clears_p75_baseline_and_reports_auction_efficiency ... ok
+test tip_floor::tests::zero_cu_and_non_positive_profit_are_rejected ... ok
+test tx_budget::tests::cu_limit_clamped_to_protocol_max ... ok
+test tx_budget::tests::heap_non_multiple_or_out_of_range_rejected_not_dropped ... ok
+test tx_budget::tests::invalid_struct_state_cannot_reach_sealing_conversions ... ok
+test tx_budget::tests::v1_compute_budget_instructions_rejected_and_stripped ... ok
+test tip_floor::tests::unavailable_leader_rejects_the_bundle ... ok
+test tx_budget::tests::v1_fee_is_absolute_never_multiplied_by_cu ... ok
+test tx_budget::tests::headroom_below_unity_rejected_including_1100_style ... ok
+test tx_budget::tests::loaded_limit_zero_and_out_of_range_rejected ... ok
+test tx_budget::tests::v0_price_round_trip_actual_fee_is_ceil ... ok
+test v1_priority::tests::fallback_when_no_observations ... ok
+test v1_priority::tests::fingerprint_grouping_falls_back_to_global_pool ... ok
+test tests::small_v1_stays_on_block_engine_without_dbi_credential ... ok
+test tx_budget::tests::v1_zero_simulated_units_rejected ... ok
+test v1_priority::tests::clamps_to_configured_bounds ... ok
+test v1_priority::tests::observed_percentile_uses_raw_totals_not_cu_scaling ... ok
+test v1_priority::tests::stale_observations_fall_back ... ok
+test tests::jito_dispatch_races_regions_and_first_success_wins ... ok
+test tests::jito_query_bundle_statuses_rotates_across_fallback_urls ... ok
+
+test result: ok. 91 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 2.19s
+
+     Running tests\fee_bucket_calibration.rs
+(target\debug\build\arb-executor/cdfde489adcfab93\out\fee_bucket_calibration-cdfde489adcfab93.exe)
+
+running 1 test
+test compare_fixed_adaptive_logarithmic_and_hybrid_bucket_schemes ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+     Running tests\pricing_tip_landing_integration.rs
+(target\debug\build\arb-executor/6ac8cb6de5592526\out\pricing_tip_landing_integration-6ac8cb6de5592526.exe)
+
+running 3 tests
+test stale_and_missing_tip_floor_are_never_treated_as_competitive ... ok
+test tip_or_priority_fee_increase_reduces_net_profit_and_rejects_unprofitable ... ok
+test landing_ev_tracks_actual_bid_change_under_hybrid_v2_buckets ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running unittests src\lib.rs
+(target\debug\build\arb-ingestion/395a7d1915ee19c8\out\arb_ingestion-395a7d1915ee19c8.exe)
+
+running 28 tests
+test composite_feed::tests::composite_becomes_unhealthy_only_after_every_leg_fails ... ok
+test data_feed::batch_tests::per_account_rejections_are_not_session_level ... ok
+test data_feed::batch_tests::coalescing_preserves_every_account_update_and_order ... ok
+test channel_feed::tests::unsubscribing_all_keys_does_not_disable_the_subscription_filter ... ok
+test data_feed::batch_tests::connection_transitions_are_hard_batch_barriers ... ok
+test composite_feed::tests::one_failed_leg_is_removed_while_a_healthy_leg_keeps_the_composite_live ... ok
+test data_feed::batch_tests::provider_session_closes_are_session_level_failures ... ok
+test data_feed::batch_tests::session_reconnect_retains_every_requested_subscription_intent ... ok
+test data_feed::batch_tests::subscription_concurrency_and_pacing_are_bounded_and_configurable ... ok
+test data_feed::batch_tests::subscription_request_deduplicates_keys_and_excludes_existing_subscriptions ... ok
+test data_feed::url_redaction_tests::websocket_logs_keep_only_the_host ... ok
+test data_feed::ws_resilience_tests::batch_ack_deadline_expiry_classifies_as_session_level_rebuild ... ok
+test data_feed::ws_resilience_tests::provider_subscribe_rps_uses_documented_rates_with_safety_margin ... ok
+test data_feed::ws_resilience_tests::scaled_subscribe_timeout_covers_bucket_bound_shard ... ok
+test data_feed::ws_resilience_tests::subscription_lifecycle_distinguishes_pending_confirmed_healthy ... ok
+test data_feed::ws_resilience_tests::subscription_lifecycle_failures_timeouts_and_expiry ... ok
+test data_feed::ws_resilience_tests::subscription_lifecycle_reset_returns_retained_keys_to_pending ... ok
+test data_feed::ws_resilience_tests::ws_ack_deadline_clamps_within_bounds ... ok
+test data_feed::ws_resilience_tests::ws_endpoint_health_tracks_retry_budget_backoff_and_recovery ... ok
+test tests::bounded_channel_enforces_backpressure ... ok
+test tests::dedup_suppresses_stale_and_equal ... ok
+test tests::identical_redelivery_within_slot_is_suppressed ... ok
+test tests::publish_deduped_backpressure_restores_previous_entry ... ok
+test tests::publish_deduped_backpressure_rolls_back_dedup_state ... ok
+test tests::publish_deduped_increments_duplicates_dropped_counter ... ok
+test tests::replay_source_runs_to_completion ... ok
+test tests::snapshot_conversion_preserves_fields ... ok
+test yellowstone::tests::normalizer_dedupes_across_sources_and_tracks_first_arrival ... ok
+
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs
+(target\debug\build\arb-kamino-klend/aba02f1f4b39ed6e\out\arb_kamino_klend-aba02f1f4b39ed6e.exe)
+
+running 9 tests
+test ratio_tests::fit_ratio_compresses_large_terms_with_a_conservative_ceiling ... ok
+test ratio_tests::market_price_conversion_rejects_zero_prices_and_excess_decimals ... ok
+test ratio_tests::fit_ratio_preserves_small_exact_fractions ... ok
+test ratio_tests::fit_ratio_rejects_zero_and_unrepresentable_integer_parts ... ok
+test ratio_tests::local_price_guard_rejects_future_timestamps_without_changing_protocol_parity ... ok
+test ratio_tests::klend_rejects_seizable_mints_unrevoked_hooks_and_frozen_default_accounts ... ok
+test ratio_tests::reserve_price_freshness_matches_kamino_saturating_age_and_protocol_cap ... ok
+test ratio_tests::flash_loan_terms_rejects_nonzero_token2022_transfer_fee_mint ... ok
+test ratio_tests::wsol_usdc_price_conversion_respects_six_decimal_raw_units ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\fixtures.rs (target\debug\build\arb-kamino-klend/7834eccb5b222edd\out\fixtures-7834eccb5b222edd.exe)
+
+running 22 tests
+test configured_local_fee_floor_rejects_values_above_one ... ok
+test dex_trait_rejects_for_klend ... ok
+test disabled_sentinel_rejects ... ok
+test disabled_sentinel_rejects_on_all_public_paths ... ok
+test emergency_mode_rejects ... ok
+test configured_local_fee_floor_is_applied_but_never_replaces_higher_reserve_fee ... ok
+test golden_kamino_price_ratio_matches_hand_calculation_and_rejects_stale ... ok
+test flash_fee_uses_onchain_round_not_ceiling ... ok
+test differential_idl_layout_sysvar_placeholder_and_u8_index ... ok
+test fee_math_is_exclusive_and_round_half_away ... ok
+test instructions_borrow_then_repay_with_index ... ok
+test insufficient_liquidity_rejects ... ok
+test kamino_undecodable_token_2022_transfer_fee_config_fails_closed ... ok
+test instructions_reject_drifted_state ... ok
+test terms_with_zero_fee_repay_exactly_principal ... ok
+test legacy_reserve_infers_classic_token_program_from_mint_and_vault_owners ... ok
+test golden_flash_fee_matches_klend_exclusive_path_without_referrer ... ok
+test kamino_token_2022_transfer_fee_must_be_zero_before_flash_loan_quote ... ok
+test missing_disabled_or_over_100pct_sf_fails_closed_without_assumed_fee ... ok
+test wrong_owner_and_swap_methods_reject ... ok
+test two_reserves_with_different_sf_yield_proportional_live_fees ... ok
+test sizing_estimate_stays_within_one_unit_of_exact_origination_fee ... ok
+
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src\lib.rs (target\debug\build\arb-math/5213050562d03ae6\out\arb_math-5213050562d03ae6.exe)
+
+running 26 tests
+test price_impact_fixed_point_tests::price_impact_is_signed_and_compares_execution_to_spot ... ok
+test tests::big_intermediate_does_not_overflow ... ok
+test route_spot_composition_tests::route_spot_rates_compose_multiplicatively_not_additively ... ok
+test price_impact_fixed_point_tests::raw_ratio_and_execution_price_use_exact_q64_math ... ok
+test tests::div_by_zero_is_typed ... ok
+test tests::isqrt_u128_exact_at_boundaries ... ok
+test tests::kamino_fee_matches_reference_examples ... ok
+test tests::mul_div_ceil_rounds_up ... ok
+test tests::isqrt_u256_exact_at_boundaries ... ok
+test tests::mul_div_matches_naive_for_small_values ... ok
+test tests::signed_conversion_handles_i128_min_and_rejects_overflow ... ok
+test tests::signed_conversion_rounds_profit_down_and_loss_away_from_zero ... ok
+test tests::referral_share_floors ... ok
+test tests::ties_away_rounding ... ok
+test tests::u256_div_rem_invariants_near_u128_max ... ok
+test tests::u256_div_rem_large_divisor_does_not_overflow ... ok
+test tests::u256_mul_div_round_trips ... ok
+test wide::tests::sqrt_ratio_q256_rejects_zero_denominator ... ok
+test wide::tests::u1024_add_sub_round_trip ... ok
+test wide::tests::u512_mul_shift_overflows_instead_of_wrapping ... ok
+test wide::tests::sqrt_ratio_q256_perfect_squares ... ok
+test wide::tests::sqrt_ratio_q256_is_floor_of_scaled_square ... ok
+test tests::ceil_gte_floor ... ok
+test tests::floor_times_den_lte_product ... ok
+test tests::isqrt_u128_is_floor_sqrt ... ok
+test tests::isqrt_u256_is_floor_sqrt ... ok
+
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests\fixed_semantics.rs
+(target\debug\build\arb-math/7e8c10b4165e3686\out\fixed_semantics-7e8c10b4165e3686.exe)
+
+running 4 tests
+test fee_halfway_rounds_away_from_zero_like_fixed ... ok
+test sf60_one_is_two_pow_sixty ... ok
+test fixed_mul_is_exact_for_integer_amount ... ok
+test fee_matches_reference_implementation ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\u256_oracle.rs (target\debug\build\arb-math/cf31eed85764a3e6\out\u256_oracle-cf31eed85764a3e6.exe)
+
+running 4 tests
+test oracle_rejects_zero_divisor ... ok
+test oracle_matches_impl_at_boundaries ... ok
+test mul_div_compose ... ok
+test oracle_agrees_with_impl ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running unittests src\lib.rs
+(target\debug\build\arb-meteora-damm-v1/bdf6054c905fae44\out\arb_meteora_damm_v1-bdf6054c905fae44.exe)
+
+running 9 tests
+test tests::calculate_fee_matches_upstream_floor_with_one_unit_minimum ... ok
+test tests::constant_product_matches_spl_token_swap_vectors ... ok
+test tests::locked_profit_degrades_linearly_and_expires ... ok
+test tests::decode_pool_reads_offsets_and_stable_tag ... ok
+test tests::quote_a_to_b_matches_independent_python_port ... ok
+test tests::build_swap_instruction_matches_idl_account_order ... ok
+test tests::quote_b_to_a_matches_independent_python_port ... ok
+test tests::stable_and_partner_fee_pools_reject_fail_closed ... ok
+test tests::token2022_owned_mint_rejects ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\differential.rs
+(target\debug\build\arb-meteora-damm-v1/e77f51cddd53927d\out\differential-e77f51cddd53927d.exe)
+
+running 3 tests
+test verification_status_is_reference_tested_and_not_live_eligible ... ok
+test fail_closed_gates_reject_stable_partner_fee_token2022_and_vault_exhaustion ... ok
+test differential_vectors_match_raw_units_across_amounts_directions_fees_and_locked_profit ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs
+(target\debug\build\arb-meteora-dlmm/d548d0f0ab350300\out\arb_meteora_dlmm-d548d0f0ab350300.exe)
+
+running 18 tests
+test analytical_curve_tests::input_and_output_fee_modes_share_the_same_continuous_net_slope ... ok
+test collect_fee_mode_tests::accepts_known_collect_fee_modes ... ok
+test analytical_curve_tests::fixed_bin_marginal_rate_uses_price_direction_and_fee_not_capacity_rounding ... ok
+test collect_fee_mode_tests::rejects_unknown_collect_fee_mode_fail_closed ... ok
+test fee_accounting_tests::protocol_fee_is_a_subset_of_gross_dlmm_fee ... ok
+test pda::tests::cloned_derivers_share_cache_and_clear_resets_all_counters ... ok
+test pda::tests::pair_v2_sorts_mints_independently_of_argument_order ... ok
+test transfer_hook_revocation_tests::only_fully_revoked_transfer_hooks_are_inert ... ok
+test pda::tests::cache_hits_and_evicts_oldest_entry_at_capacity ... ok
+test pda::tests::program_id_isolated_between_derivers ... ok
+test pda::tests::matches_pinned_commons_sdk_for_account_pdas ... ok
+test transfer_hook_swap2_tests::active_hook_not_in_allowlist_rejects_even_with_meta_list ... ok
+test unique_gross_output_tests::non_unique_gross_reconstruction_returns_none ... ok
+test transfer_hook_swap2_tests::active_hook_without_meta_list_rejects ... ok
+test transfer_hook_swap2_tests::hook_free_swap2_data_and_accounts_unchanged ... ok
+test transfer_hook_swap2_tests::permanent_delegate_and_confidential_transfer_reject_by_default ... ok
+test transfer_hook_swap2_tests::active_hooks_encode_slices_before_bin_arrays ... ok
+test transfer_hook_swap2_tests::too_many_hook_accounts_rejects_at_build ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\fixtures.rs (target\debug\build\arb-meteora-dlmm/2463e5e1791d57b4\out\fixtures-2463e5e1791d57b4.exe)
+
+running 56 tests
+test bin_array_index_uses_floor_semantics_for_negative_bin_ids ... ok
+test anchor_discriminators_are_enforced_on_lb_pair_bin_array_bitmap_and_oracle ... ok
+test adapter_quote_matches_independent_sdk_math_with_fees_across_bins ... ok
+test clock_behind_last_update_timestamp_is_rejected ... ok
+test bitmap_extension_serves_negative_arrays_below_the_base_bitmap ... ok
+test boundary_truncated_walk_requires_bitmap_extension_instead_of_illiquidity ... ok
+test bitmap_extension_serves_active_bins_beyond_the_base_bitmap ... ok
+test depth_profile_absorbable_input_matches_quote_consumption ... ok
+test depth_hint_shrinks_absorbable_input_by_the_current_total_fee ... ok
+test depth_profile_parities_one_to_one_bin ... ok
+test active_limit_order_bin_is_reported_as_a_breakpoint ... ok
+test depth_profile_uses_bin_price_and_direction ... ok
+test discovery_requests_missing_bitmap_extension_when_active_id_overflows_base_bitmap ... ok
+test disabled_pair_is_rejected_before_the_bin_walk ... ok
+test depth_walk_crosses_into_next_bin_array_in_y_to_x_direction ... ok
+test depth_walk_and_quote_cross_bin_array_boundary_downward_into_negative_array ... ok
+test incoherent_view_is_rejected ... ok
+test empty_bin_array_gap_is_traversed_by_depth_boundaries ... ok
+test dynamic_fees_cover_power_factor_decay_window_and_collect_only_y ... ok
+test frozen_default_account_state_mint_is_rejected ... ok
+test instruction_building_spl_pool_uses_legacy_swap ... ok
+test golden_quote_matches_pinned_commons_without_host_or_composition_deduction ... ok
+test instruction_building_rejects_drifted_state ... ok
+test negative_bin_ids_map_to_floor_array_index_and_offset ... ok
+test inverse_direction_quotes_back ... ok
+test limit_order_does_not_erase_preceding_bin_breakpoints ... ok
+test permission_pair_before_activation_is_rejected ... ok
+test pair_oracle_and_reserve_pdas_are_validated_at_decode ... ok
+test quote_at_bin_minus_one_uses_array_minus_one ... ok
+test quote_at_bin_minus_70_uses_array_minus_one ... ok
+test quote_fails_closed_when_pool_has_no_liquidity ... ok
+test quote_crosses_from_bin_minus_one_to_minus_71_across_arrays ... ok
+test quote_matches_1_to_1_bin_without_fee ... ok
+test quote_rejects_missing_bin_array ... ok
+test quote_rejects_zero_amount ... ok
+test quote_crosses_the_minus_seventy_to_minus_seventy_one_array_boundary_downward ... ok
+test rejects_bin_array_owned_by_a_different_lb_pair ... ok
+test rejects_bin_array_pda_that_does_not_match_its_decoded_index ... ok
+test quote_rejects_partial_input_consumption_when_bin_arrays_run_out ... ok
+test reserve_account_authority_must_be_the_pool ... ok
+test quote_with_negative_active_id_prices_below_one ... ok
+test reserve_account_owner_and_mint_are_validated ... ok
+test token_2022_pausable_and_scaled_ui_extensions_are_supported_in_live_state ... ok
+test dlmm_swap_boundary_capacities_into_enumerates_6_16_20_32_40_bins_and_reports_truncation ... ok
+test token_2022_swap2_instruction_builds_with_memo_program ... ok
+test standard_dlmm_limit_order_liquidity_is_in_depth_boundaries_and_quote_walk ... ok
+test sparse_interior_bins_are_skipped_by_quote_and_depth ... ok
+test standard_dlmm_limit_orders_are_directional_and_pool_function_type_gated ... ok
+test token_2022_transfer_fees_are_applied_on_both_legs ... ok
+test token_2022_transfer_fees_on_the_y_side_apply_to_input_and_output ... ok
+test volatility_accumulator_raises_fee_monotonically_and_matches_sdk_formula ... ok
+test wrong_owner_is_rejected ... ok
+test unknown_collect_fee_mode_is_rejected_instead_of_priced_as_input_fee ... ok
+test transfer_hook_mint_is_rejected ... ok
+test token_2022_unsupported_extensions_and_malformed_tlv_are_rejected ... ok
+test truncated_default_account_state_extension_is_rejected ... ok
+
+test result: ok. 56 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests\live_slot_vector.rs
+(target\debug\build\arb-meteora-dlmm/661c3fe1375c7a2d\out\live_slot_vector-661c3fe1375c7a2d.exe)
+
+running 1 test
+test live_same_slot_bundle_commons_quote_is_recorded_adapter_rejects_clock_behind_pair ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+     Running tests\sdk_historical_vector.rs
+(target\debug\build\arb-meteora-dlmm/3c869ebad54bae47\out\sdk_historical_vector-3c869ebad54bae47.exe)
+
+running 1 test
+test sdk_historical_mainnet_bytes_commons_quotes_adapter_rejects_clock_behind_pair ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running unittests src\lib.rs
+(target\debug\build\arb-meteora-dlmm-pro/c7bb616db2b0b5af\out\arb_meteora_dlmm_pro-c7bb616db2b0b5af.exe)
+
+running 14 tests
+test tests::concentrated_price_impact_bps_matches_clmm_and_excludes_fees ... ok
+test tests::pool_decode_offsets ... ok
+test tests::fee_in_period_decay ... ok
+test tests::load_mint_rejects_permanent_delegate_confidential_transfer_and_active_hooks ... ok
+test tests::amount_left_rejects_when_arrays_exhausted ... ok
+test tests::derive_tick_array_uses_upstream_i32_le_seed ... ok
+test tests::dlmm_pro_swap_boundary_capacities_into_enumerates_ticks_and_detects_truncation ... ok
+test tests::shared_amounts_and_fee_gross_up ... ok
+test tests::sqrt_price_at_tick_zero_and_bounds ... ok
+test tests::tick_index_from_tick_id_matches_upstream_vectors ... ok
+test tests::quote_x_to_y_consumes_full_input_and_conserves_fees ... ok
+test tests::tick_id_from_sqrt_price_roundtrips ... ok
+test tests::quote_y_to_x_consumes_full_input ... ok
+test tests::build_swap_instruction_layout ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\differential.rs
+(target\debug\build\arb-meteora-dlmm-pro/ae497026c1929921\out\differential-ae497026c1929921.exe)
+
+running 4 tests
+test verification_status_is_reference_tested_and_not_live_eligible ... ok
+test zero_input_rejects_fail_closed ... ok
+test partial_consumption_past_tick_arrays_rejects_fail_closed ... ok
+test differential_vectors_match_independent_q64_reference_within_1_raw_unit ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs
+(target\debug\build\arb-pool-filter/0728ba643d99940c\out\arb_pool_filter-0728ba643d99940c.exe)
+
+running 51 tests
+test bridge::tests::duplicate_registration_rejected ... ok
+test bridge::tests::major_seed_bridge_registers_all_seeds ... ok
+test bridge::tests::precheck_pools_freshness_skew_and_unregistered_skip ... ok
+test cache::tests::backoff_is_capped_jittered_and_deterministic ... ok
+test cache::tests::cache_record_is_monotonic ... ok
+test cache::tests::token_bucket_enforces_eighty_percent ... ok
+test bridge::tests::bridge_evaluates_route_and_dirty_blocks_after_disconnect ... ok
+test config::tests::defaults_match_spec ... ok
+test config::tests::lamport_conversion_ceil_and_missing_rate ... ok
+test config::tests::validate_rejects_out_of_domain ... ok
+test hot_gate::tests::compact_len_boundaries ... ok
+test hot_gate::tests::dlmm_zero_active_bin_rejected ... ok
+test hot_gate::tests::high_tvl_clmm_with_zero_active_liquidity_rejected ... ok
+test hot_gate::tests::invalid_routes_rejected ... ok
+test hot_gate::tests::intermediate_output_transfer_fee_deducted ... ok
+test hot_gate::tests::kamino_liquidity_cap_enforced ... ok
+test hot_gate::tests::stable_imbalance_depeg_rejected ... ok
+test cache::tests::plan_batches_dedupes_chunks_and_skips_fresh ... ok
+test hot_gate::tests::quote_unavailable_and_profit_buffer_enforced ... ok
+test hot_gate::tests::tight_usdt_usdc_stable_passes_after_fees_and_buffer ... ok
+test hot_gate::tests::too_many_static_accounts_without_alts_rejected ... ok
+test hot_gate::tests::two_hop_cp_route_passes_with_v1_budget ... ok
+test hot_gate::tests::transfer_fee_maximum_fee_cap_respected ... ok
+test hot_gate::tests::v1_bytes_exceeded_by_large_ix_payloads_and_cu_exceeded ... ok
+test hot_gate::tests::transfer_fee_turns_positive_spread_unprofitable ... ok
+test hot_gate::tests::ws_dirty_after_reconnect_and_skew_rejected ... ok
+test majors::tests::catalog_is_deduplicated_and_complete ... ok
+test majors::tests::operator_priority_pairs_are_catalogued ... ok
+test majors::tests::every_pair_uses_catalogued_mints ... ok
+test majors::tests::seed_pools_match_catalogued_pairs_and_venues ... ok
+test metrics::tests::counters_increment_per_reason ... ok
+test parser_tests::garbage_and_wrong_owner_rejected_not_panicked ... ok
+test majors::tests::venues_have_distinct_program_ids_and_curves ... ok
+test parser_tests::kamino_ppm_conversion_is_conservative_ceil ... ok
+test parser_tests::parses_hook_and_delegate_without_panicking ... ok
+test parser_tests::parses_transfer_fee_config_epoch_values ... ok
+test static_gate::tests::active_stable_pool_passes_and_carries_transfer_fees ... ok
+test static_gate::tests::all_repo_venue_curves_validate ... ok
+test static_gate::tests::curve_shape_validated ... ok
+test static_gate::tests::kamino_allowlist_and_lifecycle_enforced ... ok
+test static_gate::tests::non_allowlisted_mint_rejected ... ok
+test static_gate::tests::paused_or_migrating_pool_rejected ... ok
+test static_gate::tests::unsafe_mints_rejected ... ok
+test ws_adapter::tests::disconnect_marks_all_dirty_until_fresh_update_per_slot ... ok
+test ws_adapter::tests::duplicate_registration_rejected ... ok
+test ws_adapter::tests::slot_head_is_monotonic_and_heartbeats ... ok
+test ws_adapter::tests::starts_dirty_and_never_present ... ok
+test ws_adapter::tests::updates_clear_dirty_monotonically ... ok
+test hot_gate::tests::ws_silence_circuit_breaker_rejects ... ok
+test hot_gate::tests::flash_fee_never_understates_ppm_pro_rata ... ok
+test hot_gate::tests::spot_product_overflow_is_typed_not_panic ... ok
+
+test result: ok. 51 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src\lib.rs
+(target\debug\build\arb-protocol-interface/91f2ac16a298ae80\out\arb_protocol_interface-91f2ac16a298ae80.exe)
+
+running 12 tests
+test router::tests::pool_verification_status_looks_up_by_program_id ... ok
+test router::tests::dispatches_by_pool_owner ... ok
+test tests::exact_in_contract_rejects_creator_fee_side_mismatch ... ok
+test tests::default_swap_boundary_capacities_are_zero ... ok
+test router::tests::rejects_unregistered_owner_and_absent_pool ... ok
+test tests::exact_in_contract_rejects_partial_consumption_and_wrong_fee_mint ... ok
+test router::tests::rejects_duplicate_programs ... ok
+test tests::flash_loan_terms_require_repay_principal_to_match_borrow_principal ... ok
+test tests::gross_input_debit_reports_consumed_input ... ok
+test tests::normalized_quote_derivations_are_checked_and_mint_scoped ... ok
+test tests::rejections_are_explicit_and_typed ... ok
+test tests::spl_mint_decimals_reads_the_base_mint_offset ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs
+(target\debug\build\arb-provider/ac9abec9a7a68168\out\arb_provider-ac9abec9a7a68168.exe)
+
+running 35 tests
+test capabilities::tests::unknown_hosts_are_not_invented ... ok
+test capabilities::tests::verified_providers_match_the_documented_table ... ok
+test capabilities::tests::redacted_keys_strip_credentials_and_query ... ok
+test capabilities::tests::websocket_is_never_inferred_from_http ... ok
+test capabilities::tests::yellowstone_is_never_assumed_from_standard_websocket ... ok
+test quota::tests::bucket_reports_retry_after_and_never_oversubscribes ... ok
+test capabilities::tests::method_support_is_typed_not_inferred ... ok
+test quota::tests::backoff_is_bounded_exponential_with_jitter ... ok
+test quota::tests::bucket_respects_capacity_and_refills ... ok
+test quota::tests::cooldown_blocks_reservation_and_accepts_retry_after ... ok
+test quota::tests::method_override_uses_its_own_documented_rate ... ok
+test quota::tests::for_endpoints_uses_verified_rates_and_conservative_unknowns ... ok
+test quota::tests::reservation_drop_refunds_unless_committed ... ok
+test quota::tests::refund_restores_tokens_and_clamps_at_capacity ... ok
+test quota::tests::per_method_buckets_are_isolated ... ok
+test rpc_transport::tests::v1_read_support_injected_for_get_transaction_and_get_block ... ok
+test quota::tests::safety_margin_reduces_documented_rate ... ok
+test quota::tests::unknown_quota_uses_conservative_assumption_policy ... ok
+test rpc_transport::tests::retry_after_parses_delta_seconds_only ... ok
+     Running tests\transport.rs (target\debug\build\arb-provider/075d500b65aaa76c\out\transport-075d500b65aaa76c.exe)
+test rpc_transport::tests::v1_read_support_leaves_other_methods_and_malformed_params_untouched ... ok
+test rpc_transport::tests::v1_read_support_respects_explicit_caller_value ... ok
+test quota::tests::retry_after_header_extends_cooldown ... ok
+test tests::all_unhealthy_is_typed_error ... ok
+test tests::clock_and_accounts_fail_over_as_one_provider_bundle ... ok
+test tests::empty_registry_is_rejected ... ok
+test tests::epoch_info_parses_mainnet_payload ... ok
+test quota::tests::concurrent_reservations_never_oversubscribe ... ok
+test tests::epoch_info_rejects_malformed_or_impossible_payloads ... ok
+test tests::epoch_info_tolerates_absent_transaction_count ... ok
+test tests::malformed_response_fails_over_to_next_provider ... ok
+test tests::failover_to_healthy_provider ... ok
+test tests::rate_limited_provider_cools_down_immediately_below_failure_threshold ... ok
+test tests::redact_url_strips_provider_credentials ... ok
+test tests::transient_failures_below_cooldown_threshold_recover_and_reset_health ... ok
+test tests::provider_recovers_after_cooldown_expires ... ok
+
+test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+
+running 8 tests
+test retry_after_header_is_typed_and_extends_cooldown ... ok
+test call_url_returns_typed_rate_limit ... ok
+test cooldown_is_enforced_in_all_failover_paths ... ok
+test quota_manager_blocks_requests_before_network_io ... ok
+test first_429_immediately_cools_down_and_fails_over_without_wait ... ok
+test send_transaction_never_blind_retries_after_ambiguous_failure ... ok
+test ambiguous_timeout_keeps_quota_consumed ... ok
+test pooled_transport_fails_over_and_simulates_v1 ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.02s
+
+     Running unittests src\lib.rs (target\debug\build\arb-pump/10f9eaf4f55f0ed2\out\arb_pump-10f9eaf4f55f0ed2.exe)
+
+running 13 tests
+test tests::fee_config_rejects_wrong_owner_and_unsorted_or_invalid_tiers ... ok
+test tests::fee_config_decodes_sorted_tiers_and_selects_market_cap_band ... ok
+test tests::incomplete_adapter_refuses_to_quote_and_has_no_graduation_breakpoint ... ok
+test tests::buy_exact_sol_in_matches_official_integer_formula ... ok
+test tests::transfer_fee_applies_ceil_cap_and_epoch_selection ... ok
+test tests::transfer_fee_is_zero_only_for_classic_or_extensionless_mints ... ok
+test tests::quote_rejects_present_but_undecodable_transfer_fee_config ... ok
+test tests::transfer_fee_rejects_present_but_undecodable_config ... ok
+test tests::live_layout_quote_fills_price_impact ... ok
+test tests::buy_quote_nets_token2022_output_transfer_fee_with_ceil_and_cap ... ok
+test tests::sell_quote_nets_token2022_input_transfer_fee ... ok
+test tests::build_swap_instruction_rejects_zero_min_amount_out ... ok
+test tests::buy_and_sell_account_order_matches_pinned_idl ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs
+(target\debug\build\arb-raydium/3e625b4db77139e5\out\arb_raydium-3e625b4db77139e5.exe)
+
+running 92 tests
+test clmm::tests::clmm_spot_price_is_directional_and_uses_initial_sqrt_price ... ok
+test clmm::tests::clmm_price_impact_bps_uses_exact_integer_math ... ok
+test clmm::tests::decodes_raydium_dynamic_fee_pool_state ... ok
+test clmm::tests::discovery_converges_with_extension_across_bitmap_boundary ... ok
+test clmm::tests::build_rejects_digest_drift ... ok
+test clmm::tests::accepts_stored_observation_when_pool_id_matches_even_if_pda_differs ... ok
+test clmm::tests::build_keeps_min_amount_out_as_the_net_output_receipt_floor ... ok
+test clmm::tests::marginal_rate_from_price_q64_is_exact_and_overflow_safe ... ok
+test clmm::tests::exact_tick_boundary_zero_for_one_walks_from_preceding_tick_array ... ok
+test clmm::tests::depth_profile_reports_exact_first_step ... ok
+test clmm::tests::real_devnet_bitmap_extension_fixture_decodes_and_matches_derived_pda ... ok
+test clmm::tests::rejects_disabled_pool_and_unopened_pool ... ok
+test clmm::tests::quote_rejects_a_frozen_vault ... ok
+test clmm::tests::discovery_survives_missing_extension_at_bitmap_boundary ... ok
+test clmm::tests::quote_rejects_a_vault_with_the_wrong_token_authority ... ok
+test clmm::tests::rejects_wrong_owner_and_short_data ... ok
+test clmm::tests::dynamic_fee_pool_quote_reprices_each_tick_spacing_boundary ... ok
+test clmm_math::pool_state::tests::fee_rate_rejects_corrupt_base_fee_above_cap ... ok
+test clmm_math::tests::array_start_index_official_vectors ... ok
+test clmm_math::tests::bitmap_extension_decode_layout ... ok
+test clmm_math::tests::default_bitmap_overflow_vectors ... ok
+test clmm_math::tests::default_bitmap_search_eigenvalues ... ok
+test clmm::tests::unknown_fee_on_rejects_the_quote ... ok
+test clmm_math::tests::bitmap_tick_boundary_vectors ... ok
+test clmm_math::tests::default_bitmap_exhaustion_transitions_to_extension_boundary ... ok
+test clmm_math::tests::delta_amounts_max_token_overflow_typed ... ok
+test clmm_math::tests::delta_amounts_symmetry ... ok
+test clmm_math::tests::dynamic_fee_reference_obeys_filter_decay_and_reset_windows ... ok
+test clmm_math::tests::extension_next_array_negative_vectors ... ok
+test clmm_math::tests::dynamic_fee_rate_is_quadratic_and_capped_like_raydium ... ok
+test clmm_math::tests::dynamic_fee_accumulator_persists_across_initialized_tick_boundaries ... ok
+test clmm_math::tests::extension_next_array_positive_vectors ... ok
+test clmm_math::tests::extension_offset_vectors ... ok
+test clmm_math::tests::extension_walk_finds_boundary_array_after_default_gap ... ok
+test clmm_math::tests::extension_walk_resumes_from_default_boundary_after_gap ... ok
+test clmm::tests::discovery_enumerates_direction_arrays ... ok
+test clmm_math::tests::extension_walk_upward_resumes_at_upper_boundary ... ok
+test clmm_math::tests::full_walk_one_for_zero_crosses_tick ... ok
+test clmm_math::tests::full_walk_zfo_crosses_tick ... ok
+test clmm_math::tests::golden_extension_snapshot_quote_matches_swap_step ... ok
+test clmm_math::tests::golden_limit_order_tick_is_rejected_on_the_same_snapshot ... ok
+test clmm_math::tests::next_sqrt_price_amount0_exact ... ok
+test clmm_math::tests::next_sqrt_price_amount1_exact ... ok
+test clmm_math::tests::sqrt_price_endpoints ... ok
+test clmm_math::tests::split_fees_semantics ... ok
+test clmm_math::tests::swap_step_dust_fix_fee_from_output ... ok
+test clmm::tests::transfer_fee_is_netted_on_both_sides ... ok
+test clmm_math::tests::tick_at_sqrt_price_official_vectors ... ok
+test clmm_math::tests::swap_step_lands_on_target_fee_from_input ... ok
+test clmm_math::tests::walk_depth_mode_returns_partial ... ok
+test clmm_math::tests::walk_exhausted_when_direction_empty ... ok
+test clmm_math::tests::zeroed_dynamic_fee_fields_ignore_reserved_padding ... ok
+test cpmm::price_impact_tests::cpmm_execution_price_is_compared_with_net_reserve_spot ... ok
+test cpmm::tests::amm_config_decoder_checks_anchor_discriminator ... ok
+test cpmm::tests::cpmm_price_impact_is_zero_when_spot_is_unchanged ... ok
+test cpmm::tests::cpmm_price_impact_matches_constant_product_move ... ok
+test cpmm::tests::cpmm_reports_no_interior_breakpoints ... ok
+test cpmm::tests::curve_matches_official_test_vectors ... ok
+test cpmm::tests::depth_profile_half_output_semantics ... ok
+test cpmm::tests::creator_fee_on_mapping_matches_upstream_pool_state ... ok
+test cpmm::tests::full_swap_result_creator_fee_on_input ... ok
+test cpmm::tests::full_swap_result_creator_fee_on_output ... ok
+test cpmm::tests::fees_match_program_rounding ... ok
+test cpmm::tests::full_swap_result_protocol_share ... ok
+test cpmm::tests::golden_cp_swap_vectors_match_within_one_raw_unit ... ok
+test cpmm::tests::isqrt_matches_floor ... ok
+test tests::program_ids_match_deployed_idl_addresses ... ok
+test tests::readers_reject_short_data ... ok
+test clmm_math::tests::sqrt_price_strictly_increasing ... ok
+test transfer_hook_revocation_tests::decode_mint_accepts_initialized_default_account_state_with_and_without_registry ... ok
+test transfer_hook_revocation_tests::decode_mint_accepts_scaled_ui_amount_allowed_by_raydium ... ok
+test transfer_hook_revocation_tests::only_fully_revoked_transfer_hooks_are_inert ... ok
+test transfer_hook_revocation_tests::decode_mint_rejects_unsafe_extensions_and_accepts_live_pausable ... ok
+test transfer_hook_revocation_tests::require_discriminator_checks_prefix_without_alloc_on_match ... ok
+test transfer_hook_revocation_tests::transfer_fee_is_zero_only_when_the_extension_is_absent ... ok
+test transfer_hook_revocation_tests::transfer_fee_is_zero_only_when_transfer_fee_config_is_absent ... ok
+test transfer_hook_revocation_tests::transfer_fee_rejects_present_but_undecodable_transfer_fee_config ... ok
+test cpmm::tests::cpmm_quote_fills_impact_and_builds_net_min_out_instruction ... ok
+test u256::equivalence_tests::u256_div_edge_cases ... ok
+test u256::tests::div_ceil_matches ... ok
+test u256::equivalence_tests::wide_div_edge_cases ... ok
+test u256::tests::div_rem_exact ... ok
+test u256::tests::mul_u128_basic_and_overflow ... ok
+test u256::tests::shifts_round_trip ... ok
+test u256::wide_tests::mul_div_256_rounds ... ok
+test clmm::tests::quote_end_to_end_matches_direct_walk ... ok
+test clmm::tests::swap_boundary_capacities_match_initialized_tick_walk ... ok
+test u256::wide_tests::wide_div_exact ... ok
+test u256::wide_tests::wide_mul_matches_naive ... ok
+test u256::equivalence_tests::pathological_divisor_regime_parity ... ok
+test u256::equivalence_tests::u256_div_matches_bit_loop ... ok
+test u256::equivalence_tests::wide_div_matches_bit_loop ... ok
+
+test result: ok. 92 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.36s
+
+     Running unittests src\lib.rs
+(target\debug\build\arb-raydium-amm-v4/925d00b29ecb2052\out\arb_raydium_amm_v4-925d00b29ecb2052.exe)
+
+running 6 tests
+test tests::decode_offsets_and_fee_validation ... ok
+test tests::tiny_input_fee_rounds_up_to_one ... ok
+test tests::quote_coin_to_pc_matches_python_port ... ok
+test tests::quote_pc_to_coin_matches_python_port ... ok
+test tests::build_swap_base_in_v2_layout ... ok
+test tests::disabled_and_early_waiting_pools_reject ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\differential.rs
+(target\debug\build\arb-raydium-amm-v4/37b45d13a2ec6d33\out\differential-37b45d13a2ec6d33.exe)
+
+running 3 tests
+test verification_status_is_reference_tested_and_not_live_eligible ... ok
+test fail_closed_gates_reject_token2022_pnl_exceeding_vault_and_inactive_pool ... ok
+test differential_vectors_match_raw_units_exact_zero_delta ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs
+(target\debug\build\arb-raydium-stable/e1b92c9a441d8e0a\out\arb_raydium_stable-e1b92c9a441d8e0a.exe)
+
+running 5 tests
+test tests::model_decode_validates_sort_and_count ... ok
+test tests::decode_offsets_match_live_mainnet_layout ... ok
+test tests::oversized_input_outside_table_rejects ... ok
+test tests::quote_both_directions_invariants ... ok
+test tests::build_swap_base_in_9_account_layout ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\differential.rs
+(target\debug\build\arb-raydium-stable/6cbb5845a93e345d\out\differential-6cbb5845a93e345d.exe)
+
+running 3 tests
+test verification_status_must_stay_unverified_until_onchain_simulation ... ok
+test conservative_integer_port_matches_sdk_reference_within_floor_rounding_tolerance ... ok
+test fail_closed_gates_reject_token2022_outside_table_pnl_and_unsorted_model ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\build\arb-state/e8eb4ec1ce9161d1\out\arb_state-e8eb4ec1ce9161d1.exe)
+
+running 38 tests
+test reconcile::tests::local_ahead_of_finalized_is_not_a_divergence ... ok
+test reconcile::tests::missing_keys_in_either_direction_are_reported ... ok
+test reconcile::tests::equal_slot_data_mismatch_is_reported ... ok
+test reconcile::tests::local_lag_beyond_delta_is_reported ... ok
+test reconcile::tests::equal_slot_matching_data_is_clean ... ok
+test tests::apply_and_bundle_coherent ... ok
+test tests::apply_batch_updates_atomically_and_fails_closed_on_fork ... ok
+test reconcile::tests::unchanged_account_at_newer_finalized_slot_is_not_slot_lag ... ok
+test tests::begin_rebuild_keeps_old_snapshots_unquoteable_until_replace_all ... ok
+test tests::chain_provider_wins_over_local_at_same_slot_despite_higher_local_seq ... ok
+test tests::clock_watermark_recovery_allows_configured_cross_provider_head_lag ... ok
+test tests::clock_watermark_recovery_rejects_lag_beyond_configured_bound ... ok
+test tests::conflicting_same_slot_updates_from_two_websocket_providers_fail_closed ... ok
+test tests::contains_all_snapshots_requires_every_required_route_dependency ... ok
+test tests::delayed_lower_slot_update_is_ignored_but_newer_regression_is_a_fork ... ok
+test tests::dual_chain_same_slot_conflict_marks_uncertain ... ok
+test tests::identical_cross_provider_same_slot_is_duplicate ... ok
+test tests::fork_guard_marks_uncertain ... ok
+test tests::lagging_keys_identifies_missing_and_skewed_accounts_only ... ok
+test tests::live_bundle_allows_bounded_global_head_lag_when_route_accounts_are_coherent ... ok
+test tests::live_bundle_rejects_http_provider_snapshot_even_if_observed ... ok
+test tests::live_bundle_restamps_unchanged_observed_accounts_at_clock_slot ... ok
+test tests::live_bundle_with_static_allows_http_static_but_not_dynamic ... ok
+test tests::live_bundle_with_static_rejects_future_static_and_static_clock ... ok
+test tests::live_feed_never_bypasses_zero_slot_skew ... ok
+test tests::lower_slot_from_another_provider_is_ignored_as_lagging_data ... ok
+test tests::observe_slot_advances_head_slot_monotonically ... ok
+test tests::recovery_snapshot_cannot_roll_back_observed_ws_head ... ok
+test tests::remove_many_releases_only_requested_snapshots_without_rewinding_head ... ok
+test tests::repeated_external_faults_preserve_the_first_uncertainty_reason ... ok
+test tests::replace_all_recovers_uncertain_state_atomically ... ok
+test tests::route_rpc_fallback_allows_only_bounded_global_and_account_lag ... ok
+test tests::rpc_snapshot_validation_rejects_old_head_and_same_slot_write_conflict ... ok
+test tests::same_slot_websocket_update_replaces_http_bootstrap_snapshot ... ok
+test tests::same_slot_websocket_update_wins_over_later_http_snapshot_timestamp ... ok
+test tests::stale_replays_keep_newer_snapshot ... ok
+test tests::spread_incoherence_rejected ... ok
+test tests::staleness_rejected ... ok
+
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs
+(target\debug\build\arb-strategy/4d170eb908fb3233\out\arb_strategy-4d170eb908fb3233.exe)
+
+running 212 tests
+test analytical::tests::jito_tip_policy_models_minimum_proportional_and_capped_regimes ... ok
+test analytical::tests::post_flash_gross_threshold_maps_to_analytical_input_boundary ... ok
+test analytical::tests::linear_bin_input_boundary_maps_through_the_preceding_pool_curve ... ok
+test analytical::tests::best_effort_returns_partial_coverage_edge_as_unproven_seed ... ok
+test analytical::tests::proportional_post_flash_tip_threshold_maps_to_correct_input ... ok
+test analytical::tests::proportional_jito_tip_does_not_move_the_stationary_principal ... ok
+test analytical::tests::rational_sqrt_uses_fixed_integer_precision ... ok
+test analytical::tests::optimize_uses_the_stepper_for_linear_then_hyperbolic_routes ... ok
+test analytical::tests::zero_rate_with_nonzero_minimum_fee_stays_in_fixed_fee_regime ... ok
+test bamos::tests::clmm_does_not_invent_geometric_ticks ... ok
+test analytical::tests::two_cpmm_composition_has_closed_form_optimum ... ok
+test bamos::tests::dlmm_boundaries_cap_at_max_boundaries ... ok
+test bamos::tests::dlmm_boundaries_empty_when_first_step_exceeds_total ... ok
+test bamos::tests::dlmm_boundaries_empty_when_first_step_is_zero ... ok
+test bamos::tests::dlmm_boundaries_empty_when_no_absorbable_input ... ok
+test analytical::tests::optimize_keeps_the_rational_solver_for_two_hyperbolic_legs ... ok
+test bamos::tests::dlmm_boundaries_filter_to_lo_hi ... ok
+test bamos::tests::real_capacities_replace_the_geometric_ladder ... ok
+test bamos::tests::dlmm_boundaries_geometric_ladder_only_without_real_capacities ... ok
+test clmm_dlmm::tests::fee_at_denominator_rejects ... ok
+test clmm_dlmm::tests::mint_mismatch_rejects ... ok
+test clmm_dlmm::tests::missing_bin_fee_rejects ... ok
+test clmm_dlmm::tests::start_at_bin_price_is_not_profitable ... ok
+test clmm_dlmm::tests::clmm_token0_input_matches_ceil_delta ... ok
+test analytical::tests::stepper_flash_fee_floor_keeps_the_root_in_its_regime ... ok
+test clmm_dlmm::tests::swapped_orientation_walks_sqrt_up ... ok
+test clmm_dlmm::tests::stop_is_fee_adjusted_price_not_bin_price ... ok
+test clmm_dlmm::tests::zero_liquidity_and_zero_price_reject ... ok
+test analytical::tests::stepper_loan_matches_the_rational_root_within_one_unit ... ok
+test clmm_dlmm::tests::flash_fee_moves_the_stop_up ... ok
+test costs::tests::double_entry_journal_balances_to_zero_in_every_unit ... ok
+test costs::tests::net_profit_waterfall_matches_scan3_regression ... ok
+test costs::tests::failed_tx_settles_fees_only_with_zero_residual ... ok
+test costs::tests::new_ata_rent_opening_and_refund_both_balance ... ok
+test costs::tests::loan_raw_to_lamports_uses_canonical_floor_semantics ... ok
+test costs::tests::oracle_rejects_stale_and_wide_confidence ... ok
+test costs::tests::token2022_fee_matches_onchain_ceiling_and_cap_semantics ... ok
+test costs::tests::wsol_identity_oracle_does_not_require_static_config ... ok
+test costs::tests::token2022_transfer_fee_rounds_up_and_caps_at_maximum ... ok
+test costs::tests::zero_tip_omits_jito_tip_line_and_still_balances ... ok
+test evaluation::tests::bidirectional_marginal_verdict_never_rejects_when_reverse_is_viable ... ok
+test evaluation::tests::dynamic_tip_matches_hand_computation ... ok
+test evaluation::tests::expected_value_is_floor_signed ... ok
+test evaluation::tests::landing_probability_multiplies_exactly ... ok
+test evaluation::tests::spread_filter_passes_profitable_direction ... ok
+test evaluation::tests::spread_filter_margin_and_unknown_paths ... ok
+test evaluation::tests::spread_filter_widens_clmm_secant_to_prevent_false_negative ... ok
+test evaluation::tests::stage2_to_stage4_ranking_prefers_absolute_net_times_probability ... ok
+test evaluation::tests::spread_filter_rejects_par_or_worse ... ok
+test external_cost_repricing_tests::dynamic_tip_repricing_preserves_quote_fees_and_replaces_external_costs ... ok
+test external_cost_repricing_tests::flash_fee_is_subtracted_exactly_once_in_plan_net ... ok
+test fee_decay::tests::candidate_eligibility_gates ... ok
+test external_cost_repricing_tests::repricing_rejects_unvalued_nonzero_lamport_costs_without_mutation ... ok
+test fee_decay::tests::decay_matches_all_three_regimes ... ok
+test fee_decay::tests::distance_from_reference_feeds_pre_decay_accumulator ... ok
+test fee_decay::tests::earliest_window_prefers_filter_boundary_then_full_decay ... ok
+test fee_decay::tests::kb_synthetic_base_and_variable_fees ... ok
+test fee_decay::tests::negative_elapsed_and_corrupt_inputs_reject ... ok
+test fee_decay::tests::watchlist_enqueue_evict_and_pop_due ... ok
+test fee_decay::tests::watchlist_supersede_skips_stale_heap_entries ... ok
+test fee_snapshot_tests::base_fee_overflow_and_zero_per_signature_rejected ... ok
+test fee_decay::tests::watchlist_evicts_on_any_leg_update ... ok
+test fee_snapshot_tests::base_fee_scales_with_billed_signatures_one_and_many ... ok
+test fee_snapshot_tests::classification_below_minimum_blames_first_stage_under_floor ... ok
+test fee_snapshot_tests::classification_profitable_shadow_requires_simulation ... ok
+test fee_snapshot_tests::classification_structural_failures_outrank_economics ... ok
+test fee_snapshot_tests::classification_waterfall_attributes_each_cost_stage ... ok
+test fee_snapshot_tests::congestion_scenarios_change_priority_and_net_once ... ok
+test fee_snapshot_tests::legacy_priority_fee_is_ceil_price_times_limit ... ok
+test fee_snapshot_tests::percentile_nearest_rank_and_v1_sample_conversion ... ok
+test fee_snapshot_tests::snapshot_immutable_repricings_and_validation ... ok
+test fee_snapshot_tests::snapshot_projection_reprices_without_double_counting ... ok
+test fee_snapshot_tests::tip_with_bundles_disabled_rejected_and_zero_tip_allowed ... ok
+test fee_snapshot_tests::v1_priority_is_absolute_and_never_cu_scaled ... ok
+test graph::depth_sizing::analytic_inverse_tests::analytic_inverse_checks_each_segment_without_global_monotonicity ... ok
+test graph::depth_sizing::analytic_inverse_tests::analytic_inverse_maps_constant_product_segment ... ok
+test graph::depth_sizing::analytic_inverse_tests::analytic_inverse_maps_linear_segment_and_exact_neighbors ... ok
+test analytical::tests::sqrt_ratio_q256_matches_sqrt_fixed_within_one_unit ... ok
+test graph::depth_sizing::analytic_inverse_tests::analytic_inverse_returns_no_candidate_outside_profile_coverage ... ok
+test graph::tests::bellman_budget_evaluates_complete_union_when_it_fits ... ok
+test graph::tests::bellman_candidate_union_reserves_budget_for_depth_boundaries ... ok
+test graph::tests::bellman_budget_preserves_depth_boundaries_when_sampling ... ok
+test graph::tests::depth_boundary_sampler_represents_each_path_group_before_oversampling_dense_groups ... ok
+test graph::tests::directed_graph_discovers_two_pool_and_three_pool_cycles_without_repeating_pools ... ok
+test graph::tests::depth_boundary_mapping_does_not_assume_contiguous_feasibility ... ok
+test graph::tests::duplicate_pool_registration_keeps_graph_pool_count_and_edges_idempotent ... ok
+test graph::tests::golden_section_points_are_integer_bounded_and_strictly_ordered ... ok
+test graph::tests::execution_shim_projects_first_and_last_hops_with_exact_totals ... ok
+test graph::tests::fixed_route_depth_boundaries_map_to_loan_inputs_through_exact_prefix ... ok
+test graph::tests::multi_hop_rejects_repeated_pool ... ok
+test graph::tests::multi_hop_budget_keeps_interval_interiors_apart_from_breakpoints ... ok
+test graph::tests::multi_hop_topology_rejects_incoherent_snapshot_before_route_decode ... ok
+test graph::tests::multi_hop_sizing_finds_profit_above_unprofitable_minimum ... ok
+test graph::tests::bellman_search_selects_the_best_exact_pool_path_and_sizes_by_depth_candidates ... ok
+test graph::tests::impact_limited_multi_hop_sizing_rejects_oversized_exact_quotes ... ok
+test graph::tests::downstream_depth_boundary_is_inverted_through_exact_prefix_quotes ... ok
+test graph::tests::three_hop_evaluation_chains_exact_hop_outputs_and_ranks_and_sizes ... ok
+test graph::tests::tip_convergence_fails_closed_when_the_policy_oscillates ... ok
+test graph::tests::tip_convergence_resizes_under_tip_inclusive_costs_and_stays_consistent ... ok
+test marginal_stepper::tests::zero_price_liquidity_or_fee_denominator_is_rejected ... ok
+test marginal_stepper::tests::bin_edge_does_not_enter_the_next_bin ... ok
+test min_profit_floor_tests::non_wsol_floor_uses_conservative_ceiling_conversion ... ok
+test min_profit_floor_tests::positive_reference_floor_rejects_missing_or_invalid_price ... ok
+test min_profit_floor_tests::wsol_identity_floor_matches_lamports_and_respects_raw_floor ... ok
+test marginal_stepper::tests::incomplete_positive_tail_falls_back ... ok
+test mint_identity_tests::different_decimals_or_token_program_reject_the_route ... ok
+test min_profit_floor_tests::zero_reference_floor_keeps_legacy_raw_threshold_without_an_oracle ... ok
+test mint_identity_tests::loop_direction_resolution_rejects_incoherent_snapshot_before_pool_decode ... ok
+test mint_identity_tests::matching_mint_program_and_decimals_pass ... ok
+test optimizer::tests::adaptive_budget_is_bounded_and_grows_with_domain_width ... ok
+test optimizer::tests::boundary_candidates_include_both_sides_and_deduplicate ... ok
+test optimizer::tests::candidate_priority_keeps_analytic_before_grid_fill ... ok
+test optimizer::tests::candidates_are_exhaustive_when_budget_covers_small_integer_domain ... ok
+test marginal_stepper::tests::interior_cross_stops_inside_the_bin ... ok
+test optimizer::tests::candidates_cover_endpoints_and_dedup ... ok
+test optimizer::tests::candidate_priority_samples_boundaries_without_losing_endpoints ... ok
+test optimizer::tests::candidates_thin_to_budget_keeping_endpoints ... ok
+test optimizer::tests::concentrated_range_has_a_finite_range_endpoint_cap ... ok
+test optimizer::tests::candidates_single_point_domain ... ok
+test optimizer::tests::cpmm_boundary_mapping_inverts_constant_product_curve ... ok
+test optimizer::tests::cpmm_reference_reserve_is_not_a_hard_depth_cap ... ok
+test optimizer::tests::depth_cap_scales_with_utilization_and_safety_bps ... ok
+test optimizer::tests::cpmm_boundary_mapping_rejects_asymptote ... ok
+test optimizer::tests::equalization_estimate_decimals_do_not_distort ... ok
+test optimizer::tests::equalization_estimate_matches_linearized_hand_computation ... ok
+test optimizer::tests::equalization_estimate_rejects_inverted_or_flat_spread ... ok
+test optimizer::tests::ev_winner_requires_positive_scored_net ... ok
+test optimizer::tests::equalization_estimate_rejects_unknown_rate ... ok
+test optimizer::tests::hydrated_discrete_leg_a_provides_a_finite_depth_cap ... ok
+test optimizer::tests::integer_square_root_is_exact_at_boundaries ... ok
+test optimizer::tests::global_grid_covers_a_wide_domain_multiplicatively ... ok
+test optimizer::tests::landing_probability_prefers_tracker_then_prior_then_none ... ok
+test optimizer::tests::scored_objective_prefers_expected_value_then_net_profit ... ok
+test optimizer::tests::segment_analytic_candidates_are_sampled_before_global_grid ... ok
+test optimizer::tests::interval_samples_keep_a_reserved_share_apart_from_breakpoints ... ok
+test optimizer::tests::top_k_evaluated_sizes_is_bounded_by_eight ... ok
+test optimizer::tests::prioritize_candidates_does_not_starve_global_grid_when_dense ... ok
+test optimizer::tests::two_cpmm_closed_form_matches_zero_fee_hand_window ... ok
+test optimizer::tests::two_cpmm_closed_form_moves_with_the_flash_fee ... ok
+test optimizer::token_extension_rejection_tests::empty_pool_liquidity_at_min_loan_aborts_but_larger_amount_continues ... ok
+test optimizer::tests::unavailable_flash_fee_is_not_treated_as_zero_for_analytic_hints ... ok
+test optimizer::tests::candidates_cover_wide_domains_without_blind_gap ... ok
+test optimizer::token_extension_rejection_tests::token_extension_errors_are_not_retried_for_more_loan_sizes ... ok
+test risk::tests::admitted_execution_rejects_tampered_message ... ok
+test risk::tests::admitted_execution_binds_plan_snapshot_and_ledger ... ok
+test risk::tests::check_enforces_both_limits_and_unlimited_disables ... ok
+test risk::tests::daily_loss_accumulates_and_resets_next_day ... ok
+test risk::tests::daily_loss_does_not_reset_when_wall_clock_moves_backwards ... ok
+test risk::tests::hourly_loss_uses_trailing_window_and_offsets_same_window_profits ... ok
+test marginal_stepper::tests::tick_boundary_crosses_inside_the_next_tick ... ok
+test risk::tests::multi_hop_gate_admits_positive_plan_with_full_dynamic_costs ... ok
+test optimizer::tests::production_budget_keeps_interval_interiors_when_breakpoints_are_dense ... ok
+test risk::tests::multi_hop_gate_rejects_excessive_and_unknown_price_impact ... ok
+test risk::tests::auto_recovery_cannot_clear_a_latched_manual_stop ... ok
+test risk::tests::clearing_the_marker_file_lifts_a_manual_only_stop ... ok
+test risk::tests::manual_marker_stop_survives_the_auto_reset_timeout ... ok
+test risk::tests::multi_hop_gate_rejects_net_below_threshold_before_composition ... ok
+test risk::tests::multi_hop_gate_rejects_priority_fee_and_tip_over_caps ... ok
+test risk::tests::plan_fingerprint_changes_with_every_bound_field ... ok
+test risk::tests::pool_exposure_record_and_release_restores_cap_headroom ... ok
+test risk::tests::trade_rate_uses_a_rolling_minute ... ok
+test risk::tests::two_leg_gate_rejects_excessive_and_unknown_price_impact ... ok
+test risk::tests::price_impact_guard_enforces_limit_and_rejects_unknown_hops ... ok
+test risk::tests::poisoned_lock_does_not_disable_limits ... ok
+test risk::tests::kill_switch_tracks_reason_marker_file_and_reset ... ok
+test segments::tests::binary_inverse_reaches_boundary_and_predecessor_does_not ... ok
+test segments::tests::breakpoint_neighbors_stay_inside_bounds ... ok
+test risk::tests::restart_with_a_present_marker_re_latches_the_manual_stop ... ok
+test segments::tests::breakpoint_search_golden_refinement_respects_eval_budget ... ok
+test segments::tests::discrete_ladder_fallback_is_not_used_for_ticks ... ok
+test segments::tests::clmm_route_refines_between_real_breakpoints_without_a_complete_curve ... ok
+test segments::tests::endpoint_breakpoint_is_not_refined ... ok
+test segments::tests::dlmm_route_refines_between_real_breakpoints_when_curve_is_incomplete ... ok
+test segments::tests::golden_refinement_does_not_abort_on_infeasible_probe ... ok
+test segments::tests::golden_refinement_finds_interior_peak_of_unimodal_objective ... ok
+test segments::tests::golden_refinement_probes_remaining_interior_point_when_cuts_coincide ... ok
+test segments::tests::incomplete_curve_still_refines_between_neighboring_breakpoints ... ok
+test segments::tests::interval_samples_add_geometric_probe_on_wide_intervals_only ... ok
+test segments::tests::interval_samples_hit_quartiles_and_stay_inside_knots ... ok
+test segments::tests::marginal_reject_does_not_evaluate_profit ... ok
+test segments::tests::probe_that_lands_on_a_breakpoint_is_clamped_or_rejected ... ok
+test segments::tests::interval_samples_respect_the_global_cap ... ok
+test segments::tests::ternary_refinement_finds_interior_peak_of_unimodal_objective ... ok
+test segments::tests::refined_size_stays_inside_the_best_neighbors ... ok
+test segments::tests::two_hop_segment_path_requotes_and_uses_existing_tip_score ... ok
+test single_bin::tests::drain_cap_binds_and_is_safe ... ok
+test single_bin::tests::degenerate_inputs_yield_none ... ok
+test single_bin::tests::drain_cap_with_bin_fee_stays_safe ... ok
+test single_bin::tests::inverted_spread_yields_none ... ok
+test single_bin::tests::fee_heavier_than_edge_yields_none ... ok
+test slot_cadence::tests::fast_cluster_never_tightens_below_the_floor ... ok
+test slot_cadence::tests::first_sample_is_seeded_then_ewma_smooths ... ok
+test slot_cadence::tests::healthy_cadence_keeps_configured_floor ... ok
+test slot_cadence::tests::slow_cluster_loosens_up_to_the_cap ... ok
+test single_bin::tests::fees_hand_computation ... ok
+test slot_cadence::tests::unknown_cadence_returns_configured_floor ... ok
+test slot_cadence::tests::zero_slot_or_time_deltas_are_ignored ... ok
+test tx_limits::tests::closing_min_out_a_is_exact_at_30bps_slippage ... ok
+test tx_limits::tests::engine_risk_path_and_scanner_env_path_produce_identical_min_outputs ... ok
+test tx_limits::tests::final_swap_floor_checks_negative_threshold_and_overflow ... ok
+test tx_limits::tests::final_swap_floor_rejects_inconsistent_profit_ledger ... ok
+test tx_limits::tests::final_tip_repricing_raises_the_closing_min_out_floor ... ok
+test tx_limits::tests::final_swap_floor_covers_repayment_costs_and_minimum_net_profit ... ok
+test tx_limits::tests::multi_hop_closing_floor_reverts_when_profit_floor_is_not_met ... ok
+test tx_limits::tests::multi_hop_floors_are_exact_upstream_and_profit_floored_on_closing_hop ... ok
+test tx_limits::tests::risk_config_overrides_propagate_into_limits ... ok
+test tx_limits::tests::scanner_defaults_match_risk_config_defaults ... ok
+test single_bin::tests::zero_fee_hand_computation ... ok
+test single_bin::tests::drain_cap_never_overshoots_bin ... ok
+test graph::tests::two_pool_sizing_maximizes_cycle_net_not_first_swap_output ... ok
+test clmm_dlmm::tests::higher_second_bin_fee_is_not_ignored ... ok
+test single_bin::tests::closed_form_matches_brute_force ... ok
+
+test result: ok. 212 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s
+
+     Running tests\borrow_sizing_differential.rs
+(target\debug\build\arb-strategy/dfe167ea791d4319\out\borrow_sizing_differential-dfe167ea791d4319.exe)
+
+running 16 tests
+test differential_multipeak_route_finds_narrow_secondary_peak ... ok
+test oracle_5000_scenarios_production_vs_brute_force ... ignored, 5000-scenario exhaustive suite; run explicitly in --release via -- --ignored
+test differential_dlmm_bins_and_clmm_ticks_match_exhaustive ... ok
+test prop_exact_quote_waterfall_no_double_counting_and_bounds_respected ... ok
+test regression_2hop_multipeak_refinement_finds_narrow_secondary_peak ... ok
+test regression_boundary_enumeration_counts_truncation_dedup_empty_and_legacy_fallback ... ok
+test regression_shrinking_step_refinement_finds_off_grid_peak ... ok
+test regression_stale_pass1_tip_does_not_reject_smaller_profitable_candidate ... ok
+test differential_three_hop_matches_exhaustive ... ok
+test regression_unsupported_adapter_marks_incomplete_and_never_accepts_empty_as_complete ... ok
+test differential_cpmm_closed_form_optimizer_and_exhaustive ... ok
+test comparison_golden_section_adaptive_boundary_and_exhaustive ... ok
+test differential_multibin_dlmm_20_and_40_bins_shallow_and_deep_match_exhaustive ... ok
+test oracle_500_scenarios_production_vs_brute_force ... ok
+test benchmark_100_500_1000_route_candidates ... ok
+test oracle_1000_multiprotocol_dlmm_dammv2_clmm_cpmm_vs_brute_force ... ok
+
+test result: ok. 15 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 11.69s
+
+     Running tests\boundary_perf.rs
+(target\debug\build\arb-strategy/0a7d8ef22aeeda1b\out\boundary_perf-0a7d8ef22aeeda1b.exe)
+
+running 1 test
+test boundary_enumeration_zero_alloc_and_throughput_benchmark ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.69s
+
+     Running tests\composition.rs
+(target\debug\build\arb-strategy/e281c29248edc0a6\out\composition-e281c29248edc0a6.exe)
+
+running 43 tests
+test dex_fee_ledger_is_observability_only_and_never_double_subtracted ... ok
+test combined_flash_dex_token_and_lamport_costs_are_counted_once ... ok
+test disconnected_mid_mint_is_a_routing_error ... ok
+test evaluate_loop_and_risk_gate_reject_identical_pools_and_sum_duplicate_ledger_fees ... ok
+test fast_analytical_optimizer_enforces_configured_finite_depth_cap ... ok
+test feasible_sized_plans_require_nonzero_hop_outputs ... ok
+test kamino_fee_is_counted_once_in_net ... ok
+test depth_utilization_bps_monotonically_tightens_the_candidate_ceiling ... ok
+test lamport_costs_convert_conservatively_ceil ... ok
+test multi_hop_tip_convergence_converges_on_real_adapters ... ok
+test optimizer_falls_back_without_depth_profiles ... ok
+test constant_landing_probability_keeps_the_max_net_size ... ok
+test ev_rerank_cannot_select_a_non_positive_net_over_a_positive_one ... ok
+test optimizer_finds_better_size_than_the_minimum ... ok
+test optimizer_rejects_invalid_bounds ... ok
+test optimizer_reports_infeasible_domain_explicitly ... ok
+test missing_landing_probability_skips_ev_rerank ... ok
+test optimizer_respects_budget_and_counts_skips ... ok
+test optimizer_prefers_the_profitable_pool_pair ... ok
+test optimizer_scored_api_uses_the_caller_objective ... ok
+test optimizer_selects_max_net_after_size_dependent_jito_tip ... ok
+test dlmm_fixture_does_not_take_a_cpmm_closed_form_seed_without_exact_quotes ... ok
+test profitable_loop_net_equals_gross_minus_costs ... ok
+test dlmm_fixture_search_matches_exhaustive_net_across_an_inverted_breakpoint ... ok
+test risk_gate_enforces_mint_allowlist_including_mid ... ok
+test risk_gate_admits_profitable_plan ... ok
+test optimizer_respects_each_pool_depth_without_linearizing_leg_b_into_a_hard_cap ... ok
+test risk_gate_enforces_pool_allowlist ... ok
+test risk_gate_enforces_priority_fee_cap ... ok
+test risk_gate_ignores_legacy_notional_cap ... ok
+test risk_gate_kill_switch_blocks_everything ... ok
+test risk_gate_rejects_below_threshold ... ok
+test risk_gate_rejects_stale_head ... ok
+test search_flash_fee_fraction_never_rejects_exact_profitable_loop ... ok
+test optimizer_selects_the_size_with_maximum_profit_after_all_modeled_costs ... ok
+test unvaluable_costs_reject_never_omit ... ok
+test zero_liquidity_leg_rejects_explicitly ... ok
+test size_dependent_tip_can_make_a_smaller_size_the_ev_winner ... ok
+test adaptive_zero_budget_terminates_with_bounded_evaluations ... ok
+test cpmm_closed_form_seed_tracks_exhaustive_best_and_optimizer_matches_net ... ok
+test optimizer_selects_interior_peak_that_is_not_a_breakpoint ... ok
+test optimizer_regret_is_bounded_against_exhaustive_integer_curve_oracle ... ok
+test tip_sizing_maximizes_net_profit_after_fees_not_a_depth_breakpoint ... ok
+
+test result: ok. 43 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.43s
+
+     Running unittests src\lib.rs (target\debug\build\arb-tx/122a344bc3c9d127\out\arb_tx-122a344bc3c9d127.exe)
+
+running 48 tests
+test ata_inventory::tests::insufficient_wallet_sol_is_a_readiness_error_not_negative_profit ... ok
+test ata_inventory::tests::foreign_owner_entries_are_rejected ... ok
+test ata_inventory::tests::existing_ata_needs_zero_creation_funding ... ok
+test ata_inventory::tests::cleanup_plan_recovers_rent_separately_from_trading_profit ... ok
+test ata_inventory::tests::missing_ata_requires_funding_but_not_route_profit_deduction ... ok
+test ata_inventory::tests::nonzero_dust_is_protected_and_never_auto_disposed ... ok
+test ata_inventory::tests::rent_values_match_canonical_exempt_minimums ... ok
+test ata_inventory::tests::inventory_refresh_after_creation_records_existing_zero_balance ... ok
+test ata_inventory::tests::protected_active_account_is_never_closed_even_when_empty ... ok
+test ata_inventory::tests::wsol_close_recovers_wrapped_sol_and_rent ... ok
+test ata_inventory::tests::token_2022_restricted_and_frozen_accounts_are_kept ... ok
+test ata_inventory::tests::zero_balance_unprotected_account_is_closable ... ok
+test tests::append_dont_front_account_requires_jitodontfront_prefix ... ok
+test ata_inventory::tests::multiple_hops_and_routes_sharing_a_mint_deduplicate_to_one_requirement ... ok
+test tests::compose_rejects_priority_fee_above_cap ... ok
+test tests::compose_rejects_when_closing_leg_cannot_repay ... ok
+test tests::compose_rejects_tip_above_cap_and_zero_tip ... ok
+test tests::associated_token_create_instruction_uses_canonical_idempotent_accounts ... ok
+test tests::composition_cost_caps_reject_excess_priority_fee_and_tip ... ok
+test tests::cost_ledger_reconciles_total_lamports ... ok
+test tests::fee_snapshot_matches_composed_transaction_exactly ... ok
+test tests::heap_size_bounds_are_enforced ... ok
+test tests::composed_flash_arb_orders_tip_borrow_swap_a_swap_b_repay_and_seals_v1 ... ok
+test tests::golden_minimum_tip_bump_is_the_net_the_risk_gate_admits ... ok
+test tests::message_cap_above_4096_is_a_typed_rejection ... ok
+test tests::priority_fee_above_configured_cap_is_rejected ... ok
+test tests::repeated_instruction_references_dedup_into_one_static_key ... ok
+test tests::signature_fee_counts_multi_signer_and_ed25519_precompile ... ok
+test tests::signature_fee_counts_three_required_signers_and_secp256k1_precompile ... ok
+test tests::signer_policy_accepts_allowlisted_tip_and_program ... ok
+test tests::seal_message_v1_enforces_priority_fee_and_message_size_constraints ... ok
+test tests::keypair_material_round_trips_into_the_v1_signer ... ok
+test tests::offline_multi_hop_v1_composition_orders_instructions_validates_metas_and_seals_v1 ... ok
+test tests::signer_policy_counts_precompile_signatures_in_transaction_value_cap ... ok
+test tests::signer_policy_rejects_non_transfer_system_instruction_and_rogue_signer ... ok
+test tests::signer_policy_rejects_unallowlisted_program ... ok
+test tests::signer_policy_rejects_oversized_tip_priority_fee_and_tx_value ... ok
+test tests::signer_policy_rejects_unallowlisted_tip_destination ... ok
+test tests::token_flow_audit_rejects_discounted_intermediate_floor_both_directions ... ok
+test tests::unsigned_wire_signatures_are_zeroed_tail_slots ... ok
+test tests::v1_budget_over_max_cu_is_rejected ... ok
+test tests::v1_budget_rejects_loaded_accounts_data_size_above_64mib ... ok
+test tests::v1_budget_zero_cu_is_rejected ... ok
+test tests::v1_budget_zero_data_limit_is_rejected ... ok
+test tests::v1_envelope_starts_with_version_byte_and_fits_the_cap ... ok
+test tests::v1_message_compiles_with_config_and_dedups_static_keys ... ok
+test tests::v1_rejects_more_than_64_inline_addresses_without_alt_fallback ... ok
+test tests::v1_wire_roundtrips_deserializes_and_verifies_ed25519_signatures ... ok
+
+test result: ok. 48 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\compose.rs (target\debug\build\arb-tx/dfd4a42391f3e4dc\out\compose-dfd4a42391f3e4dc.exe)
+
+running 12 tests
+test min_out_below_total_repayment_rejects ... ok
+test cost_mismatch_between_plan_and_composition_rejects ... ok
+test full_transaction_composes_in_canonical_order ... ok
+test composed_priority_fee_must_match_plan_costs ... ok
+test priority_fee_above_cap_does_not_reject_for_the_cap ... ok
+test multi_hop_flash_arb_composes_three_dlmm_pools_and_roundtrips_v1 ... ok
+test multi_hop_tip_precedes_borrow_and_repay_encodes_that_index ... ok
+test missing_wallet_atas_are_created_before_borrow_and_preserve_signature_fee ... ok
+test seal_enforces_v1_size_cap_and_unique_static_keys ... ok
+test tip_above_cap_rejects_and_zero_tip_rejects ... ok
+test tip_shifts_borrow_index_to_one ... ok
+test sealed_v1_envelope_signs_and_serializes_base64 ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\two_pool_dlmm.rs (target\debug\build\arb-tx/f5e53257e535bfe6\out\two_pool_dlmm-f5e53257e535bfe6.exe)
+
+running 10 tests
+test incoherent_snapshot_slots_are_rejected ... ok
+test equal_pool_prices_yield_no_gross_profit_and_negative_net_profit ... ok
+test missing_bin_array_rejects_the_two_pool_evaluation ... ok
+test different_active_bins_are_quoted_from_each_pools_own_state ... ok
+test atomic_composition_links_both_pools_swaps_and_seals_to_v1 ... ok
+test multi_bin_traversal_across_bin_arrays_composes_every_required_account ... ok
+test both_directions_evaluated_and_only_the_dislocated_direction_is_profitable ... ok
+test oversized_trade_is_rejected_when_pool_liquidity_is_insufficient ... ok
+test different_fee_configurations_increase_leg_costs_and_reduce_net_profit ... ok
+test quote_state_drift_blocks_atomic_composition ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src\lib.rs (target\debug\build\arb-types/3953ff86c3651ac8\out\arb_types-3953ff86c3651ac8.exe)
+
+running 7 tests
+test opportunity::tests::breakdown_preserves_integer_net_profit ... ok
+test tests::empty_view_is_rejected ... ok
+test tests::coherence_includes_clock_slot_in_the_spread ... ok
+test tests::digest_is_stable ... ok
+test tests::fee_ledger_counts_once_per_component ... ok
+test tests::fee_ledger_totals_saturate_instead_of_wrapping ... ok
+test tests::coherence_rejects_spread ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\main.rs (target\debug\build\bot/9cbbdbc2a9566127\out\bot-9cbbdbc2a9566127.exe)
+
+running 149 tests
+test ata_inventory::tests::empty_setup_needs_no_funding_check ... ok
+test ata_inventory::tests::universe_requirements_deduplicate_across_routes ... ok
+test ata_inventory::tests::observe_snapshots_records_existing_and_missing ... ok
+test cycle::route_universe_graph_tests::bot_static_and_hot_gate_integration_enforces_token2022_and_degrades_safely_in_shadow ... ok
+test cycle::route_universe_graph_tests::expired_subscription_lease_candidates_are_lru_and_never_include_protected_or_active_keys ... ok
+test cycle::route_universe_graph_tests::hydration_cursor_advances_only_by_routes_actually_scanned ... ok
+test cycle::route_universe_graph_tests::loop_prices_reject_zero_and_scale_decimals_accurately ... ok
+test cycle::route_universe_graph_tests::multi_hop_http_hydration_prioritizes_required_and_deduplicates_keys ... ok
+test cycle::route_universe_graph_tests::multi_hop_dirty_keys_filter_keeps_only_affected_routes_and_ignores_clock ... ok
+test cycle::route_universe_graph_tests::relieve_feed_pressure_coalesces_per_pubkey_and_replays_into_store_and_dirty_keys ... ok
+test cycle::route_universe_graph_tests::relieve_feed_pressure_preserves_disconnect_barrier_and_marks_uncertain_on_overflow ... ok
+test cycle::route_universe_graph_tests::cached_ata_inventory_skips_http_fetch_until_cache_miss_or_uncertain ... ok
+test cycle::route_universe_graph_tests::route_graph_from_inventory_populates_real_mechanism_and_rates ... ok
+test cycle::route_universe_graph_tests::wallet_receiving_ata_preflight_checks_owner_mint_and_initialized_state ... ok
+test cycle::route_universe_graph_tests::saturating_i128_to_i64_clamps_extremes ... ok
+test audit::tests::file_log_writer_is_a_valid_make_writer ... ok
+test feed::feed_batch_barrier_tests::account_subscription_limit_uses_safe_default_and_hard_ceiling ... ok
+test feed::feed_batch_barrier_tests::drain_websocket_shards_does_not_stall_ready_shard_behind_quiet_shard_zero ... ok
+test cycle::route_universe_graph_tests::ws_dirty_key_invalidates_only_dependent_loops ... ok
+test feed::feed_batch_barrier_tests::drain_websocket_shards_round_robin_prevents_shard_zero_starvation ... ok
+test feed::feed_batch_barrier_tests::queued_disconnect_invalidates_earlier_account_batches_only ... ok
+test feed::feed_batch_barrier_tests::feed_state_degrade_and_store_uncertain_recovery_transition ... ok
+test feed::feed_batch_barrier_tests::subscription_lifecycle_aggregation_sums_and_takes_freshest_age ... ok
+test feed::feed_batch_barrier_tests::subscribe_deadline_in_the_past_defers_without_touching_shards ... ok
+test feed::feed_batch_barrier_tests::shard_selection_reuses_freed_capacity_before_allocating_another_socket ... ok
+test lifecycle::cycle_limit_tests::max_cycles_budget_is_not_overshot ... ok
+test feed::feed_batch_barrier_tests::ws_shard_size_defaults_to_400_and_clamps_within_safe_bounds ... ok
+test feed::feed_batch_barrier_tests::ws_subscribe_burst_and_pacing_default_and_clamp ... ok
+test live_submit::tests::second_loop_is_not_executed_after_one_live_submit ... ok
+test live_submit::tests::simulation_only_does_not_consume_the_one_submit_budget ... ok
+test live_submit::tests::bundle_submit_consumes_the_same_budget ... ok
+test live_submit::tests::unlimited_budget_executes_every_loop ... ok
+test metrics_server::tests::route_get_metrics_serves ... ok
+test metrics_server::tests::route_get_metrics_with_query_serves ... ok
+test metrics_server::tests::route_non_get_on_metrics_is_method_not_allowed ... ok
+test metrics_server::tests::route_root_and_garbage_paths_are_not_found ... ok
+test metrics_server::tests::route_malformed_request_line_is_not_found ... ok
+test metrics_server::tests::socket_malformed_request_line_returns_404_without_metrics ... ok
+test metrics_server::tests::socket_garbage_path_returns_404_without_metrics ... ok
+test metrics_server::tests::socket_get_metrics_returns_200_with_prometheus_body ... ok
+test metrics_server::tests::socket_post_metrics_returns_405_with_allow_without_metrics ... ok
+test metrics_server::tests::socket_root_returns_404_without_metrics ... ok
+test oracle::tests::effective_price_age_bound_is_protocol_capped_by_local ... ok
+test oracle::tests::kamino_price_freshness_uses_cluster_clock_not_host_clock ... ok
+test audit::tests::logger_persists_valid_json_lines ... ok
+test pending::tests::missing_expected_fee_component_remains_unknown_not_zero ... ok
+test pending::tests::explicitly_recorded_zero_fee_component_remains_zero ... ok
+test pending::tests::saturating_deviation_clamps_instead_of_wrapping ... ok
+test pending::tests::tip_allowlist_rejects_empty_and_unknown_accounts ... ok
+test pending::tests::strip_clock_slot_lag_ignores_only_clock_slot_lag ... ok
+test pool_bundle::tests::mix_fingerprint_is_deterministic_and_sensitive ... ok
+test pool_bundle::tests::loop_discovery_fingerprint_tracks_layout_changes ... ok
+test pool_bundle::tests::pool_bundle_cache_honors_fingerprint ... ok
+test audit::tests::rotating_file_appends_and_rotates ... ok
+test realized_pnl_ledger::tests::conflicting_duplicate_and_imbalanced_double_entry_fail_closed ... ok
+test audit::tests::channel_overflow_drops_without_blocking ... ok
+test realized_pnl_ledger::tests::raw_replay_uses_conservative_signed_rounding_for_fractional_values ... ok
+test route_identity::tests::different_hop_order_is_not_deduplicated ... ok
+test route_identity::tests::different_swap_direction_is_not_deduplicated ... ok
+test feed::feed_batch_barrier_tests::drain_websocket_shards_wakes_promptly_when_shard_two_emits_mid_wait ... ok
+test route_identity::tests::different_flash_reserve_is_not_deduplicated ... ok
+test route_identity::tests::identical_ordered_routes_have_the_same_identity ... ok
+test pending::tests::historical_record_is_immutable_when_config_valuation_changes ... ok
+test router::dex_registry_tests::testnet_registry_rejects_unverified_dex_deployments ... ok
+test router::dex_registry_tests::devnet_registry_binds_devnet_raydium_programs_and_skips_damm ... ok
+test router::dex_registry_tests::production_registry_routes_dlmm_and_raydium_cpmm_by_pool_owner ... ok
+test rpc::rpc_provider_tests::live_configuration_without_an_rpc_endpoint_fails_closed ... ok
+test rpc::rpc_provider_tests::merge_chunk_results_keeps_partial_progress_and_fails_only_on_total_failure ... ok
+test rpc::rpc_provider_tests::provider_ids_never_include_query_or_userinfo_credentials ... ok
+test realized_pnl_ledger::tests::actual_wallet_token_deltas_survive_realized_ledger_restart ... ok
+test startup_env_tests::assignment_without_equals_is_still_rejected ... ok
+test startup_env_tests::explicit_empty_process_env_wins_over_dotenv_value ... ok
+test startup_env_tests::rust_log_debug_keeps_app_level_but_caps_credential_bearing_deps ... ok
+test startup_env_tests::log_filter_defaults_to_info_with_caps_and_recovers_from_invalid_spec ... ok
+test startup_env_tests::utf8_bom_does_not_reject_a_leading_comment ... ok
+test rpc::rpc_provider_tests::rpc_fetcher_respects_429_retry_after_cooldown_without_splitting ... ok
+test pending::tests::background_reconciliation_worker_offloads_finalized_tx_and_syncs_state ... ok
+test submission_journal::tests::expected_profit_option_reads_legacy_numbers_and_preserves_missing_values ... ok
+test realized_pnl_ledger::tests::insert_is_idempotent_across_restart ... ok
+test submission_journal::tests::insert_and_terminal_transition_are_idempotent ... ok
+test submission_journal::tests::corrupt_journal_fails_closed ... ok
+test transaction_reconciliation::tests::aggregates_wallet_token_deltas_across_atas_and_account_lifecycle ... ok
+test rpc::rpc_provider_tests::rpc_fetcher_routes_through_pooled_transport_and_obeys_quota_manager ... ok
+test transaction_reconciliation::tests::parses_v1_base_priority_and_compute_metadata_when_present ... ok
+test transaction_reconciliation::tests::failed_finalized_transaction_books_network_fee_only ... ok
+test transaction_reconciliation::tests::negative_token_pnl_rounds_away_from_zero ... ok
+test transaction_reconciliation::tests::reconciles_exact_token_delta_fee_tip_and_ata_rent ... ok
+test transaction_reconciliation::tests::reconciles_token2022_transfer_fee_zero_tip_multisig_and_priority_in_meta_fee ... ok
+test transaction_reconciliation::tests::reconciles_wsol_flash_loan_profit_without_lamport_double_count ... ok
+test transaction_reconciliation::tests::rejects_non_v1_finalized_transactions_without_transaction_config ... ok
+test transaction_reconciliation::tests::rejects_duplicate_wallet_token_balance_for_an_account_index ... ok
+test transaction_reconciliation::tests::refuses_unexplained_wallet_movement ... ok
+test submission_journal::tests::finalized_outcome_and_metadata_survive_restart ... ok
+test transports::simulation_cu_tests::block_height_populates_cache_on_miss ... ok
+test transports::simulation_cu_tests::simulation_cu_is_required_and_never_defaults_to_zero ... ok
+test transports::simulation_cu_tests::blockhash_source_caches_2500ms_and_populates_height_without_sequential_blocking ... ok
+test cycle::route_universe_graph_tests::every_selected_pool_is_registered_once_in_the_route_graph ... ok
+test universe::tests::active_reserve_filter_drops_stale_isolated_and_prefers_fresh_liquid_reserve ... ok
+test universe::tests::automatic_inventory_api_fetch_fails_closed_off_mainnet ... ok
+test universe::tests::bottleneck_rank_demotes_pair_with_zero_liquidity_second_pool ... ok
+test universe::tests::bounded_two_leg_generation_stops_early_and_prioritizes_liquidity ... ok
+test universe::tests::circuit_breaker_opens_after_threshold_and_half_opens_after_cooldown ... ok
+test universe::tests::bounded_two_leg_loops_emit_deepest_pair_first_under_budget ... ok
+test universe::tests::classify_dex_falls_back_to_the_damm_v1_program_id ... ok
+test universe::tests::classify_dex_falls_back_to_the_dlmm_pro_program_id ... ok
+test universe::tests::classify_dex_falls_back_to_the_dlmm_program_id ... ok
+test universe::tests::classify_dex_falls_back_to_the_raydium_amm_v4_program_id ... ok
+test universe::tests::classify_dex_falls_back_to_the_raydium_stable_program_id ... ok
+test universe::tests::classify_dex_prefers_an_explicit_dex_hint ... ok
+test universe::tests::dedupe_inventory_pools_keeps_first_per_key_and_dex ... ok
+test universe::tests::deep_default_filters_reject_shallow_and_unknown_depth_pools ... ok
+test universe::tests::classify_dex_rejects_an_unknown_program_id ... ok
+test universe::tests::depth_rank_is_tvl_only_so_deeper_pools_always_outrank_active_shallow_ones ... ok
+test submission_journal::tests::bundle_correlation_and_context_survive_restart ... ok
+test universe::tests::damm_v1_pool_from_keeps_constant_product_and_applies_fee_cap ... ok
+test universe::tests::env_override_still_disables_or_lowers_the_deep_floors ... ok
+test universe::tests::filter_reject_reason_attributes_first_reject_in_order ... ok
+test universe::tests::inventory_cluster_validation_accepts_matching_onchain_snapshot ... ok
+test universe::tests::inventory_cluster_validation_rejects_mainnet_snapshot_on_devnet ... ok
+test universe::tests::inventory_cluster_validation_rejects_untagged_legacy_snapshot ... ok
+test universe::tests::meteora_empty_page_is_terminal_without_rows ... ok
+test universe::tests::meteora_full_page_with_next_is_not_terminal ... ok
+test universe::tests::meteora_page_funnel_invariant_holds ... ok
+test universe::tests::meteora_page_without_data_array_is_an_error ... ok
+test universe::tests::inventory_json_is_not_prefix_cut ... ok
+test universe::tests::meteora_short_page_rows_are_kept ... ok
+test universe::tests::meteora_pagination_keeps_rows_from_every_page_including_the_last ... ok
+test universe::tests::meteora_terminal_page_rows_are_kept ... ok
+test universe::tests::onchain_inventory_snapshot_round_trips_through_bot_parser ... ok
+test universe::tests::one_pair_and_one_reserve_keeps_both_directions ... ok
+test universe::tests::pacer_cache_honors_ttl_and_disabled_mode ... ok
+test universe::tests::rate_bucket_enforces_ten_rps_and_refills ... ok
+test universe::tests::pacer_limits_only_meteora_hosts ... ok
+test universe::tests::raydium_pool_filters_apply_tvl_volume_and_fee_boundaries ... ok
+test universe::tests::raydium_pool_from_accepts_amm_v4_and_stable_and_skips_token_2022_on_them ... ok
+test universe::tests::route_starts_keep_distinct_reserves_for_supported_mints_only ... ok
+test universe::tests::retry_classification_and_backoff_bounds ... ok
+test universe::tests::route_starts_keep_wsol_price_anchors_without_a_wsol_pool ... ok
+test universe::tests::zero_discovery_limits_mean_unlimited_pages_and_pools ... ok
+test universe::tests::two_leg_generation_keeps_every_distinct_reserve_for_the_same_loan_mint ... ok
+test universe::tests::route_universe_cap_keeps_deepest_pools_per_dex ... ok
+test universe::tests::route_universe_keeps_singleton_pairs_even_when_two_leg_pairs_exist ... ok
+test util::profit_valuation_tests::raw_profit_conversion_preserves_sign_and_fractional_units ... ok
+test util::profit_valuation_tests::missing_or_invalid_valuation_is_unavailable_not_zero ... ok
+test universe::tests::zero_pool_cap_keeps_more_than_five_hundred_pools_per_dex ... ok
+test submission_journal::tests::pending_submission_survives_restart ... ok
+test rpc::rpc_provider_tests::jito_tip_floor_source_uses_ws_stream_cache_and_falls_back_to_rest ... ok
+test transports::simulation_cu_tests::blockhash_source_soft_refresh_updates_cache_without_blocking_caller ... ok
+test transports::simulation_cu_tests::send_transaction_is_single_attempt_and_never_blind_retries_on_failover ... ok
+
+test result: ok. 149 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.57s
+
+     Running unittests src\bin\generate_loops.rs
+(target\debug\build\bot/7fb2cb776f8784cf\out\generate_loops-7fb2cb776f8784cf.exe)
+
+running 3 tests
+test tests::drops_only_exact_duplicate_directed_routes ... ok
+test tests::skeleton_is_a_valid_config_shape ... ok
+test tests::keeps_both_directions_and_caps_output ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\bin\scan_multi.rs
+(target\debug\build\bot/ba7bbb3b618af88e\out\scan_multi-ba7bbb3b618af88e.exe)
+
+running 319 tests
+test scanner::candidates::tests::route_depth_key_treats_unknown_depth_as_last ... ok
+test scanner::curated::tests::curated_markets_are_exactly_the_eight_tasked_pairs_with_verified_mints ... ok
+test scanner::curated::tests::discovery_dedupes_by_canonical_pool_and_program_identity ... ok
+test scanner::candidates::tests::prioritize_orders_deeper_route_before_cheaper_shallow_route ... ok
+test scanner::candidates::tests::absent_reserve_never_outranks_present_zero_fee_but_present_zero_unchanged ... ok
+test scanner::candidates::tests::bounded_candidates_keep_deepest_pair_under_cap_pressure ... ok
+test scanner::candidates::tests::global_candidates_preserve_pareto_reserves_for_same_loan_mint ... ok
+test scanner::curated::tests::token2022_extension_decoder_identifies_confidential_transfer_and_permanent_delegate ... ok
+test scanner::discovery::devnet_inventory_cache_tests::accepts_only_a_fresh_complete_onchain_devnet_inventory ... ok
+test scanner::curated::tests::curated_provenance_record_roundtrips_without_losing_fields ... ok
+test scanner::curated::tests::price_impact_with_stale_priority_fee_source_is_not_stale_snapshot_deferred ... ok
+test scanner::discovery::devnet_inventory_cache_tests::classifies_quota_exhaustion_and_large_gpa_errors ... ok
+test scanner::discovery::devnet_inventory_cache_tests::rejects_future_and_stale_inventory_timestamps ... ok
+test scanner::discovery::devnet_inventory_cache_tests::rejects_incomplete_or_untrusted_inventory_sources ... ok
+test scanner::curated::tests::funnel_keeps_gross_positive_net_positive_and_executable_distinct ... ok
+test scanner::discovery::gpa_v2_pagination_tests::dedupe_account_rows_keeps_first_occurrence_only ... ok
+test scanner::discovery::gpa_v2_pagination_tests::max_pages_parser_defaults_to_unlimited ... ok
+test scanner::curated::tests::funnel_separates_unsupported_token2022_and_spot_rejected_from_missing_or_disconnected ... ok
+test scanner::discovery::gpa_v2_pagination_tests::explicit_max_pages_cap_hit_is_incomplete_and_loud ... ok
+test scanner::discovery::gpa_v2_pagination_tests::two_page_source_merges_all_and_dedupes_overlap ... ok
+test scanner::discovery::mint_hygiene_tests::program_scan_filter_matches_memcmp_datasize_and_min_len ... ok
+test scanner::discovery::gpa_v2_pagination_tests::mid_iteration_page_failure_is_incomplete_not_partial_success ... ok
+test scanner::discovery::mint_hygiene_tests::transfer_fee_epoch_selection_uses_newer_at_or_after_its_epoch ... ok
+test scanner::discovery::gpa_v2_pagination_tests::repeated_cursor_empty_page_and_no_progress_pages_are_incomplete ... ok
+test scanner::discovery::mint_hygiene_tests::classic_and_plain_token2022_mints_pass ... ok
+test scanner::discovery::mint_hygiene_tests::uninitialized_wrong_owner_and_malformed_mints_are_rejected ... ok
+test scanner::discovery::program_account_rpc_limit_tests::accepts_explicit_discovery_rpc_limits_within_bounds ... ok
+test scanner::discovery::mint_hygiene_tests::dangerous_extensions_are_rejected ... ok
+test scanner::discovery::program_account_rpc_limit_tests::rejects_invalid_discovery_rpc_timeout_and_retry_limits ... ok
+test scanner::discovery::program_account_rpc_limit_tests::uses_bounded_discovery_rpc_defaults ... ok
+test scanner::discovery::pump_discovery_tests::fetch_isolated_continues_without_a_failed_venue ... ok
+test scanner::discovery::pump_discovery_tests::build_pump_pool_rejects_mint_whose_pda_is_not_the_curve ... ok
+test scanner::discovery::pump_discovery_tests::complete_and_non_sol_quote_curves_are_skipped ... ok
+test scanner::discovery::pump_discovery_tests::pump_filter_matches_only_exact_curve_rows ... ok
+test scanner::discovery::pump_discovery_tests::select_pump_mint_prefers_real_reserves_match_and_fails_closed_on_ambiguity ... ok
+test scanner::discovery::pump_discovery_tests::targeted_inventory_cluster_accepts_explicit_mainnet_tags_only ... ok
+test scanner::discovery::pump_discovery_tests::valid_curve_row_becomes_pump_pool_with_correct_mints_and_venue ... ok
+test scanner::discovery::vault_liquidity_tests::a_real_zero_balance_is_distinct_from_missing_or_invalid_state ... ok
+test scanner::discovery::vault_liquidity_tests::missing_malformed_frozen_or_wrong_owner_accounts_are_unknown_not_zero ... ok
+test scanner::discovery::pump_discovery_tests::wrong_discriminator_wrong_owner_and_short_rows_are_skipped ... ok
+test scanner::discovery::vault_liquidity_tests::vault_prefilter_budget_is_bounded_and_never_partially_selects_pools ... ok
+test scanner::env::dotenv_blocklist_tests::dotenv_blocklist_matches_scan_multi_ps1_sensitive_keys ... ok
+test scanner::discovery::pump_discovery_tests::token_account_candidate_requires_ata_and_curve_pda ... ok
+test scanner::evaluation::evaluation_helper_tests::edge_bps_guards_against_zero_loan_and_overflow ... ok
+test scanner::evaluation::evaluation_helper_tests::dependency_cache_coverage_requires_every_requested_key ... ok
+test scanner::env::dotenv_blocklist_tests::mainnet_rpc_fallback_alias_is_included_and_deduplicated ... ok
+test scanner::evaluation::evaluation_helper_tests::resolve_dynamic_tip_enforces_jito_floor_and_cap_consistency ... ok
+test scanner::evaluation::evaluation_helper_tests::price_impact_guard_scores_safe_sizes_above_unsafe_or_unknown_sizes ... ok
+test scanner::evaluation::evaluation_helper_tests::marginal_spread_rejection_skips_expensive_work_and_never_fabricates_profit ... ok
+test scanner::evaluation::evaluation_helper_tests::scan_simulate_flag_accepts_trimmed_case_insensitive_truthy_values ... ok
+test scanner::evaluation::event_slot_tests::initial_route_event_uses_coherent_quote_slot_when_feed_slot_is_missing ... ok
+test scanner::evaluation::evaluation_helper_tests::validate_candidate_route_rejects_duplicate_pools_and_open_cycles ... ok
+test scanner::evaluation::event_slot_tests::live_head_slot_takes_precedence_over_quote_slot ... ok
+test scanner::evaluation::event_slot_tests::combines_both_pool_directions_without_losing_required_accounts ... ok
+test scanner::evaluation::event_slot_tests::missing_slot_is_null_instead_of_a_fake_zero ... ok
+test scanner::evaluation::event_slot_tests::rejection_classification_distinguishes_hooks_fees_and_generic_transfers ... ok
+test scanner::evaluation::event_slot_tests::route_event_carries_reserve_and_effective_flash_fee_fields ... ok
+test scanner::evaluation::event_slot_tests::route_event_carries_full_attribution_and_classification ... ok
+test scanner::evaluation::loan_size_budget_config_tests::loan_size_budget_accepts_configured_bounded_values ... ok
+test scanner::evaluation::event_slot_tests::route_rejection_reason_redacts_provider_urls ... ok
+test scanner::evaluation::event_slot_tests::route_rejection_reason_is_preserved_for_diagnostics ... ok
+test scanner::evaluation::loan_size_budget_config_tests::loan_size_budget_defaults_to_high_precision_search ... ok
+test scanner::discovery::gpa_v2_pagination_tests::unlimited_default_walks_past_the_old_400_page_cap ... ok
+test scanner::evaluation::loan_size_budget_config_tests::loan_size_budget_rejects_unbounded_or_too_small_values ... ok
+test scanner::evaluation::report_audit_cost_tests::audit_fields_missing_valuation_is_null_not_fabricated ... ok
+test scanner::evaluation::report_audit_cost_tests::audit_fields_project_ratio_and_ceiled_cost_with_net_identity ... ok
+test scanner::evaluation::report_audit_cost_tests::audit_fields_wsol_identity_ratio_passes_lamports_through ... ok
+test scanner::evaluation::retry_classification_tests::drift_retry_budget_allows_two_drifts_then_success_and_exhausts_after_three_retries ... ok
+test scanner::evaluation::retry_classification_tests::protocol_rejections_are_not_retried ... ok
+test scanner::evaluation::retry_classification_tests::provider_transport_errors_are_retryable ... ok
+test scanner::evaluation::retry_classification_tests::string_reboxed_pool_drift_error_is_retryable_via_prefix ... ok
+test scanner::evaluation::retry_classification_tests::typed_pool_drift_error_is_retryable ... ok
+test scanner::evaluation::route_dependency_cache_tests::fifo_eviction_uses_explicit_insertion_order_not_hash_iteration ... ok
+test scanner::evaluation::route_dependency_cache_tests::updating_an_existing_key_does_not_duplicate_fifo_nodes ... ok
+test scanner::evaluation::sol_format_tests::formats_lamports_as_exact_decimal_sol_without_float_rounding ... ok
+test scanner::evaluation::u128_price_json_tests::route_price_x64_values_above_u64_max_serialize_without_json_panic ... ok
+test scanner::filter_gate::tests::precheck_candidate_uses_hop_pools ... ok
+test scanner::filter_gate::tests::bridge_registers_every_seed_pool ... ok
+test scanner::kamino::tests::disabled_or_over_100pct_live_flash_fee_fails_closed_without_assumed_rate ... ok
+test scanner::kamino::tests::kamino_flash_fee_distribution_counts_sentinel_and_over_100pct_over_all_reserves ... ok
+test scanner::kamino::tests::kamino_flash_fee_distribution_empty_input_is_all_zero ... ok
+test scanner::kamino::tests::live_flash_fee_is_per_reserve_and_proportional_with_floor_only_as_max ... ok
+test scanner::kamino::tests::price_age_configuration_rejects_unusable_second_precision_bounds ... ok
+test scanner::kamino::tests::reserve_price_freshness_matches_kamino_saturating_age_and_reserve_limits ... ok
+test scanner::kamino::tests::reserve_selection_prefers_fresh_prices_before_greater_liquidity ... ok
+test scanner::filter_gate::tests::static_and_hot_gates_enforce_token2022_and_spread_rules ... ok
+test scanner::kamino::tests::scan_max_kamino_price_age_cap_only_lowers_the_120s_ceiling ... ok
+test scanner::pricing::tests::background_priority_fee_refresh_permit_is_single_flight_until_dropped ... ok
+test scanner::pricing::tests::bridge_sanity_band_accepts_in_band_and_rejects_off_market_ratios ... ok
+test scanner::pricing::tests::bridge_selection_adopts_in_band_candidates_with_distinct_sources ... ok
+test scanner::pricing::tests::bridge_selection_bands_against_kamino_and_fails_closed ... ok
+test scanner::pricing::tests::compares_large_pool_rates_without_u128_cross_product_overflow ... ok
+test scanner::pricing::tests::conservative_wsol_bridge_valuation_uses_higher_cost_rate ... ok
+test scanner::pricing::tests::helius_priority_fee_host_reuses_authenticated_rpc_endpoint ... ok
+test scanner::pricing::tests::helius_priority_fee_level_rounds_up_to_supported_percentile ... ok
+test scanner::pricing::tests::incomplete_cost_quote_explains_each_unconfigured_input ... ok
+test scanner::pricing::tests::jito_bundle_effective_requires_submission_authorization ... ok
+test scanner::pricing::tests::jito_tip_policy_matches_bundle_execution_configuration ... ok
+test scanner::pricing::tests::parses_and_reduces_configured_loan_mint_ratio ... ok
+test scanner::pricing::tests::kamino_valuation_without_live_reserve_snapshots_fails_closed ... ok
+test scanner::pricing::tests::per_provider_rate_limiter_isolates_saturated_provider_from_healthy_backup ... ok
+test scanner::pricing::tests::normalized_notional_cap_is_consistent_for_wsol_and_non_wsol_mints ... ok
+test scanner::pricing::tests::priority_fee_costs_require_fresh_market_samples ... ok
+test scanner::pricing::tests::rejects_zero_or_malformed_configured_ratio ... ok
+test scanner::pricing::tests::scanner_notional_cap_is_opt_in_and_matches_the_live_mint_valuation ... ok
+test scanner::pricing::tests::priority_fee_provider_circuit_breaker_rate_limiter_and_single_flight ... ok
+test scanner::pricing::tests::priority_fee_samples_are_cached_per_exact_writable_account_set ... ok
+test scanner::pricing::tests::rejects_unenforceable_price_age_bounds ... ok
+test scanner::pricing::tests::sample_converted_priority_fee_never_understates_flat_fallback ... ok
+test scanner::pricing::tests::priority_fee_lookup_falls_back_when_writable_account_set_is_invalid ... ok
+test scanner::pricing::tests::stale_kamino_price_uplift_applies_above_60_seconds_within_120s_ceiling ... ok
+test scanner::pricing::tests::priority_fee_concurrency_guard_never_exceeds_bound_under_parallel_load ... ok
+test scanner::pricing::tests::stale_uplift_compresses_u64_max_scale_ratios_without_going_below_exact ... ok
+test scanner::pricing::tests::wsol_cost_conversion_is_exact_identity ... ok
+test scanner::run::config::tests::disconnect_scope_degrades_only_when_a_healthy_shard_remains ... ok
+test scanner::run::config::tests::fault_injection_config_defaults_off_and_clamps ... ok
+test scanner::run::config::tests::fault_injection_scenario_dead_shard_cooldown_timeout_then_restore ... ok
+test scanner::run::config::tests::initial_confirm_wait_scales_with_shard_size ... ok
+test scanner::run::config::tests::max_reevals_per_tick_defaults_to_scheduler_bound_not_workers ... ok
+test scanner::run::config::tests::per_shard_heads_one_dead_shard_does_not_freeze_healthy_head ... ok
+test scanner::run::config::tests::recovery_backoff_is_bounded_exponential_with_jitter ... ok
+test scanner::run::config::tests::recovery_probe_plan_bypasses_cooldown_with_one_bounded_probe ... ok
+test scanner::run::config::tests::recovery_failure_classes_are_typed_and_countable ... ok
+test scanner::run::config::tests::scheduler_config_parsers_clamp_and_default ... ok
+test scanner::run::config::tests::subscription_diagnosis_distinguishes_gauge_zero_causes ... ok
+test scanner::run::lifecycle::tests::evaluation_classification_splits_decode_from_provider_failures ... ok
+test scanner::run::lifecycle::tests::invariant_rejects_a_route_transition_before_discovery ... ok
+test scanner::run::lifecycle::tests::every_route_occupies_exactly_one_phase ... ok
+test scanner::run::lifecycle::tests::pool_retention_tracks_dormant_reasons_and_profitable_pools ... ok
+test scanner::run::lifecycle::tests::rediscovery_after_terminal_is_an_explicit_transition ... ok
+test scanner::run::quote_revision_tests::atomic_route_check_metrics_count_only_coherent_latest_snapshots ... ok
+test scanner::run::config::tests::sanitize_recovery_error_is_single_line_and_bounded ... ok
+test scanner::run::quote_revision_tests::changed_revision_accepts_only_a_newer_coherent_snapshot ... ok
+test scanner::run::lifecycle::tests::repeated_same_phase_notes_do_not_inflate_transitions ... ok
+test scanner::run::quote_revision_tests::delayed_ws_update_preserves_a_strictly_newer_coherent_quote ... ok
+test scanner::run::quote_revision_tests::invalidating_awaiting_or_missing_routes_is_idempotent_and_safe ... ok
+test scanner::run::quote_revision_tests::incoherent_or_slotless_quotes_are_invalidated_even_by_delayed_updates ... ok
+test scanner::run::quote_revision_tests::out_of_range_route_updates_do_not_mutate_other_revisions ... ok
+test scanner::run::quote_revision_tests::post_deadline_retry_is_scheduled_at_most_once_per_route ... ok
+test scanner::run::quote_revision_tests::quote_queue_capacity_defaults_well_above_worker_count_and_clamps ... ok
+test scanner::run::quote_revision_tests::quote_results_are_accepted_only_for_the_current_route_revision ... ok
+test scanner::run::quote_revision_tests::route_dependency_slots_are_monotonic_and_route_scoped ... ok
+test scanner::run::quote_revision_tests::route_revision_saturates_without_wrapping_to_an_old_quote ... ok
+test scanner::run::quote_revision_tests::unchanged_revision_accepts_non_slot_quote_rejections ... ok
+test scanner::run::quote_revision_tests::unknown_update_slot_zero_never_counts_as_covered ... ok
+test scanner::run::quote_revision_tests::same_or_newer_ws_update_invalidates_the_saved_quote ... ok
+test scanner::run::quote_revision_tests::updates_invalidate_only_affected_route_revisions ... ok
+test scanner::run::quote_workers::tests::revision_precheck_cancels_only_moved_on_tasks ... ok
+test scanner::run::quote_revision_tests::websocket_invalidation_removes_stale_profit_from_current_status ... ok
+test scanner::run::route_queue_tests::account_store_recovery_is_gated_on_uncertainty_alone ... ok
+test scanner::run::route_queue_tests::final_http_drain_timeout_is_configurable_and_bounded ... ok
+test scanner::run::route_queue_tests::final_route_rejection_reason_uses_explicit_and_simulation_reasons ... ok
+test scanner::run::route_queue_tests::parallel_quote_results_restore_original_queue_order ... ok
+test scanner::run::route_queue_tests::pool_watch_coverage_counts_healthy_shards_independently ... ok
+test scanner::run::route_queue_tests::parallel_reevaluation_workers_are_bounded_and_default_to_two ... ok
+test scanner::run::route_queue_tests::positive_cost_coverage_is_derived_from_costs_complete_not_status_names ... ok
+test scanner::run::route_queue_tests::quote_drain_readiness_requires_every_live_subscription ... ok
+test scanner::run::route_queue_tests::positive_cost_coverage_counts_status_family_and_explicit_cost_completeness ... ok
+test scanner::run::route_queue_tests::removing_an_empty_websocket_shard_reindexes_later_shards ... ok
+test scanner::run::route_queue_tests::stale_route_dependencies_release_only_when_unshared_and_not_pool_watched ... ok
+test scanner::run::route_queue_tests::targeted_mainnet_inventory_mode_is_explicit_and_fails_closed ... ok
+test scanner::run::route_queue_tests::websocket_account_budget_is_capped_by_connection_and_shard_capacity ... ok
+test scanner::run::route_queue_tests::route_monitor_completion_is_recomputed_after_dynamic_dependencies_are_admitted ... ok
+test scanner::run::route_queue_tests::websocket_connection_capacity_is_enforced_for_new_shards ... ok
+test scanner::run::route_queue_tests::websocket_connection_limit_defaults_and_rejects_invalid_values ... ok
+test scanner::run::route_queue_tests::websocket_feed_set_requires_a_real_healthy_shard ... ok
+test scanner::run::route_queue_tests::websocket_confirmed_keys_only_include_healthy_confirmed_shard_ranges ... ok
+test scanner::run::route_queue_tests::websocket_subscription_limit_is_opt_in_and_validated ... ok
+test scanner::run::route_queue_tests::websocket_subscription_queue_deduplicates_and_enforces_cap ... ok
+test scanner::run::scheduler::tests::cancel_removes_pending_task_without_dispatch ... ok
+test scanner::run::scheduler::tests::coalescing_replaces_pending_payload_latest_state_wins ... ok
+test scanner::run::scheduler::tests::adaptive_window_grows_on_fast_and_shrinks_on_degraded_execution ... ok
+test scanner::run::scheduler::tests::expired_and_obsolete_tasks_never_dispatch ... ok
+test scanner::run::scheduler::tests::priority_then_rank_then_fifo_within_family ... ok
+test scanner::run::scheduler::tests::fairness_alternates_families_and_cap_blocks_monopoly ... ok
+test scanner::run::scheduler::tests::busy_market_cannot_monopolize_same_family_and_coalesce_preserves_aging ... ok
+test scanner::run::scheduler::tests::fast_rejects_are_split_from_genuine_samples_and_skip_aimd ... ok
+test scanner::simulation::simulation_token_account_tests::accepts_only_initialized_wallet_ata_with_expected_program_and_mint ... ok
+test scanner::simulation::simulation_token_account_tests::pre_balance_reuses_prerequisite_snapshot_without_second_fetch ... ok
+test scanner::run::scheduler::tests::full_capacity_rejects_new_routes_but_coalescing_still_works ... ok
+test scanner::simulation::simulation_token_account_tests::missing_or_invalid_receiving_ata_is_a_typed_diagnostic ... ok
+test scanner::simulation::simulation_token_account_tests::simulation_dedup_key_separates_wire_and_quote_slot ... ok
+test scanner::simulation::simulation_token_account_tests::reads_token_account_amount_from_raw_and_simulated_base64_data ... ok
+test scanner::simulation::simulation_token_account_tests::rejects_truncated_or_malformed_simulated_token_account_data ... ok
+test scanner::snapshot::drift_and_quota_cap_tests::quota_wait_cap_honors_retry_after_up_to_5000ms_only ... ok
+test scanner::simulation::simulation_token_account_tests::simulation_dedup_serves_completed_and_rejects_inflight_and_ratelimit ... ok
+test scanner::snapshot::drift_and_quota_cap_tests::pool_drift_error_is_typed_state_error_with_drift_prefix ... ok
+test scanner::snapshot::drift_and_quota_cap_tests::route_snapshot_retries_only_when_the_live_head_advanced ... ok
+test scanner::snapshot::drift_and_quota_cap_tests::snapshot_rpc_config_pins_the_requested_minimum_context_slot ... ok
+test scanner::snapshot::drift_and_quota_cap_tests::unchanged_pool_passes_drift_check ... ok
+test scanner::snapshot::recovery_anchor_tests::recovery_anchor_rejects_an_empty_tracked_account_set ... ok
+test scanner::snapshot::recovery_anchor_tests::recovery_anchor_uses_only_the_clock_sysvar ... ok
+test scanner::snapshot::recovery_anchor_tests::static_key_derivation_accepts_only_82byte_token_mints ... ok
+test scanner::snapshot::rpc_client_cache_tests::rate_limited_snapshot_provider_is_temporarily_cooled_down ... ok
+test scanner::snapshot::rpc_client_cache_tests::min_snapshot_cooldown_reports_shortest_cooling_provider ... ok
+test scanner::snapshot::rpc_client_cache_tests::snapshot_batch_parallelism_is_bounded_and_configurable ... ok
+test scanner::snapshot::rpc_client_cache_tests::rotate_providers_spreads_load_while_keeping_every_endpoint ... ok
+test scanner::snapshot::rpc_client_cache_tests::snapshot_errors_redact_rewritten_rpc_urls_and_query_keys ... ok
+test scanner::snapshot::rpc_client_cache_tests::snapshot_rpc_failures_distinguish_rate_limit_access_denial_unsupported_and_transient_errors ... ok
+test scanner::snapshot::rpc_client_cache_tests::snapshot_timeout_and_provider_attempts_are_bounded ... ok
+test scanner::snapshot::rpc_client_cache_tests::snapshot_provider_order_keeps_primary_then_sorts_measured_fallbacks ... ok
+test scanner::snapshot::snapshot_coherence_tests::batch_equality_ignores_clock_but_detects_any_account_change ... ok
+test scanner::snapshot::snapshot_coherence_tests::byte_identical_refetch_at_or_after_anchor_proves_coherence ... ok
+test scanner::snapshot::snapshot_coherence_tests::mixed_slots_without_proof_are_incoherent ... ok
+test scanner::snapshot::snapshot_coherence_tests::same_slot_batches_are_coherent_at_that_slot ... ok
+test scanner::spot_filter::tests::absent_reserve_fee_is_unknown_not_zero_fee_pass_but_present_zero_passes ... ok
+test scanner::spot_filter::tests::bottleneck_depth_orders_unknown_routes_deepest_first_unknown_last ... ok
+test scanner::spot_filter::tests::clmm_sqrt_price_upper_bounds_hold_across_full_price_range ... ok
+test scanner::spot_filter::tests::config_parsers_clamp_and_default_cleanly ... ok
+test scanner::spot_filter::tests::pack_coherent_pool_groups_keeps_each_group_atomic_within_limit ... ok
+test scanner::spot_filter::tests::screen_multi_hop_three_to_six_hops_uses_exact_u256_and_u512_without_overflow ... ok
+test scanner::snapshot::rpc_client_cache_tests::http_clients_are_reused_per_endpoint_and_timeout_policy ... ok
+test scanner::snapshot::shared_rpc_client_cache_eviction_tests::cache_capacity_evicts_only_the_oldest_entry ... ok
+test scanner::spot_filter::tests::screen_returns_unknown_when_any_hop_lacks_spot_rate_such_as_stable_amm ... ok
+test scanner::spot_filter::tests::screen_two_hop_checks_both_directions_before_rejecting ... ok
+test scanner::snapshot::shared_rpc_client_cache_eviction_tests::updating_an_existing_key_does_not_duplicate_fifo_nodes ... ok
+test scanner::tests::build_global_candidates_keeps_pareto_kamino_reserves_per_mint ... ok
+test scanner::tests::bot_and_scanner_paths_achieve_100_case_randomized_parity ... ok
+test scanner::tests::cross_dex_pool_pair_is_scheduled_once_per_distinct_loan_mint ... ok
+test scanner::tests::cross_dex_routes_are_prioritized_but_same_dex_routes_remain ... ok
+test scanner::tests::configured_min_loan_amount_uses_default_and_enforces_kamino_floor ... ok
+test scanner::tests::dead_pool_blacklist_quarantines_only_offending_pool_and_expires ... ok
+test scanner::tests::capped_route_search_reports_truncation_without_rank_assumptions ... ok
+test scanner::tests::dirty_budget_wraps_cursor_without_reordering_or_losing_routes ... ok
+test scanner::tests::dirty_budget_round_robins_without_starving_high_route_indexes ... ok
+test scanner::tests::endpoint_weights_honor_overrides_and_default_unknowns ... ok
+test scanner::tests::dirty_budget_keeps_overflowing_routes_dirty_for_the_next_tick ... ok
+test scanner::tests::event_priority_keeps_one_fairness_slot_for_stale_dirty_routes ... ok
+test scanner::tests::discovery_funnel_counts_near_miss_and_simulation_statuses ... ok
+test scanner::tests::documented_quotas_match_official_free_tier_limits ... ok
+test scanner::tests::exact_quote_selection_round_robins_dex_pairs_and_ranks_weaker_leg ... ok
+test scanner::tests::event_priority_quotes_updated_routes_before_stale_dirty_routes ... ok
+test scanner::tests::explicit_per_dex_cap_uses_liquidity_rank_without_requiring_duplicate_pairs ... ok
+test scanner::pricing::tests::stale_cache_is_distinguished_from_fresh_and_returned_on_cooldown ... ok
+test scanner::tests::global_route_builder_rejects_non_wsol_reserves_without_fresh_cost_valuation ... ok
+test scanner::tests::global_route_builder_follows_singleton_intermediate_pools_for_non_wsol_loans ... ok
+test scanner::tests::global_route_builder_includes_orca_whirlpool_and_pump_pools ... ok
+test scanner::tests::global_route_builder_can_discover_more_than_four_cycles_per_wsol_reserve ... ok
+test scanner::tests::helius_gpa_v2_builds_cursor_request_and_parses_base64_page ... ok
+test scanner::tests::ignores_duplicate_rows_for_the_same_pool ... ok
+test scanner::tests::global_route_builder_rejects_single_dex_three_hop_cycles ... ok
+test scanner::tests::helius_priority_fee_level_parser_uses_integer_ceil_without_floats ... ok
+test scanner::tests::ignores_single_pool_pairs_and_same_pool_routes ... ok
+test scanner::tests::in_flight_dirty_routes_are_not_submitted_twice ... ok
+test scanner::tests::multi_hop_token_accounts_reject_mint_missing_from_snapshot ... ok
+test scanner::tests::pareto_kamino_filter_preserves_higher_fee_deeper_reserve_and_drops_dominated ... ok
+test scanner::tests::pool_drift_error_asks_for_a_fresh_snapshot_retry ... ok
+test scanner::tests::keeps_more_than_fifty_pools_on_every_dex ... ok
+test scanner::tests::positive_profit_requires_complete_cost_inputs_and_simulation ... ok
+test scanner::tests::quote_snapshot_slot_requires_a_coherent_exact_quote ... ok
+test scanner::tests::reevaluation_latency_percentiles_are_reportable ... ok
+test scanner::tests::route_kind_separates_same_dex_from_cross_dex_two_pool_routes ... ok
+test scanner::tests::route_monitor_keys_exclude_the_clock_sysvar ... ok
+test scanner::tests::same_mint_kamino_reserve_alternatives_are_kept_and_cheapest_fresh_reserve_is_scheduled_first ... ok
+test scanner::tests::speculative_pool_watch_limit_reserves_dynamic_tick_and_bin_headroom ... ok
+test scanner::tests::multi_hop_simulation_accounts_match_engine_derivation_and_hop_order ... ok
+test scanner::tests::two_leg_candidates_deduplicate_reversed_pool_order_for_bellman_search ... ok
+test scanner::tests::two_leg_dedup_keeps_distinct_loan_mints_and_flash_reserves ... ok
+test scanner::tests::websocket_account_updates_are_classified_by_owner_and_layout ... ok
+test scanner::tests::websocket_http_fallback_requires_explicit_opt_in ... ok
+test scanner::tests::snapshot_batches_support_more_than_100_accounts_without_mixing_slots ... ok
+test scanner::tests::websocket_pool_slot_comparison_preserves_unknown_state ... ok
+test scanner::tests::websocket_urls_derive_the_http_rpc_transport ... ok
+test scanner::tests::weighted_rotation_visits_endpoints_proportionally_with_integer_math ... ok
+test scanner::tests::simulation_limits_follow_engine_slippage_unless_scan_override_is_set ... ok
+test scanner::tests::zero_per_dex_limit_keeps_full_fallback_pool_universe ... ok
+test scanner::tests::zero_per_dex_limit_keeps_singleton_intermediate_edges_in_the_route_graph ... ok
+test universe::tests::active_reserve_filter_drops_stale_isolated_and_prefers_fresh_liquid_reserve ... ok
+test tests::explicit_watch_mode_parses_without_changing_probe_commands ... ok
+test tests::finite_watch_window_is_explicit_and_mutually_exclusive ... ok
+test universe::tests::automatic_inventory_api_fetch_fails_closed_off_mainnet ... ok
+test universe::tests::bottleneck_rank_demotes_pair_with_zero_liquidity_second_pool ... ok
+test universe::tests::circuit_breaker_opens_after_threshold_and_half_opens_after_cooldown ... ok
+test universe::tests::bounded_two_leg_loops_emit_deepest_pair_first_under_budget ... ok
+test universe::tests::bounded_two_leg_generation_stops_early_and_prioritizes_liquidity ... ok
+test universe::tests::classify_dex_falls_back_to_the_damm_v1_program_id ... ok
+test universe::tests::classify_dex_falls_back_to_the_dlmm_pro_program_id ... ok
+test universe::tests::classify_dex_falls_back_to_the_dlmm_program_id ... ok
+test universe::tests::classify_dex_falls_back_to_the_raydium_amm_v4_program_id ... ok
+test universe::tests::classify_dex_falls_back_to_the_raydium_stable_program_id ... ok
+test universe::tests::classify_dex_prefers_an_explicit_dex_hint ... ok
+test universe::tests::classify_dex_rejects_an_unknown_program_id ... ok
+test universe::tests::dedupe_inventory_pools_keeps_first_per_key_and_dex ... ok
+test universe::tests::damm_v1_pool_from_keeps_constant_product_and_applies_fee_cap ... ok
+test universe::tests::deep_default_filters_reject_shallow_and_unknown_depth_pools ... ok
+test universe::tests::depth_rank_is_tvl_only_so_deeper_pools_always_outrank_active_shallow_ones ... ok
+test universe::tests::env_override_still_disables_or_lowers_the_deep_floors ... ok
+test universe::tests::filter_reject_reason_attributes_first_reject_in_order ... ok
+test universe::tests::inventory_cluster_validation_accepts_matching_onchain_snapshot ... ok
+test universe::tests::inventory_cluster_validation_rejects_mainnet_snapshot_on_devnet ... ok
+test universe::tests::inventory_cluster_validation_rejects_untagged_legacy_snapshot ... ok
+test universe::tests::meteora_empty_page_is_terminal_without_rows ... ok
+test universe::tests::meteora_full_page_with_next_is_not_terminal ... ok
+test universe::tests::inventory_json_is_not_prefix_cut ... ok
+test universe::tests::meteora_page_without_data_array_is_an_error ... ok
+test universe::tests::meteora_page_funnel_invariant_holds ... ok
+test universe::tests::meteora_short_page_rows_are_kept ... ok
+test universe::tests::meteora_terminal_page_rows_are_kept ... ok
+test universe::tests::meteora_pagination_keeps_rows_from_every_page_including_the_last ... ok
+test universe::tests::one_pair_and_one_reserve_keeps_both_directions ... ok
+test universe::tests::pacer_cache_honors_ttl_and_disabled_mode ... ok
+test universe::tests::onchain_inventory_snapshot_round_trips_through_bot_parser ... ok
+test universe::tests::pacer_limits_only_meteora_hosts ... ok
+test universe::tests::rate_bucket_enforces_ten_rps_and_refills ... ok
+test universe::tests::retry_classification_and_backoff_bounds ... ok
+test universe::tests::raydium_pool_filters_apply_tvl_volume_and_fee_boundaries ... ok
+test universe::tests::route_starts_keep_distinct_reserves_for_supported_mints_only ... ok
+test universe::tests::route_starts_keep_wsol_price_anchors_without_a_wsol_pool ... ok
+test universe::tests::raydium_pool_from_accepts_amm_v4_and_stable_and_skips_token_2022_on_them ... ok
+test universe::tests::route_universe_cap_keeps_deepest_pools_per_dex ... ok
+test universe::tests::route_universe_keeps_singleton_pairs_even_when_two_leg_pairs_exist ... ok
+test universe::tests::two_leg_generation_keeps_every_distinct_reserve_for_the_same_loan_mint ... ok
+test universe::tests::zero_discovery_limits_mean_unlimited_pages_and_pools ... ok
+test universe::tests::zero_pool_cap_keeps_more_than_five_hundred_pools_per_dex ... ok
+test scanner::snapshot::drift_and_quota_cap_tests::singleflight_deduplicates_concurrent_identical_batches_without_temporal_caching ... ok
+test scanner::tests::ws_initial_confirmation_waits_for_async_reconnect_and_isolates_failed_shards ... ok
+test scanner::tests::websocket_bursts_coalesce_repeated_route_marks_without_losing_routes ... ok
+test scanner::tests::websocket_burst_coalesces_updates_and_re_evaluates_every_affected_route ... ok
+test scanner::run::scheduler::tests::scheduler_benchmark_scales_100_to_5000_routes ... ok
+
+test result: ok. 319 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 26.55s
+
+     Running unittests src\bin\ws_probe.rs (target\debug\build\bot/d5b1d2259e567415\out\ws_probe-d5b1d2259e567415.exe)
+
+running 3 tests
+test tests::websocket_endpoint_list_ignores_empty_values ... ok
+test tests::websocket_endpoint_list_accepts_fallbacks_without_primary ... ok
+test tests::websocket_endpoint_list_preserves_order_and_deduplicates ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\build\notifier/46985e6f0f91b73a\out\notifier-46985e6f0f91b73a.exe)
+
+running 11 tests
+test format::tests::escapes_html_and_truncates_safely ... ok
+test format::tests::formats_sub_micro_sol_and_small_token_amounts_without_rounding_to_zero ... ok
+test format::tests::formats_unlimited_risk_caps_as_text_not_a_huge_lamport_value ... ok
+test format::tests::settlement_alert_does_not_turn_missing_expected_profit_into_zero ... ok
+test format::tests::formats_rejected_opportunity_with_arabic_explanation ... ok
+test format::tests::zero_borrow_rejection_displays_live_prices_instead_of_zeros ... ok
+test notifier::tests::notify_event_json_round_trip ... ok
+test reporter::tests::chat_id_serializes_as_number_when_numeric ... ok
+test reporter::tests::skips_marginal_rejects_but_emits_and_dedups_post_marginal_rejections ... ok
+test reporter::tests::formats_opportunities_and_failure_reasons ... ok
+test notifier::tests::try_notify_drops_and_counts_when_channel_full ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src\main.rs (target\debug\build\notifier/e67e0fb400fb0c9c\out\notifier-e67e0fb400fb0c9c.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs
+(target\debug\build\solana-secp256r1-program/642109914288826b\out\solana_secp256r1_program-642109914288826b.exe)
+
+running 4 tests
+test target_arch::test::offsets_and_counts_match_the_precompile_layout ... ok
+test target_arch::test::message_pubkey_and_signature_offsets_reject_out_of_range ... ok
+test target_arch::test::p256_signature_verifies_and_rejects_tamper_high_s_and_foreign_der ... ok
+test target_arch::test::signer_pads_a_31_byte_component_and_order_identity_holds ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.21s
+
+   Doc-tests arb_config
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arb_damm_v2
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arb_errors
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arb_executor
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arb_ingestion
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arb_kamino_klend
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arb_math
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arb_meteora_damm_v1
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arb_meteora_dlmm
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arb_meteora_dlmm_pro
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arb_pool_filter
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arb_protocol_interface
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arb_provider
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arb_pump
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arb_raydium
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arb_raydium_amm_v4
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arb_raydium_stable
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arb_state
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arb_strategy
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arb_tx
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arb_types
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests notifier
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests solana_secp256r1_program
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

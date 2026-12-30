@@ -61,6 +61,9 @@ pub(super) struct QuoteWorkerPool {
     /// obsolete-work cancellation; harvest would have discarded their
     /// results as stale anyway, now without spending snapshot fetches).
     pub(super) stale_cancellations: Arc<AtomicU64>,
+    pub(super) active_busy_ns: Arc<AtomicU64>,
+    pub(super) worker_count: usize,
+    pub(super) started_at: Instant,
     pub(super) _workers: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -113,6 +116,26 @@ impl QuoteWorkerPool {
     pub(super) fn stale_cancellations(&self) -> u64 {
         self.stale_cancellations.load(Ordering::Relaxed)
     }
+
+    /// Integer worker utilization in permille (`0..=1000`, e.g. `425` = 42.5%)
+    /// computed as `busy_ns * 1000 / (worker_count * wall_ns)` using u128
+    /// checked integer math (zero f32/f64).
+    pub(super) fn worker_utilization_permille(&self) -> u64 {
+        let wall_ns = self.started_at.elapsed().as_nanos();
+        let capacity_ns =
+            wall_ns.saturating_mul(u128::try_from(self.worker_count.max(1)).unwrap_or(1));
+        if capacity_ns == 0 {
+            return 0;
+        }
+        let busy_ns = u128::from(self.active_busy_ns.load(Ordering::Relaxed));
+        u64::try_from(busy_ns.saturating_mul(1_000) / capacity_ns)
+            .unwrap_or(1_000)
+            .min(1_000)
+    }
+
+    pub(super) fn worker_busy_ms(&self) -> u64 {
+        self.active_busy_ns.load(Ordering::Relaxed) / 1_000_000
+    }
 }
 
 /// Long-lived bounded workers keep HTTP and optimizer work off the WS event
@@ -141,6 +164,8 @@ pub(super) fn start_quote_workers(
     let jobs_started = Arc::new(AtomicU64::new(0));
     let jobs_completed = Arc::new(AtomicU64::new(0));
     let stale_cancellations = Arc::new(AtomicU64::new(0));
+    let active_busy_ns = Arc::new(AtomicU64::new(0));
+    let pool_started_at = Instant::now();
     let mut workers = Vec::with_capacity(worker_count);
 
     for worker_index in 0..worker_count {
@@ -155,6 +180,7 @@ pub(super) fn start_quote_workers(
         let jobs_started = Arc::clone(&jobs_started);
         let jobs_completed = Arc::clone(&jobs_completed);
         let stale_cancellations = Arc::clone(&stale_cancellations);
+        let active_busy_ns = Arc::clone(&active_busy_ns);
         let worker = std::thread::Builder::new()
             .name(format!("solana-hft-quote-{worker_index}"))
             .spawn(move || {
@@ -237,8 +263,12 @@ pub(super) fn start_quote_workers(
                         }),
                     }
                     };
+                    let elapsed = started_at.elapsed();
                     let duration_us =
-                        u64::try_from(started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+                        u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+                    let elapsed_ns =
+                        u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+                    active_busy_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
                     jobs_completed.fetch_add(1, Ordering::Relaxed);
                     let fast_reject = evaluation
                         .get("fast_reject")
@@ -271,6 +301,9 @@ pub(super) fn start_quote_workers(
         jobs_started,
         jobs_completed,
         stale_cancellations,
+        active_busy_ns,
+        worker_count,
+        started_at: pool_started_at,
         _workers: workers,
     })
 }
@@ -306,9 +339,16 @@ pub(super) fn invalidate_route_evaluations<I>(
 
         let previous = serde_json::json!({
             "status": evaluation.get("status").cloned().unwrap_or(Value::Null),
+            "profitability_classification": evaluation.get("profitability_classification").cloned().unwrap_or(Value::Null),
+            "rejection_code": evaluation.get("rejection_code").cloned().unwrap_or(Value::Null),
+            "reason": evaluation.get("reason").cloned().unwrap_or(Value::Null),
             "net_profit_raw": evaluation.get("net_profit_raw").cloned().unwrap_or(Value::Null),
+            "gross_profit_in_loan_mint_raw": evaluation.get("gross_profit_in_loan_mint_raw").cloned().unwrap_or(Value::Null),
+            "costs_complete": evaluation.get("costs_complete").cloned().unwrap_or(Value::Null),
             "best_evaluated_loan_amount_raw": evaluation.get("best_evaluated_loan_amount_raw").cloned().unwrap_or(Value::Null),
             "quote_slot": evaluation.get("quote_slot").cloned().unwrap_or(Value::Null),
+            "all_quote_accounts_same_slot": evaluation.get("all_quote_accounts_same_slot").cloned().unwrap_or(Value::Null),
+            "route_dexes": evaluation.get("route_dexes").cloned().unwrap_or(Value::Null),
             "timestamp_unix_ns": evaluation.get("timestamp_unix_ns").cloned().unwrap_or(Value::Null)
         });
         *evaluation = serde_json::json!({
@@ -380,9 +420,16 @@ where
         if evaluation.get("status").and_then(Value::as_str) != Some("awaiting_exact_quote") {
             let previous = serde_json::json!({
                 "status": evaluation.get("status").cloned().unwrap_or(Value::Null),
+                "profitability_classification": evaluation.get("profitability_classification").cloned().unwrap_or(Value::Null),
+                "rejection_code": evaluation.get("rejection_code").cloned().unwrap_or(Value::Null),
+                "reason": evaluation.get("reason").cloned().unwrap_or(Value::Null),
                 "net_profit_raw": evaluation.get("net_profit_raw").cloned().unwrap_or(Value::Null),
+                "gross_profit_in_loan_mint_raw": evaluation.get("gross_profit_in_loan_mint_raw").cloned().unwrap_or(Value::Null),
+                "costs_complete": evaluation.get("costs_complete").cloned().unwrap_or(Value::Null),
                 "best_evaluated_loan_amount_raw": evaluation.get("best_evaluated_loan_amount_raw").cloned().unwrap_or(Value::Null),
                 "quote_slot": evaluation.get("quote_slot").cloned().unwrap_or(Value::Null),
+                "all_quote_accounts_same_slot": evaluation.get("all_quote_accounts_same_slot").cloned().unwrap_or(Value::Null),
+                "route_dexes": evaluation.get("route_dexes").cloned().unwrap_or(Value::Null),
                 "timestamp_unix_ns": evaluation.get("timestamp_unix_ns").cloned().unwrap_or(Value::Null)
             });
             *evaluation = serde_json::json!({

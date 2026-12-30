@@ -70,6 +70,781 @@ pub(super) fn stage_latency_summary() -> serde_json::Value {
     serde_json::Value::Object(out)
 }
 
+type RpcBatchResponse =
+    solana_client::rpc_response::Response<Vec<Option<solana_sdk::account::Account>>>;
+type SingleflightBatchKey = (String, Vec<Pubkey>, Option<u64>);
+
+struct InflightSlot<T> {
+    done: std::sync::Mutex<Option<Arc<Result<T, String>>>>,
+    ready: std::sync::Condvar,
+}
+
+impl<T> InflightSlot<T> {
+    fn new() -> Self {
+        Self {
+            done: std::sync::Mutex::new(None),
+            ready: std::sync::Condvar::new(),
+        }
+    }
+}
+
+/// In-flight singleflight deduplication coordinator (zero temporal caching).
+/// An entry exists ONLY while its RPC request is actively executing on the
+/// network; as soon as the leader completes (or panics), the entry is removed
+/// before returning, so sequential requests always fetch fresh Clock + state.
+struct SingleflightCoordinator<T> {
+    inflight: std::sync::Mutex<HashMap<SingleflightBatchKey, Arc<InflightSlot<T>>>>,
+    hits: std::sync::atomic::AtomicU64,
+    misses: std::sync::atomic::AtomicU64,
+}
+
+impl<T> Default for SingleflightCoordinator<T> {
+    fn default() -> Self {
+        Self {
+            inflight: std::sync::Mutex::new(HashMap::new()),
+            hits: std::sync::atomic::AtomicU64::new(0),
+            misses: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+struct SingleflightLeaderGuard<'a, T> {
+    coordinator: &'a SingleflightCoordinator<T>,
+    key: SingleflightBatchKey,
+    slot: Arc<InflightSlot<T>>,
+    completed: bool,
+}
+
+impl<T> Drop for SingleflightLeaderGuard<'_, T> {
+    fn drop(&mut self) {
+        {
+            let mut inflight = self
+                .coordinator
+                .inflight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(current) = inflight.get(&self.key) {
+                if Arc::ptr_eq(current, &self.slot) {
+                    inflight.remove(&self.key);
+                }
+            }
+        }
+        if !self.completed {
+            let mut done = self
+                .slot
+                .done
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if done.is_none() {
+                *done = Some(Arc::new(Err("singleflight leader panicked".to_string())));
+                self.slot.ready.notify_all();
+            }
+        }
+    }
+}
+
+impl<T: Clone> SingleflightCoordinator<T> {
+    /// Execute `fetch` once for all concurrent callers sharing `key`. Returns
+    /// `(result, joined_inflight)` so callers know whether this call avoided a
+    /// duplicate RPC request. Never caches across sequential calls.
+    fn execute<F>(&self, key: SingleflightBatchKey, fetch: F) -> (Result<T, String>, bool)
+    where
+        F: FnOnce() -> Result<T, String>,
+    {
+        enum Role<T> {
+            Leader(Arc<InflightSlot<T>>),
+            Follower(Arc<InflightSlot<T>>),
+        }
+        let role = {
+            let mut inflight = self
+                .inflight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = inflight.get(&key) {
+                self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Role::Follower(Arc::clone(existing))
+            } else {
+                self.misses
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let slot = Arc::new(InflightSlot::new());
+                inflight.insert(key.clone(), Arc::clone(&slot));
+                Role::Leader(slot)
+            }
+        };
+        match role {
+            Role::Follower(slot) => {
+                let mut guard = slot
+                    .done
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while guard.is_none() {
+                    guard = slot
+                        .ready
+                        .wait(guard)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                let result = guard
+                    .as_ref()
+                    .expect("condvar only breaks when Some")
+                    .as_ref()
+                    .clone();
+                (result, true)
+            }
+            Role::Leader(slot) => {
+                let mut guard = SingleflightLeaderGuard {
+                    coordinator: self,
+                    key,
+                    slot: Arc::clone(&slot),
+                    completed: false,
+                };
+                let result = Arc::new(fetch());
+                {
+                    let mut inflight = self
+                        .inflight
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(current) = inflight.get(&guard.key) {
+                        if Arc::ptr_eq(current, &slot) {
+                            inflight.remove(&guard.key);
+                        }
+                    }
+                }
+                {
+                    let mut done = slot
+                        .done
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *done = Some(Arc::clone(&result));
+                    slot.ready.notify_all();
+                }
+                guard.completed = true;
+                (result.as_ref().clone(), false)
+            }
+        }
+    }
+
+    fn counts(&self) -> (u64, u64) {
+        (
+            self.hits.load(std::sync::atomic::Ordering::Relaxed),
+            self.misses.load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+}
+
+#[derive(Default)]
+struct RpcConcurrencyState {
+    active_total: usize,
+    peak_total: usize,
+    per_provider_active: HashMap<String, usize>,
+    per_provider_peak: HashMap<String, usize>,
+    per_provider_requests: HashMap<String, u64>,
+    per_provider_dedup_hits: HashMap<String, u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AccountKeyCoalesceKey {
+    pubkey: Pubkey,
+    provider_class: String,
+    commitment: &'static str,
+    min_context_slot: Option<u64>,
+    encoding: &'static str,
+}
+
+#[derive(Clone)]
+struct CoalescedAccountResult {
+    context_slot: u64,
+    account: Option<solana_sdk::account::Account>,
+    #[allow(dead_code)]
+    revision_digest: Option<u64>,
+    #[allow(dead_code)]
+    fetch_timestamp_ns: u64,
+    #[allow(dead_code)]
+    provider: String,
+}
+
+struct KeyInflightSlot {
+    done: std::sync::Mutex<Option<Result<CoalescedAccountResult, String>>>,
+    ready: std::sync::Condvar,
+    active_consumers: std::sync::atomic::AtomicUsize,
+}
+
+impl KeyInflightSlot {
+    fn new() -> Self {
+        Self {
+            done: std::sync::Mutex::new(None),
+            ready: std::sync::Condvar::new(),
+            active_consumers: std::sync::atomic::AtomicUsize::new(1),
+        }
+    }
+}
+
+#[derive(Default)]
+struct AccountKeyCoalescerMetrics {
+    account_level_requests: u64,
+    unique_keys_seen: HashSet<Pubkey>,
+    coalesced_waiters: u64,
+    coalescing_hit_count: u64,
+    partial_overlap_count: u64,
+    batch_requests: u64,
+    batch_key_sum: u64,
+    max_batch_size: usize,
+    missing_account_count: u64,
+    revision_mismatch_count: u64,
+    context_slot_mismatch_count: u64,
+    cancelled_consumers: u64,
+    cancelled_upstream_requests: u64,
+    coalescer_queue_wait_us_total: u64,
+    coalescer_execution_us_total: u64,
+}
+
+struct AccountKeyCoalescer {
+    inflight: std::sync::Mutex<HashMap<AccountKeyCoalesceKey, Arc<KeyInflightSlot>>>,
+    metrics: std::sync::Mutex<AccountKeyCoalescerMetrics>,
+}
+
+impl Default for AccountKeyCoalescer {
+    fn default() -> Self {
+        Self {
+            inflight: std::sync::Mutex::new(HashMap::new()),
+            metrics: std::sync::Mutex::new(AccountKeyCoalescerMetrics::default()),
+        }
+    }
+}
+
+struct KeyWaiterGuard<'a> {
+    coalescer: &'a AccountKeyCoalescer,
+    entries: Vec<(AccountKeyCoalesceKey, Arc<KeyInflightSlot>, bool)>,
+    completed: bool,
+}
+
+impl Drop for KeyWaiterGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            let mut m = self
+                .coalescer
+                .metrics
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            m.cancelled_consumers = m.cancelled_consumers.saturating_add(1);
+        }
+        let mut inflight = self
+            .coalescer
+            .inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (key, slot, is_leader) in &self.entries {
+            let remaining = slot
+                .active_consumers
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(current) = inflight.get(key) {
+                if Arc::ptr_eq(current, slot) && (*is_leader || remaining <= 1) {
+                    inflight.remove(key);
+                }
+            }
+            if *is_leader && !self.completed {
+                let mut done = slot
+                    .done
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if done.is_none() {
+                    *done = Some(Err("account key coalescer leader dropped".to_string()));
+                    slot.ready.notify_all();
+                }
+            }
+        }
+    }
+}
+
+impl AccountKeyCoalescer {
+    fn record_revision_mismatch(&self) {
+        let mut m = self
+            .metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        m.revision_mismatch_count = m.revision_mismatch_count.saturating_add(1);
+    }
+
+    fn execute_batch<F>(
+        &self,
+        url: &str,
+        batch: &[Pubkey],
+        commitment: &'static str,
+        min_context_slot: Option<u64>,
+        encoding: &'static str,
+        mut transport: F,
+    ) -> Result<RpcBatchResponse, String>
+    where
+        F: FnMut(&[Pubkey], Option<u64>) -> Result<RpcBatchResponse, String>,
+    {
+        const MAX_RPC_BATCH_KEYS: usize = 100;
+        let started = Instant::now();
+        let mut dedup_unique = Vec::with_capacity(batch.len());
+        let mut seen = HashSet::with_capacity(batch.len());
+        for &pk in batch {
+            if seen.insert(pk) {
+                dedup_unique.push(pk);
+            }
+        }
+        if dedup_unique.is_empty() {
+            return Ok(RpcBatchResponse {
+                context: solana_client::rpc_response::RpcResponseContext::new(0),
+                value: Vec::new(),
+            });
+        }
+
+        let mut registrations: Vec<(AccountKeyCoalesceKey, Arc<KeyInflightSlot>, bool)> =
+            Vec::with_capacity(dedup_unique.len());
+        let mut missing_keys: Vec<Pubkey> = Vec::new();
+        let mut follower_hits = 0u64;
+
+        {
+            let mut inflight = self
+                .inflight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for &pk in &dedup_unique {
+                let ckey = AccountKeyCoalesceKey {
+                    pubkey: pk,
+                    provider_class: url.to_owned(),
+                    commitment,
+                    min_context_slot,
+                    encoding,
+                };
+                if let Some(existing) = inflight.get(&ckey) {
+                    existing
+                        .active_consumers
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    follower_hits = follower_hits.saturating_add(1);
+                    registrations.push((ckey, Arc::clone(existing), false));
+                } else {
+                    let slot = Arc::new(KeyInflightSlot::new());
+                    inflight.insert(ckey.clone(), Arc::clone(&slot));
+                    missing_keys.push(pk);
+                    registrations.push((ckey, slot, true));
+                }
+            }
+        }
+
+        let partial_overlap = u64::from(follower_hits > 0 && !missing_keys.is_empty());
+        {
+            let mut m = self
+                .metrics
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            m.account_level_requests = m
+                .account_level_requests
+                .saturating_add(dedup_unique.len() as u64);
+            for &pk in &dedup_unique {
+                m.unique_keys_seen.insert(pk);
+            }
+            if follower_hits > 0 {
+                m.coalesced_waiters = m.coalesced_waiters.saturating_add(1);
+                m.coalescing_hit_count = m.coalescing_hit_count.saturating_add(follower_hits);
+            }
+            m.partial_overlap_count = m.partial_overlap_count.saturating_add(partial_overlap);
+        }
+
+        let mut guard = KeyWaiterGuard {
+            coalescer: self,
+            entries: registrations.clone(),
+            completed: false,
+        };
+
+        // 0ms eager execution: dispatch all missing keys immediately in <=100 chunks.
+        let mut leader_error: Option<String> = None;
+        if !missing_keys.is_empty() {
+            for chunk in missing_keys.chunks(MAX_RPC_BATCH_KEYS) {
+                let any_active = registrations
+                    .iter()
+                    .filter(|(ck, _, is_leader)| *is_leader && chunk.contains(&ck.pubkey))
+                    .any(|(_, s, _)| {
+                        s.active_consumers.load(std::sync::atomic::Ordering::SeqCst) > 0
+                    });
+                if !any_active {
+                    let mut m = self
+                        .metrics
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    m.cancelled_upstream_requests = m.cancelled_upstream_requests.saturating_add(1);
+                    continue;
+                }
+                {
+                    let mut m = self
+                        .metrics
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    m.batch_requests = m.batch_requests.saturating_add(1);
+                    m.batch_key_sum = m.batch_key_sum.saturating_add(chunk.len() as u64);
+                    m.max_batch_size = m.max_batch_size.max(chunk.len());
+                }
+                let rpc_res = transport(chunk, min_context_slot);
+                let fetch_ts_ns = now_unix_ns().0;
+                let provider_label = arb_provider::probe::redact_url(url);
+                match rpc_res {
+                    Ok(resp) => {
+                        let slot_val = resp.context.slot;
+                        let mut inflight = self
+                            .inflight
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let mut missing_in_resp = 0u64;
+                        for (idx, &pk) in chunk.iter().enumerate() {
+                            let acc = resp.value.get(idx).cloned().flatten();
+                            if acc.is_none() {
+                                missing_in_resp = missing_in_resp.saturating_add(1);
+                            }
+                            let digest = acc
+                                .as_ref()
+                                .map(|a| super::evaluation::raw_account_digest(&a.owner, &a.data));
+                            let res = CoalescedAccountResult {
+                                context_slot: slot_val,
+                                account: acc,
+                                revision_digest: digest,
+                                fetch_timestamp_ns: fetch_ts_ns,
+                                provider: provider_label.clone(),
+                            };
+                            if let Some((ck, slot_arc, _)) = registrations
+                                .iter()
+                                .find(|(ck, _, is_l)| *is_l && ck.pubkey == pk)
+                            {
+                                if let Some(cur) = inflight.get(ck) {
+                                    if Arc::ptr_eq(cur, slot_arc) {
+                                        inflight.remove(ck);
+                                    }
+                                }
+                                let mut done = slot_arc
+                                    .done
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                *done = Some(Ok(res));
+                                slot_arc.ready.notify_all();
+                            }
+                        }
+                        drop(inflight);
+                        if missing_in_resp > 0 {
+                            let mut m = self
+                                .metrics
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            m.missing_account_count =
+                                m.missing_account_count.saturating_add(missing_in_resp);
+                        }
+                    }
+                    Err(err) => {
+                        leader_error = Some(err.clone());
+                        let mut inflight = self
+                            .inflight
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        for &pk in chunk {
+                            if let Some((ck, slot_arc, _)) = registrations
+                                .iter()
+                                .find(|(ck, _, is_l)| *is_l && ck.pubkey == pk)
+                            {
+                                if let Some(cur) = inflight.get(ck) {
+                                    if Arc::ptr_eq(cur, slot_arc) {
+                                        inflight.remove(ck);
+                                    }
+                                }
+                                let mut done = slot_arc
+                                    .done
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                *done = Some(Err(err.clone()));
+                                slot_arc.ready.notify_all();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(err) = leader_error {
+            guard.completed = true;
+            return Err(err);
+        }
+
+        let wait_started = Instant::now();
+        let mut by_pubkey: HashMap<Pubkey, CoalescedAccountResult> =
+            HashMap::with_capacity(dedup_unique.len());
+        for (ck, slot_arc, _) in &registrations {
+            let mut done = slot_arc
+                .done
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while done.is_none() {
+                done = slot_arc
+                    .ready
+                    .wait(done)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            let val = done
+                .as_ref()
+                .expect("condvar only breaks when Some")
+                .as_ref()
+                .map_err(Clone::clone)?;
+            by_pubkey.insert(ck.pubkey, val.clone());
+        }
+        let wait_elapsed_us = u64::try_from(wait_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+
+        // Enforce strict context-slot coherence across coalesced keys:
+        // never mix keys resolved at different slots into one RpcBatchResponse.
+        let max_slot = by_pubkey
+            .values()
+            .map(|r| r.context_slot)
+            .max()
+            .unwrap_or(0);
+        let mismatched_keys: Vec<Pubkey> = dedup_unique
+            .iter()
+            .copied()
+            .filter(|pk| {
+                by_pubkey
+                    .get(pk)
+                    .is_some_and(|r| r.context_slot != max_slot)
+            })
+            .collect();
+        let final_slot = if !mismatched_keys.is_empty() {
+            {
+                let mut m = self
+                    .metrics
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                m.context_slot_mismatch_count = m
+                    .context_slot_mismatch_count
+                    .saturating_add(mismatched_keys.len() as u64);
+                m.batch_requests = m.batch_requests.saturating_add(1);
+                m.batch_key_sum = m.batch_key_sum.saturating_add(dedup_unique.len() as u64);
+            }
+            // Fetch the whole batch pinned to min_context_slot=Some(max_slot) so
+            // Clock + pools + vaults come from one verified coherent RPC context.
+            let coherent = transport(&dedup_unique, Some(max_slot))?;
+            let c_slot = coherent.context.slot;
+            for (idx, &pk) in dedup_unique.iter().enumerate() {
+                let acc = coherent.value.get(idx).cloned().flatten();
+                by_pubkey.insert(
+                    pk,
+                    CoalescedAccountResult {
+                        context_slot: c_slot,
+                        account: acc,
+                        revision_digest: None,
+                        fetch_timestamp_ns: now_unix_ns().0,
+                        provider: arb_provider::probe::redact_url(url),
+                    },
+                );
+            }
+            c_slot
+        } else {
+            max_slot
+        };
+
+        let values = batch
+            .iter()
+            .map(|pk| by_pubkey.get(pk).and_then(|r| r.account.clone()))
+            .collect::<Vec<_>>();
+        guard.completed = true;
+        let exec_elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        {
+            let mut m = self
+                .metrics
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            m.coalescer_queue_wait_us_total = m
+                .coalescer_queue_wait_us_total
+                .saturating_add(wait_elapsed_us);
+            m.coalescer_execution_us_total = m
+                .coalescer_execution_us_total
+                .saturating_add(exec_elapsed_us);
+        }
+        Ok(RpcBatchResponse {
+            context: solana_client::rpc_response::RpcResponseContext::new(final_slot),
+            value: values,
+        })
+    }
+
+    fn metrics_snapshot(&self) -> serde_json::Value {
+        let m = self
+            .metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let avg_batch_x100 = m
+            .batch_key_sum
+            .saturating_mul(100)
+            .checked_div(m.batch_requests)
+            .unwrap_or(0);
+        serde_json::json!({
+            "account_level_requests": m.account_level_requests,
+            "unique_account_keys_requested": m.unique_keys_seen.len(),
+            "coalesced_waiters": m.coalesced_waiters,
+            "coalescing_hit_count": m.coalescing_hit_count,
+            "partial_overlap_count": m.partial_overlap_count,
+            "batch_requests": m.batch_requests,
+            "avg_batch_size_x100": avg_batch_x100,
+            "max_batch_size": m.max_batch_size,
+            "missing_account_count": m.missing_account_count,
+            "revision_mismatch_count": m.revision_mismatch_count,
+            "context_slot_mismatch_count": m.context_slot_mismatch_count,
+            "cancelled_consumers": m.cancelled_consumers,
+            "cancelled_upstream_requests": m.cancelled_upstream_requests,
+            "coalescer_queue_wait_us": m.coalescer_queue_wait_us_total,
+            "coalescer_execution_us": m.coalescer_execution_us_total,
+        })
+    }
+}
+
+static SNAPSHOT_SINGLEFLIGHT: std::sync::OnceLock<SingleflightCoordinator<RpcBatchResponse>> =
+    std::sync::OnceLock::new();
+static SNAPSHOT_KEY_COALESCER: std::sync::OnceLock<AccountKeyCoalescer> =
+    std::sync::OnceLock::new();
+static SNAPSHOT_RPC_CONCURRENCY: std::sync::OnceLock<std::sync::Mutex<RpcConcurrencyState>> =
+    std::sync::OnceLock::new();
+
+struct ActiveRpcGuard {
+    provider_label: String,
+}
+
+impl Drop for ActiveRpcGuard {
+    fn drop(&mut self) {
+        let state = SNAPSHOT_RPC_CONCURRENCY.get_or_init(Default::default);
+        let mut guard = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.active_total = guard.active_total.saturating_sub(1);
+        if let Some(active) = guard.per_provider_active.get_mut(&self.provider_label) {
+            *active = active.saturating_sub(1);
+        }
+    }
+}
+
+fn enter_active_rpc_request(url: &str) -> ActiveRpcGuard {
+    let provider_label = arb_provider::probe::redact_url(url);
+    let state = SNAPSHOT_RPC_CONCURRENCY.get_or_init(Default::default);
+    let mut guard = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.active_total = guard.active_total.saturating_add(1);
+    if guard.active_total > guard.peak_total {
+        guard.peak_total = guard.active_total;
+    }
+    let active = guard
+        .per_provider_active
+        .entry(provider_label.clone())
+        .or_insert(0);
+    *active = active.saturating_add(1);
+    let active_val = *active;
+    let peak = guard
+        .per_provider_peak
+        .entry(provider_label.clone())
+        .or_insert(0);
+    if active_val > *peak {
+        *peak = active_val;
+    }
+    let reqs = guard
+        .per_provider_requests
+        .entry(provider_label.clone())
+        .or_insert(0);
+    *reqs = reqs.saturating_add(1);
+    ActiveRpcGuard { provider_label }
+}
+
+fn record_provider_dedup_hit(url: &str) {
+    let provider_label = arb_provider::probe::redact_url(url);
+    let state = SNAPSHOT_RPC_CONCURRENCY.get_or_init(Default::default);
+    let mut guard = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let hits = guard
+        .per_provider_dedup_hits
+        .entry(provider_label)
+        .or_insert(0);
+    *hits = hits.saturating_add(1);
+}
+
+fn execute_singleflight_batch(
+    url: &str,
+    batch: &[Pubkey],
+    min_context_slot: Option<u64>,
+) -> Result<RpcBatchResponse, String> {
+    let is_clock_only = batch.len() == 1 && batch[0] == CLOCK_SYSVAR_ID;
+    if is_clock_only {
+        let coordinator = SNAPSHOT_SINGLEFLIGHT.get_or_init(Default::default);
+        let key = (url.to_owned(), batch.to_vec(), min_context_slot);
+        let (result, joined_inflight) = coordinator.execute(key, || {
+            let _active_guard = enter_active_rpc_request(url);
+            let started = Instant::now();
+            let rpc = shared_rpc_client(url, configured_snapshot_timeout());
+            let response = rpc
+                .get_multiple_accounts_with_config(
+                    batch,
+                    snapshot_rpc_account_info_config(min_context_slot),
+                )
+                .map_err(|error| error.to_string());
+            record_stage_sample("clock_fetch_rpc", started.elapsed());
+            response
+        });
+        if joined_inflight {
+            record_provider_dedup_hit(url);
+        }
+        return result;
+    }
+
+    let key_coalescer = SNAPSHOT_KEY_COALESCER.get_or_init(Default::default);
+    let url_owned = url.to_owned();
+    key_coalescer.execute_batch(
+        url,
+        batch,
+        "processed",
+        min_context_slot,
+        "base64",
+        |chunk, req_min_slot| {
+            let _active_guard = enter_active_rpc_request(&url_owned);
+            let rpc = shared_rpc_client(&url_owned, configured_snapshot_timeout());
+            rpc.get_multiple_accounts_with_config(
+                chunk,
+                snapshot_rpc_account_info_config(req_min_slot),
+            )
+            .map_err(|error| error.to_string())
+        },
+    )
+}
+
+pub(super) fn rpc_concurrency_and_dedup_summary() -> serde_json::Value {
+    let coordinator = SNAPSHOT_SINGLEFLIGHT.get_or_init(Default::default);
+    let (dedup_hits, dedup_misses) = coordinator.counts();
+    let key_coalescer = SNAPSHOT_KEY_COALESCER.get_or_init(Default::default);
+    let state = SNAPSHOT_RPC_CONCURRENCY.get_or_init(Default::default);
+    let guard = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut providers = serde_json::Map::new();
+    let mut labels: Vec<String> = guard
+        .per_provider_requests
+        .keys()
+        .chain(guard.per_provider_dedup_hits.keys())
+        .cloned()
+        .collect();
+    labels.sort();
+    labels.dedup();
+    for label in labels {
+        providers.insert(
+            label.clone(),
+            serde_json::json!({
+                "requests_issued": guard.per_provider_requests.get(&label).copied().unwrap_or(0),
+                "singleflight_dedup_hits": guard.per_provider_dedup_hits.get(&label).copied().unwrap_or(0),
+                "active_concurrency": guard.per_provider_active.get(&label).copied().unwrap_or(0),
+                "peak_concurrency": guard.per_provider_peak.get(&label).copied().unwrap_or(0),
+            }),
+        );
+    }
+    serde_json::json!({
+        "singleflight_dedup_hits": dedup_hits,
+        "singleflight_dedup_misses": dedup_misses,
+        "key_coalescing": key_coalescer.metrics_snapshot(),
+        "active_rpc_requests": guard.active_total,
+        "active_rpc_requests_peak": guard.peak_total,
+        "clock_temporal_cache_enabled": false,
+        "per_provider": providers,
+    })
+}
+
 /// Structured tag carried by every pool-drift error from
 /// [`ensure_pool_unchanged`]. The evaluation retry classifier matches on
 /// this prefix (in addition to the typed `ArbError::State` variant) so a
@@ -363,15 +1138,11 @@ pub(super) fn warm_snapshot_providers(urls: &[String]) {
         for (provider_index, url) in pending {
             scope.spawn(move || {
                 let started = Instant::now();
-                let result = shared_rpc_client(url, Duration::from_secs(4))
-                    .get_multiple_accounts_with_config(
-                        &[CLOCK_SYSVAR_ID],
-                        snapshot_rpc_account_info_config(None),
-                    );
+                let result = execute_singleflight_batch(url, &[CLOCK_SYSVAR_ID], None);
                 let (ok, failure_class) = match result {
                     Ok(response) if !response.value.is_empty() => (true, "none"),
                     Ok(_) => (false, "empty_clock_response"),
-                    Err(error) => match classify_snapshot_rpc_failure(&error.to_string()) {
+                    Err(error) => match classify_snapshot_rpc_failure(&error) {
                         SnapshotRpcFailureClass::RateLimited => {
                             cool_down_snapshot_provider(url, Duration::from_secs(30));
                             (false, "rate_limited")
@@ -1008,13 +1779,8 @@ fn fetch_snapshot_view_with_min_context_slot(
                 let batch_fetch_started = Instant::now();
                 let responses = if batches.len() == 1 {
                     let batch = batches[0].clone();
-                    let rpc = shared_rpc_client(url, configured_snapshot_timeout());
-                    rpc.get_multiple_accounts_with_config(
-                        &batch,
-                        snapshot_rpc_account_info_config(min_context_slot),
-                    )
-                    .map(|response| vec![(batch, response)])
-                    .map_err(|error| error.to_string())
+                    execute_singleflight_batch(url, &batch, min_context_slot)
+                        .map(|response| vec![(batch, response)])
                 } else {
                     std::thread::scope(|scope| {
                         let mut all_responses = Vec::with_capacity(batches.len());
@@ -1025,14 +1791,8 @@ fn fetch_snapshot_view_with_min_context_slot(
                                     let batch = batch.clone();
                                     let url = url.clone();
                                     scope.spawn(move || {
-                                        let rpc =
-                                            shared_rpc_client(&url, configured_snapshot_timeout());
-                                        rpc.get_multiple_accounts_with_config(
-                                            &batch,
-                                            snapshot_rpc_account_info_config(min_context_slot),
-                                        )
-                                        .map(|response| (batch, response))
-                                        .map_err(|error| error.to_string())
+                                        execute_singleflight_batch(&url, &batch, min_context_slot)
+                                            .map(|response| (batch, response))
                                     })
                                 })
                                 .collect::<Vec<_>>();
@@ -1150,16 +1910,12 @@ fn fetch_snapshot_view_with_min_context_slot(
                                     let batch = batch.clone();
                                     let url = url.clone();
                                     scope.spawn(move || {
-                                        let rpc =
-                                            shared_rpc_client(&url, configured_snapshot_timeout());
-                                        rpc.get_multiple_accounts_with_config(
+                                        execute_singleflight_batch(
+                                            &url,
                                             &batch,
-                                            snapshot_rpc_account_info_config(
-                                                refetch_min_context_slot,
-                                            ),
+                                            refetch_min_context_slot,
                                         )
                                         .map(|response| (batch, response))
-                                        .map_err(|error| error.to_string())
                                     })
                                 })
                                 .collect::<Vec<_>>();
@@ -1197,6 +1953,11 @@ fn fetch_snapshot_view_with_min_context_slot(
                                     &responses[index].1.value,
                                     &new_response.value,
                                 );
+                                if !equal {
+                                    SNAPSHOT_KEY_COALESCER
+                                        .get_or_init(Default::default)
+                                        .record_revision_mismatch();
+                                }
                                 let new_slot = new_response.context.slot;
                                 proven_until[index] = if equal && new_slot >= anchor_slot {
                                     new_slot
@@ -1824,5 +2585,326 @@ mod drift_and_quota_cap_tests {
         assert!(!quota_wait_within_cap(5_001));
         assert_eq!(quota_wait_capped_ms(1_500), 1_500);
         assert_eq!(quota_wait_capped_ms(9_999), 5_000);
+    }
+
+    #[test]
+    fn singleflight_deduplicates_concurrent_identical_batches_without_temporal_caching() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Barrier;
+
+        let coordinator = Arc::new(SingleflightCoordinator::<u64>::default());
+        let transport_calls = Arc::new(AtomicUsize::new(0));
+        let key: SingleflightBatchKey = (
+            "https://rpc.example".to_string(),
+            vec![CLOCK_SYSVAR_ID, Pubkey::new_unique()],
+            Some(100),
+        );
+
+        let barrier = Arc::new(Barrier::new(2));
+        let leader_started = Arc::new(Barrier::new(2));
+        let c1 = Arc::clone(&coordinator);
+        let t1 = Arc::clone(&transport_calls);
+        let k1 = key.clone();
+        let b1 = Arc::clone(&barrier);
+        let l1 = Arc::clone(&leader_started);
+        let h1 = std::thread::spawn(move || {
+            c1.execute(k1, || {
+                l1.wait();
+                b1.wait();
+                Ok(t1.fetch_add(1, Ordering::SeqCst) as u64 + 10)
+            })
+        });
+
+        // Wait until leader has registered its in-flight slot, then issue a
+        // concurrent identical request and release the leader.
+        leader_started.wait();
+        let c2 = Arc::clone(&coordinator);
+        let t2 = Arc::clone(&transport_calls);
+        let k2 = key.clone();
+        let b2 = Arc::clone(&barrier);
+        let h2 = std::thread::spawn(move || {
+            c2.execute(k2, || Ok(t2.fetch_add(1, Ordering::SeqCst) as u64 + 99))
+        });
+        // Give follower a moment to park on the condvar, then unblock leader.
+        std::thread::sleep(Duration::from_millis(25));
+        b2.wait();
+
+        let (r1, joined1) = h1.join().expect("thread 1");
+        let (r2, joined2) = h2.join().expect("thread 2");
+        assert_eq!(r1, Ok(10));
+        assert_eq!(r2, Ok(10));
+        assert!(!joined1);
+        assert!(joined2);
+        assert_eq!(transport_calls.load(Ordering::SeqCst), 1);
+
+        // Sequential call MUST NOT hit any temporal cache: it executes fresh.
+        let (r3, joined3) = coordinator.execute(key, || {
+            Ok(transport_calls.fetch_add(1, Ordering::SeqCst) as u64 + 20)
+        });
+        assert!(!joined3);
+        assert_eq!(r3, Ok(21));
+        assert_eq!(transport_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(coordinator.counts(), (1, 2));
+    }
+
+    #[test]
+    fn key_coalescer_shares_partial_overlap_isolates_incompatible_contexts_and_cancels_cleanly() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Barrier;
+
+        let coalescer = Arc::new(AccountKeyCoalescer::default());
+        let shared_vault_1 = Pubkey::new_unique();
+        let shared_vault_2 = Pubkey::new_unique();
+        let pool_a = Pubkey::new_unique();
+        let pool_b = Pubkey::new_unique();
+        let dummy_acc = |tag: u8| solana_sdk::account::Account {
+            lamports: u64::from(tag),
+            data: vec![tag; 8],
+            owner: Pubkey::new_unique(),
+            executable: false,
+            rent_epoch: 0,
+        };
+
+        let barrier = Arc::new(Barrier::new(2));
+        let leader_ready = Arc::new(Barrier::new(2));
+        let rpc_calls = Arc::new(AtomicUsize::new(0));
+        let fetched_keys_total = Arc::new(AtomicUsize::new(0));
+
+        // Thread 1 requests [pool_a, shared_vault_1, shared_vault_2]
+        let c1 = Arc::clone(&coalescer);
+        let b1 = Arc::clone(&barrier);
+        let lr1 = Arc::clone(&leader_ready);
+        let rc1 = Arc::clone(&rpc_calls);
+        let fk1 = Arc::clone(&fetched_keys_total);
+        let h1 = std::thread::spawn(move || {
+            c1.execute_batch(
+                "https://rpc.example",
+                &[pool_a, shared_vault_1, shared_vault_2],
+                "processed",
+                Some(500),
+                "base64",
+                |chunk, _| {
+                    lr1.wait();
+                    b1.wait();
+                    rc1.fetch_add(1, Ordering::SeqCst);
+                    fk1.fetch_add(chunk.len(), Ordering::SeqCst);
+                    Ok(RpcBatchResponse {
+                        context: solana_client::rpc_response::RpcResponseContext::new(510),
+                        value: chunk.iter().map(|_| Some(dummy_acc(1))).collect(),
+                    })
+                },
+            )
+        });
+
+        leader_ready.wait();
+        // Thread 2 requests [pool_b, shared_vault_1, shared_vault_2] concurrently -> must ONLY fetch [pool_b]!
+        let c2 = Arc::clone(&coalescer);
+        let rc2 = Arc::clone(&rpc_calls);
+        let fk2 = Arc::clone(&fetched_keys_total);
+        let h2 = std::thread::spawn(move || {
+            c2.execute_batch(
+                "https://rpc.example",
+                &[pool_b, shared_vault_1, shared_vault_2],
+                "processed",
+                Some(500),
+                "base64",
+                |chunk, _| {
+                    // Only missing key `pool_b` should be requested on network!
+                    assert_eq!(chunk, &[pool_b]);
+                    rc2.fetch_add(1, Ordering::SeqCst);
+                    fk2.fetch_add(chunk.len(), Ordering::SeqCst);
+                    Ok(RpcBatchResponse {
+                        context: solana_client::rpc_response::RpcResponseContext::new(510),
+                        value: vec![Some(dummy_acc(2))],
+                    })
+                },
+            )
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        barrier.wait();
+
+        let r1 = h1.join().expect("h1").expect("r1 ok");
+        let r2 = h2.join().expect("h2").expect("r2 ok");
+        assert_eq!(r1.context.slot, 510);
+        assert_eq!(r2.context.slot, 510);
+        assert_eq!(rpc_calls.load(Ordering::SeqCst), 2);
+        // 3 + 1 = 4 account keys fetched instead of 6!
+        assert_eq!(fetched_keys_total.load(Ordering::SeqCst), 4);
+
+        // Incompatible context (different min_context_slot) NEVER coalesces with 500 -> runs fresh.
+        let r3 = coalescer
+            .execute_batch(
+                "https://rpc.example",
+                &[pool_a],
+                "processed",
+                Some(505),
+                "base64",
+                |chunk, _| {
+                    fetched_keys_total.fetch_add(chunk.len(), Ordering::SeqCst);
+                    Ok(RpcBatchResponse {
+                        context: solana_client::rpc_response::RpcResponseContext::new(512),
+                        value: vec![Some(dummy_acc(3))],
+                    })
+                },
+            )
+            .expect("r3 ok");
+        assert_eq!(r3.context.slot, 512);
+        assert_eq!(fetched_keys_total.load(Ordering::SeqCst), 5);
+
+        // Sequential Clock request MUST NOT reuse any cached data (zero temporal cache).
+        let clock_seq_calls = Arc::new(AtomicUsize::new(0));
+        for expected in 1..=2usize {
+            let calls = Arc::clone(&clock_seq_calls);
+            let res = coalescer
+                .execute_batch(
+                    "https://rpc.example",
+                    &[CLOCK_SYSVAR_ID],
+                    "processed",
+                    None,
+                    "base64",
+                    |_, _| {
+                        let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        Ok(RpcBatchResponse {
+                            context: solana_client::rpc_response::RpcResponseContext::new(
+                                600 + n as u64,
+                            ),
+                            value: vec![Some(dummy_acc(n as u8))],
+                        })
+                    },
+                )
+                .expect("clock sequential");
+            assert_eq!(res.context.slot, 600 + expected as u64);
+        }
+        assert_eq!(clock_seq_calls.load(Ordering::SeqCst), 2);
+
+        // Transient transport error must NOT poison key for subsequent callers.
+        let fail = coalescer.execute_batch(
+            "https://rpc.example",
+            &[pool_a],
+            "processed",
+            None,
+            "base64",
+            |_, _| Err("transient timeout".to_string()),
+        );
+        assert!(fail.is_err());
+        let recover = coalescer.execute_batch(
+            "https://rpc.example",
+            &[pool_a],
+            "processed",
+            None,
+            "base64",
+            |_, _| {
+                Ok(RpcBatchResponse {
+                    context: solana_client::rpc_response::RpcResponseContext::new(700),
+                    value: vec![Some(dummy_acc(9))],
+                })
+            },
+        );
+        assert_eq!(recover.expect("recovered").context.slot, 700);
+
+        let snap = coalescer.metrics_snapshot();
+        assert!(snap["coalescing_hit_count"].as_u64().unwrap() >= 2);
+        assert!(snap["partial_overlap_count"].as_u64().unwrap() >= 1);
+
+        // Context-slot mismatch across coalesced keys NEVER mixes slots silently: triggers coherent re-fetch.
+        let b2 = Arc::new(Barrier::new(2));
+        let l2 = Arc::new(Barrier::new(2));
+        let ca = Arc::clone(&coalescer);
+        let b2a = Arc::clone(&b2);
+        let l2a = Arc::clone(&l2);
+        let ha = std::thread::spawn(move || {
+            ca.execute_batch(
+                "https://rpc.example",
+                &[shared_vault_1],
+                "processed",
+                Some(800),
+                "base64",
+                |_, _| {
+                    l2a.wait();
+                    b2a.wait();
+                    Ok(RpcBatchResponse {
+                        context: solana_client::rpc_response::RpcResponseContext::new(800),
+                        value: vec![Some(dummy_acc(1))],
+                    })
+                },
+            )
+        });
+        l2.wait();
+        let cb = Arc::clone(&coalescer);
+        let b2b = Arc::clone(&b2);
+        let hb = std::thread::spawn(move || {
+            cb.execute_batch(
+                "https://rpc.example",
+                &[shared_vault_1, pool_b],
+                "processed",
+                Some(800),
+                "base64",
+                |chunk, min_slot| {
+                    if chunk == [pool_b] {
+                        b2b.wait();
+                        Ok(RpcBatchResponse {
+                            context: solana_client::rpc_response::RpcResponseContext::new(801),
+                            value: vec![Some(dummy_acc(2))],
+                        })
+                    } else {
+                        assert_eq!(min_slot, Some(801));
+                        Ok(RpcBatchResponse {
+                            context: solana_client::rpc_response::RpcResponseContext::new(801),
+                            value: chunk.iter().map(|_| Some(dummy_acc(8))).collect(),
+                        })
+                    }
+                },
+            )
+        });
+        let _ = ha.join().expect("ha").expect("ra");
+        let rb = hb.join().expect("hb").expect("rb");
+        assert_eq!(rb.context.slot, 801);
+        assert!(
+            coalescer.metrics_snapshot()["context_slot_mismatch_count"]
+                .as_u64()
+                .unwrap()
+                >= 1
+        );
+    }
+
+    #[test]
+    fn cancelled_consumer_drop_does_not_poison_shared_inflight_waiters() {
+        let coalescer = Arc::new(AccountKeyCoalescer::default());
+        let shared = Pubkey::new_unique();
+        let k = AccountKeyCoalesceKey {
+            pubkey: shared,
+            provider_class: "https://rpc.example".to_string(),
+            commitment: "processed",
+            min_context_slot: None,
+            encoding: "base64",
+        };
+        let slot = Arc::new(KeyInflightSlot::new());
+        {
+            let mut inf = coalescer.inflight.lock().unwrap();
+            inf.insert(k.clone(), Arc::clone(&slot));
+        }
+        // Follower attaches and drops early (cancelled consumer).
+        slot.active_consumers
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let follower_guard = KeyWaiterGuard {
+            coalescer: &coalescer,
+            entries: vec![(k.clone(), Arc::clone(&slot), false)],
+            completed: false,
+        };
+        drop(follower_guard);
+        assert_eq!(
+            slot.active_consumers
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(
+            coalescer.metrics_snapshot()["cancelled_consumers"]
+                .as_u64()
+                .unwrap()
+                >= 1
+        );
+        // Clean up leader slot.
+        let mut inf = coalescer.inflight.lock().unwrap();
+        inf.remove(&k);
     }
 }

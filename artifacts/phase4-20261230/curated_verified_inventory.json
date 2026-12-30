@@ -1,0 +1,1491 @@
+{
+  "cluster": null,
+  "source": null,
+  "generated_at_utc": null,
+  "coverage": {
+    "cluster": "mainnet-beta",
+    "complete": true,
+    "pagination": "on-chain program-account discovery; all returned accounts decoded or explicitly rejected",
+    "source": "targeted-inventory-plus-phase4-curated-onchain-verified-refresh"
+  },
+  "curated_pool_count": 205,
+  "pools": [
+    {
+      "dex": "Meteora-DLMM",
+      "key": "5rCf1DM8LjKTw4YqhnoLcngyZYeNnQqztScTogYHAS6",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "2849824"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "BGm1tav58oGcsQJehL9WXBFXF7D27vZsKefj4xJKD5Y",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "2273519"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "C8Gr6AUuq9hEdSYJzoEpNcdjpojPZwqG5MtQbeouNNwg",
+      "mint_x": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "1383728"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "BVRbyLjjfSBcoyiYFuxbgKYnWuiFaF9CSXEa5vdSZ9Hh",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "1326243"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "HbjYfcWZBjCBYTJpZkLGxqArVmZVu3mQcRudb6Wg1sVh",
+      "mint_x": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "994924"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "9SMp4yLKGtW9TnLimfVPkDARsyNSfJw43WMke4r7KoZj",
+      "mint_x": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "994670"
+    },
+    {
+      "dex": "Raydium-CLMM",
+      "key": "3ucNos4NbumPLZNWztqGHNFFgkHeRMBQAVemeeomsUxv",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "994352"
+    },
+    {
+      "dex": "Raydium-CLMM",
+      "key": "4v6geaGFiFfQP9HbrxSLdwFKsda8V7jr99ADYq9NtJV1",
+      "mint_x": "ANTBTZQ1EUuTxUs3tfeampxdqTWPHmwyJmcWj4xoAyNe",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "993788"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "GJA5EuRNESccQ86yTzBNKNz2JxMZhW6Z6xbmQyk7mLjQ",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "993655"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "7VwJchiKpGR1W3AiDiwDWwV5V2eLjaxeCBGH6cA5Ax9d",
+      "mint_x": "ANTBTZQ1EUuTxUs3tfeampxdqTWPHmwyJmcWj4xoAyNe",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "992386"
+    },
+    {
+      "dex": "Raydium-CLMM",
+      "key": "49iMatQtoyabsYAQc8GafVq6aeBFVDxSRH44oiatyyw6",
+      "mint_x": "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "992093"
+    },
+    {
+      "dex": "Raydium-CLMM",
+      "key": "BZtgQEyS6eXUXicYPHecYQ7PybqodXQMvkjUbP4R8mUU",
+      "mint_x": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "mint_y": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+      "rank": "991152"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "2QDGj5BWMSNyEfmyDFx7eEvWWm4KujUPJ38Xdkntvxtd",
+      "mint_x": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "991117"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "4kdxjt8pKEW4qV4ji4HANixwswDJw3Egn8L4x2BEWQqT",
+      "mint_x": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "988832"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "CgqwPLSFfht89pF5RSKGUUMFj5zRxoUt4861w2SkXaqY",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "988325"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "9ToMYnmEeYKc1AWYAFo8yjPKM1bt3vPhgw1U6qh9RxBd",
+      "mint_x": "A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "986041"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "XcATqTyxC2JCT8mUqC1buEEiBWEpaBUPXg81ErnBvWD",
+      "mint_x": "ANTBTZQ1EUuTxUs3tfeampxdqTWPHmwyJmcWj4xoAyNe",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "985787"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "ARwi1S4DaiTG5DX7S4M4ZsrXqpMD1MrTmbu9ue2tpmEq",
+      "mint_x": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "mint_y": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+      "rank": "984264"
+    },
+    {
+      "dex": "Raydium-CLMM",
+      "key": "Dwgaka8QiSkFQ3bGXhZpmncM63DwhjK5zzQRiqt9WA8K",
+      "mint_x": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "983245"
+    },
+    {
+      "dex": "Raydium-CLMM",
+      "key": "3nMFwZXwY1s1M5s8vYAHqd4wGs4iSxXE4LRoUMMYqEgF",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+      "rank": "982492"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "88LoXa6pK8RjStugRxTwz3scTHMc986y7xE1DLNbwfPy",
+      "mint_x": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "980203"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "HfgjZDmexhFVD28Vkb1NbQwWeXP3uDcVTLPjSGHmRHhL",
+      "mint_x": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "979442"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "ForWDAgkpGS5CnvDN8YBuEcDFtKtuhiu7CDm4bpn15TZ",
+      "mint_x": "A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "979188"
+    },
+    {
+      "dex": "Raydium-CLMM",
+      "key": "45ssPkUQs1ssbeDqxD2mZrMdJYAXF7GyQyhS5xDXuWC5",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",
+      "rank": "978539"
+    },
+    {
+      "dex": "Raydium-CLMM",
+      "key": "38rXq2BuwdNcfnwydw6S2srpNK9N4gVzf39f69suPMsF",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh",
+      "rank": "977786"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "HdsFGjjY46twFKjqHqUyT2bnRS4XCo1HaExts5CSNprU",
+      "mint_x": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "977665"
+    },
+    {
+      "dex": "Raydium-CLMM",
+      "key": "2QdhepnKRTLjjSqPL1PtKNwqrUkoLee5Gqs8bvZhRdMv",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "975715"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "5XRqv7LCoC5FhWKk5JN8n4kCrJs3e4KH1XsYzKeMd5Nt",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "974112"
+    },
+    {
+      "dex": "Raydium-CLMM",
+      "key": "8sLbNZoA1cfnvMJLPfp98ZLAnFSYCFApfJKMbiXNLwxj",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "973645"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "FCn5zw4gAcfRpQgst5ThFuzBGXbbJ6RocVErgC4vJ9j1",
+      "mint_x": "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "973350"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "HTvjzsfX3yU6BUodCjZ5vZkUrAxMDTrBs3CJaq43ashR",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "972081"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "5BoHD7DAHsGCA9D8eUkkZTgWTrnpad6G18MnTq3cUS86",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "971574"
+    },
+    {
+      "dex": "Raydium-CLMM",
+      "key": "CYbD9RaToYMtWKA7QZyoLahnHdWq553Vm62Lh6qWtuxq",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "970444"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "5qQY7HPeubY3aiCkjg3CHErJaoiY5Ve3txJuwhtyjKRH",
+      "mint_x": "ANTBTZQ1EUuTxUs3tfeampxdqTWPHmwyJmcWj4xoAyNe",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "970305"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "Fpr8EzktEQKA2PMw2t4Pbo3iGCJbasUJ516gGpFmNpui",
+      "mint_x": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "mint_y": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+      "rank": "969036"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "BrxKsMhe5cweBWC1RLzWMmH5ufKLCU1FpygTkSiapnHN",
+      "mint_x": "A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "968782"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "8yb6CZ6aLUFoSqfk4CQ5MT84myFACAGrAngTxJNsue8S",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "966751"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "FJs4LN9SpSUW5gdePMbBitncsLfh7ZvE7r4XaVUQ7LXt",
+      "mint_x": "ANTBTZQ1EUuTxUs3tfeampxdqTWPHmwyJmcWj4xoAyNe",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "966244"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "8Xx3VeN92DsZksHs2nXMiJUcR5JBofqmbXqacoeUTj2g",
+      "mint_x": "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "965482"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "HULPH39ikTov5n4AKVCbrPTG1rStXCcsdvu7Q1QpuayK",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+      "rank": "964975"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "9oCwYQJYCWHeXnodFCxdqY1kV4uBPo5P7yWGkNJ2Wjj3",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "964467"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "8GTCUyGQsVNq7cdWEszyNb6w9uiUo727BdGu6v7UmpdX",
+      "mint_x": "ANTBTZQ1EUuTxUs3tfeampxdqTWPHmwyJmcWj4xoAyNe",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "963706"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "AUgbdzNob9S8MiVHm4Qruqz3VsZGoqtMZnSzv45juDbL",
+      "mint_x": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "962690"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "GkyKguT5rtT2dX5qZVj3hX5yrgGVpraeutu9bnzhEUyw",
+      "mint_x": "ANTBTZQ1EUuTxUs3tfeampxdqTWPHmwyJmcWj4xoAyNe",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "961168"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "3sehQcVywWcFJZ1ri3NmJ7MRkrXbViJMRNN5b6kz8Mqn",
+      "mint_x": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "959391"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "CLM92hJx6CGNBqTifR6Lvcvs3BuFbGWw1U4zLHELzQFL",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "956599"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "6YuRXMMF4W8zo216CP1A7iiE627GdDaitCRS2iXEdM2q",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "952538"
+    },
+    {
+      "dex": "Raydium-CLMM",
+      "key": "GqxUEcFw8GbfDPoWU6UG2ypvsM3aw3vZmiN4e1Nbv94G",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "951054"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "3D9MyL5iD9uqbe2FYvivHsywHWr3nJR1krEcEWXUCGzr",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "951015"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "9AbygmHotU7Q929vqCcUrsoXwRDSxzJB2eEzCGzwyyBe",
+      "mint_x": "ANTBTZQ1EUuTxUs3tfeampxdqTWPHmwyJmcWj4xoAyNe",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "949746"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "FoSDw2L5DmTuQTFe55gWPDXf88euaxAEKFre74CnvQbX",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "946954"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "EtPcWELeHvrwaUwESUJTtvSAtmJS4DRbqtzMcY82s58J",
+      "mint_x": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "944924"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "Hb4ksMUbnsw5ssXdC1ANf3A49djUnxSLd48HxHwjHVNF",
+      "mint_x": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "942893"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "81MPQqJY58rgT83sy99MkRHs2g3dyy6uWKHD24twV62F",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "942132"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "7qqxVznunrtJKv4E9qvjJGnaLx4XbuNqKAY6WxwL9J8P",
+      "mint_x": "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "939848"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "3fUj4dDSwgpJuzriE32KsgmGGowKNZpnt7T9AD1noZrV",
+      "mint_x": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "935787"
+    },
+    {
+      "dex": "Raydium-CLMM",
+      "key": "H7FjuWx44xCCw1FBWm4s42qjUtu7Q78yRxEoGY4Ssdjg",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS",
+      "rank": "935617"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "F4inHs4RQARpASmvLpj45QjGLdkukeGQrtQ22pimVy2a",
+      "mint_x": "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "935279"
+    },
+    {
+      "dex": "Raydium-CLMM",
+      "key": "GPxw5YstKrcJDe9GtD3u9myrsKAyLNy8tedsoyVDyN2b",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS",
+      "rank": "935241"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "En2cZdXy71xDqqYRmkA6NdZpSZvVPgsomAspL6Nz7wvB",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "933503"
+    },
+    {
+      "dex": "DAMM-V2",
+      "key": "EgwPpoNB4ZAnTUDPPLKpiuUUwWoLReFyrh9L22FoAmqg",
+      "mint_x": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "932016"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "Eio6hAieGTAmKgfvbEfbnXke6o5kfEd74tqHm2Z9SFjf",
+      "mint_x": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "929442"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "HHMcXebyUakhxnZavV9LBspv8SgsphoEbfhCjz8xPGe1",
+      "mint_x": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "926904"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "8eybKAvjKJryVweQLg8SRgwUfdP7wHYJ5yyqgfE82DQA",
+      "mint_x": "A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "925381"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "D2ze4v7YYmBPfrDzA3XrFm4rvsmtDqoVJ4twdHS7QB98",
+      "mint_x": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "924873"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "FbkX1h2YTs171cEMa4GrV7XbAiQt5zSmV2CjfYWxXJDP",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "924619"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "5wA2qjsigK29arVDutgC3JScvpoBGiE2Xy3z4K3Mf3RJ",
+      "mint_x": "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "923350"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "ANeTpNwPj4i62axSjUE4jZ7d3zvaj4sc9VFZyY1eYrtb",
+      "mint_x": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "923096"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "EdEU6L2yLbXC78fdpruEFWubK7AQUGSjTNummi5zJRyY",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "921320"
+    },
+    {
+      "dex": "Raydium-CLMM",
+      "key": "4KqQN6u1pFKroFE2jVEhoepAMRKPcuAzWVDCgm9zRBYN",
+      "mint_x": "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "921310"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "6N1nUDCC9gkbRaA2X2G2feuoZJk3KWFpGzHgqvSMAusq",
+      "mint_x": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "919924"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "HRYEjwdo3bZ1TpXKWKcezqiwSV2Ywuh4LxMa2PzoCnG6",
+      "mint_x": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "914721"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "H6F12gG57TBqUrErq9VoFJYgmDhbvqRPbj4MsbTG6fvy",
+      "mint_x": "A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "913959"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "91Q7G5n6Ux2qYo8vMMiuPGY5bJrjbuMucc8kmncAuqqn",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "912437"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "BhQEFZCRnWKQ21LEt4DUby7fKynfmLVJcNjfHNqjEF61",
+      "mint_x": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "909137"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "2kSaQT7BcB92uVeDtmxsDJm9fbGxupf64KgtsF5xzLhf",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "907360"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "5Vd2X5ypYvxq7tLdDuzcMwaGUCLtL2iJnQmazcNKpsZf",
+      "mint_x": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "905584"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "8zzQv7m3M1JaMUCaQGwCTgyzW9BG9RhQ4X9G1hkFekxb",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "904315"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "HyhMt7jPKJ1LLXQTm5wjf5f4kWqAeTeKQZvMq8TtZnPV",
+      "mint_x": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "897208"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "7pw8khNqJrs6zf98wQJ4npHpwGaiJxa6p8D9qHiF2S21",
+      "mint_x": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "894416"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "7qt1qBnQ5CNNpMH1no6jYAzuyazP5QWXsUZB7dot5kga",
+      "mint_x": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "892640"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "6t3kGkKhRQRMMb1sUtG8N5VDg1CkkDwtSNYjiHhqRWq7",
+      "mint_x": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "889848"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "AFAvFjBHi3iGFMMgF1UTE4fahzGyAhAcfp8MHtaovUMH",
+      "mint_x": "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "889594"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "FFw4E781rX7TV21gw5Au6xrpmjxFsTHvkbpVBPyCGRXe",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "889340"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "CUJfckGdgQH4o2ThrwWGHboon4D23fbQ8c8Df3WVudBf",
+      "mint_x": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "888071"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "5DLLzhC3o53safWkHjkYDVkabBZ1tzfpyXVj1gBrTtr6",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "887817"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "6sT1fW2omQZxvUVnfrqSULdrauZ7tGDgdBcZcZF3Fu73",
+      "mint_x": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "886041"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "EdKfDWPx3ExFH7PQY5Rdja8rPrNgRE97FpwQ2VpFyX6Q",
+      "mint_x": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "885279"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "3p56hq3LRGtzREyEqfr7RxTt9v4UHiTezY6YLpw4kM3E",
+      "mint_x": "ANTBTZQ1EUuTxUs3tfeampxdqTWPHmwyJmcWj4xoAyNe",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "880457"
+    },
+    {
+      "dex": "Raydium-CLMM",
+      "key": "6kT4MhDqKrkWikaGpFCvYsk45BUKXEe2gTpNGAR1YcjS",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+      "rank": "879330"
+    },
+    {
+      "dex": "Raydium-CLMM",
+      "key": "EZVkeboWeXygtq8LMyENHyXdF5wpYrtExRNH9UwB1qYw",
+      "mint_x": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "878765"
+    },
+    {
+      "dex": "Raydium-CLMM",
+      "key": "3NeUgARDmFgnKtkJLqUcEUNCfknFCcGsFfMJCtx6bAgx",
+      "mint_x": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "mint_y": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+      "rank": "876694"
+    },
+    {
+      "dex": "Raydium-CPMM",
+      "key": "FrMLgdeZrFp6mG4DZsvcVDpbyFMaBcsWRQ9WNk7pbM5e",
+      "mint_x": "A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "875377"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "8ZBbyDGErfqvY65fRZnm6dtQBe3REuAPqzRN7819fzeW",
+      "mint_x": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "869036"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "HcCbiQqc55uHtP2MJu7BYdVPi9s4j45R4zXcwRmJgCXX",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "868274"
+    },
+    {
+      "dex": "Raydium-CLMM",
+      "key": "3tD34VtprDSkYCnATtQLCiVgTkECU3d12KtjupeR6N2X",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "863705"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "D7CCRNx6e2ck22P8N93xqJ2Kbcu13RmYVFYeVRqAyN8n",
+      "mint_x": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "862690"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "5UM29C1h7jadg5X2ez1yvhLcm7EJF47Qc3Bsff8Xmhfk",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "862437"
+    },
+    {
+      "dex": "Raydium-CLMM",
+      "key": "HCfytQ49w6Dn9UhHCqjNYTZYQ6z5SwqmsyYYqW4EKDdA",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh",
+      "rank": "860881"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "5PfLDPaDHJFLSpoAqDGCpBpN1BSNMyoQSiffhVBhKsMt",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "855330"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "55sEMuXnwNmHQaEmqyP7DHeyTXHcaMJcKZUMFS46W7uL",
+      "mint_x": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "852792"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "7AHYfY1uiW6koTJ85LLfquubyCCpFU9WevMmNx8Zhp8D",
+      "mint_x": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "850254"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "6qFVNTiiBf1GXJ55kMVh3KNy5rm5CgmxdUcWdGBDBhPt",
+      "mint_x": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "848477"
+    },
+    {
+      "dex": "DAMM-V2",
+      "key": "CGPxT5d1uf9a8cKVJuZaJAU76t2EfLGbTmRbfvLLZp5j",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "847763"
+    },
+    {
+      "dex": "Raydium-CLMM",
+      "key": "ExcBWu8fGPdJiaF1b1z3iEef38sjQJks8xvj6M85pPY6",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+      "rank": "847139"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "FJPkdENoVPHpSuBJ51yjYPZdYdbjWuyJm5VzrYNNq3Mj",
+      "mint_x": "ANTBTZQ1EUuTxUs3tfeampxdqTWPHmwyJmcWj4xoAyNe",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "844670"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "DrGLDK2tNu2cgepbZMWAtHo3NQVKeGe6jNWyBUimmk6X",
+      "mint_x": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "841624"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "9DFwVTwFYYvQFmr9iSV6tQ5TW2CgXU82pgAU7B4Cd6LF",
+      "mint_x": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "837817"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "CkwgRcDG8JpZ9hEUdmcSNnYuWgad2NY8sTbaYr3zaPrv",
+      "mint_x": "A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "835533"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "7ZW4JsTZeuogmiJHMPtwxZXYYkKYVzYUGUdjbqutRcQK",
+      "mint_x": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "832995"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "4nkJrNo9yEaGXqPKdB8PqJoyRZiVKzgRitqnrkx1Qotc",
+      "mint_x": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "mint_y": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+      "rank": "831218"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "AcQPrTHx3ggWau1yU1fe5mQ89HeqPTsEoWC7ejL67wfd",
+      "mint_x": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "823604"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "HToiT8XK8GHgAT4N3oGXadc7opdApPwsbCL9tFRYa3Rg",
+      "mint_x": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "818782"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "BmdTFuWX5QqsFdYe8554TV45TJbGGmcThDK6ArLFHemt",
+      "mint_x": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "mint_y": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+      "rank": "817766"
+    },
+    {
+      "dex": "Raydium-CLMM",
+      "key": "2gyt5wrgQqNNYuviocFjuBut9SWPJVaPwZQCCdyLHGFX",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS",
+      "rank": "808735"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "Ap2PQRQS88iZWwCbg1z1PSdoF26WKGR4Ep49W8GiLnqy",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      "rank": "806345"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "6FAgr8FZfsyqFY3qfAbJ9VJpV1od2gpUbRyCgEyYJyj5",
+      "mint_x": "A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "805838"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "6LxRD9RTCiBnM84GBH15qeuP4N5Sjsof5zithnQWiVk2",
+      "mint_x": "ANTBTZQ1EUuTxUs3tfeampxdqTWPHmwyJmcWj4xoAyNe",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "804569"
+    },
+    {
+      "dex": "DAMM-V2",
+      "key": "Ft8FD9gg1TdawhWijNzdkpYTiVL8ETfY6gAwS24bwYio",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "804184"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "GGPddKCWYxU9tgatkq3gZqcVBaitdTEi3EWURAXAEoaA",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "799746"
+    },
+    {
+      "dex": "DAMM-V2",
+      "key": "JAb3MtVMw5RtCaQRcxDRFn4EYQoy18BDE5ZwxbHazmbE",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "798518"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "GAdmcUBU5Yy7VwQHSnhi6b7HqzW8VsAzRyWRjWUibgHe",
+      "mint_x": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "798477"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "8kvGYkeqDnb21b2BnSb9BMS2gJSfqF91EhpvAtzExCfM",
+      "mint_x": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "mint_y": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+      "rank": "795812"
+    },
+    {
+      "dex": "DAMM-V2",
+      "key": "ArxWNdfZjwbfpkf5phwCWSNz7oVhGbkyU94k4PzateYs",
+      "mint_x": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "791400"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "6CkieKVSQGBHunJDL627xf4PDnZ7wdWsUaQ946tGPs9P",
+      "mint_x": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "783249"
+    },
+    {
+      "dex": "DAMM-V2",
+      "key": "6B3Nx4BTx24SqV3Vk6ZdVZXNLMWb32GYWjour3Hirnmr",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "782975"
+    },
+    {
+      "dex": "Raydium-CLMM",
+      "key": "4aiTAfjFvG1SwVBvkC9WaMbXYETLjtRX8mv3LUagtzH4",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "ANTBTZQ1EUuTxUs3tfeampxdqTWPHmwyJmcWj4xoAyNe",
+      "rank": "769578"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "CSfGYLKqE49QWEMNQT6xzQ5CKtnaxbcwe2o5SHTYPUff",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh",
+      "rank": "769036"
+    },
+    {
+      "dex": "DAMM-V2",
+      "key": "BXKsUcqEW9BXY417zj7ovmtTcxJvTDQA3HE9hvv9K1AK",
+      "mint_x": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "768158"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "AYodcswHgVL8BVFo78y3jymdhUEYmPop51ksqgSRR6Q6",
+      "mint_x": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "766497"
+    },
+    {
+      "dex": "DAMM-V2",
+      "key": "FweBoHNYGq15tT48BqM7hMEfdJ9a3oPa3UJxCVUGxeGL",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "765543"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "DhpTrtGtFqgSWXHzRz5J4F3ZsqapZEiDBHHtSmaN8vfF",
+      "mint_x": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "764467"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "D6Jg82QjPfaeLpHCXrjsAraba2JapK9Q3LxsP5M3J5u8",
+      "mint_x": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "762563"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "298oBqyMWFdJFyiXznCXqRKgPhUsEB9JF52GM1DSxVTG",
+      "mint_x": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "757868"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "FcjjezXg8afwpVWxdVcXALLkqSXAAoGLuWaS6LmtNoZG",
+      "mint_x": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "mint_y": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+      "rank": "754315"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "4wmkbL49rV3T98TpRMigoyg8bmqYw16NVZcxBdQ3jkWS",
+      "mint_x": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "751523"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "HGekzxfgpBdJ69c7f3Z5UNJatgQhuj2KXdYwSZqprcN3",
+      "mint_x": "A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "750761"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "cocXYE9uJWJiqQBMLA7a5WkihE9sHz7YNKgESDHznuj",
+      "mint_x": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "750000"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "2LsfD8kovbAzJYW44FmdDFcCYHF4zGi8njEv18gUcerX",
+      "mint_x": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+      "mint_y": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh",
+      "rank": "750000"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "5RQauR1t5gaDdECMiRDtnwHxJVSm2AZihQtgMKT9SEwQ",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS",
+      "rank": "750000"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "6rNWsvE5t9LPa1MzDUmpK9ChyTPRiymqxwTpHAsLmt4A",
+      "mint_x": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "750000"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "7s6gAaB7DUShJrC8XJbdvKmWv3qDHoYHY1FfRUMfZZ3E",
+      "mint_x": "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "750000"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "92VESnPVBPzbZqavrjuNGL79MXg8WnBfHQgsoCY4EkVb",
+      "mint_x": "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "750000"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "Ao2ELTsCofCWHDbPgaejmKvP1pCxwicfMqdZZF6wrpLy",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+      "rank": "750000"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "B7Z8S57TGFDY7HueSbf8gG1Dk28Xom8kyA5CN14xu9XM",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+      "rank": "750000"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "BX9TJFPvk6MTwvnBo982KnHyjDNjAcKh34Ck5tqvtCYk",
+      "mint_x": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "mint_y": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+      "rank": "750000"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "BZpQkoX52tKBHge7C3Wx31FcuVri2VX1m6gdVvwhequE",
+      "mint_x": "A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "750000"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "C6AUshCrQaTgvZGUFWDf8LxEjQ73S9KKB1JDnKm4UtYp",
+      "mint_x": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "750000"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "CQQgg2EPQmYYG7kerYxt1e2v7WDempTNMLu1gFUr5GUx",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+      "rank": "750000"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "E5p1KV2CLtor7fXqHocsTQHKBHsVem9SVTPVaANBkMED",
+      "mint_x": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",
+      "mint_y": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+      "rank": "750000"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "GaCrgJSNqD9uo1JgT6p45CAg19khMTL2dJxvD2y4amJF",
+      "mint_x": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "750000"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "GmvP2B3MRwwx9d6vVmqRyBekXwvqYyXcV6GKxMzGL7ku",
+      "mint_x": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "750000"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "GrnRQaG8BQ5tgcCMjW3Tnc9BJvZcexQVzpNWzukUoqbE",
+      "mint_x": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "750000"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "J3TrRdyznsKtLKHiS5i9bFT23qxJweexihkJXg3gLie9",
+      "mint_x": "A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "750000"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "F4eV7X2tk6SEkbg86T36mMbqCzdECKLKiXe3MNBvn7Zy",
+      "mint_x": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "743401"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "EYRZ7TiMxfaergZb5j9UQga3dXAtGbiaeWrWDMKrNUVm",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "742386"
+    },
+    {
+      "dex": "Raydium-CLMM",
+      "key": "4RZ4uFqpPrncn3sBik5y4KNMwCRgKRek4F6yB7WKfZB6",
+      "mint_x": "A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "740211"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "2per8tB99umAPvfSZbHTmZwkfCUS8N9hMVsnoYBqzj8j",
+      "mint_x": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "730964"
+    },
+    {
+      "dex": "Raydium-CLMM",
+      "key": "4nFbdT7DeXATvaRZfR3WqALGJnogMjqe9vf2H6C1WXBr",
+      "mint_x": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "728916"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "AaYuHmqZ4K5MNd4dqGMcWd4Z6CzLqkEUuHLgPmv1Z8vi",
+      "mint_x": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "725508"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "jr5izCALBE7GLFnebYKXDRV5RHHBAzxSsqgEbneUzSx",
+      "mint_x": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "725000"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "8tKU7h4Ywg5PG2MbTnVCc1WgGqbp4cp9CcH8WjXHRe56",
+      "mint_x": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "723350"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "GRTWQB49Ctx1LzsLiYWX22w4quAarDJmjtJ8NFb2f9J1",
+      "mint_x": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "718020"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "4bg8UDLXEm4T6pCyoW7iUizAz9HMoxhTAtMquSXigFZu",
+      "mint_x": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "mint_y": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+      "rank": "714848"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "5XV14a3hgBZGXKcH6BbVXUXff3DJqUohTSCA1XFgpB8F",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      "rank": "699873"
+    },
+    {
+      "dex": "Raydium-CLMM",
+      "key": "2JtkunkYCRbe5YZuGU6kLFmNwN22Ba1pCicHoqW5Eqja",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "698795"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "4sJtxPndzNvQmbW4DUxURtnyBMAFiYwnvu2xQcCYZcFH",
+      "mint_x": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "697081"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "DUHpdfQdADwjMFnS95qzz4jfLehaWFDiM2QPyynL83XC",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "692132"
+    },
+    {
+      "dex": "DAMM-V2",
+      "key": "B6S1r19441pSZavcgRqdmzP8AbRJWzmLBrME1bHMRLbK",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+      "rank": "685503"
+    },
+    {
+      "dex": "DAMM-V2",
+      "key": "GW27NDmFXdro5y3XD7FGHcp2KqxdxR5TbjD9zMjLdVus",
+      "mint_x": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "684486"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "Byu6NQPzD1fdKbRZULiziPgDkv66Bbi9xoR6Zg2hGrxz",
+      "mint_x": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "683629"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "CYVvq4BHpSBxocq5VRa5KjHfcPUze8K8nxNHwsHLDSRN",
+      "mint_x": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "671954"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "giaj42X8qqFZiLDQsNyDVFMcvE1P6xn82aMJKGKLpXo",
+      "mint_x": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "667766"
+    },
+    {
+      "dex": "Raydium-CLMM",
+      "key": "6QGPhaQZnAzayACU9YC3vXBErC5rphu4mPZ79iLSejVJ",
+      "mint_x": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "666792"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "ChaQjCQXfAKBgS1s4ihxLzPkwXkDT9FZSkKb3pX95T1E",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "662183"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "AgvzhGuQZSjvYMemDXcJAb7He1xzsNkVvRpmrocjUY3",
+      "mint_x": "ANTBTZQ1EUuTxUs3tfeampxdqTWPHmwyJmcWj4xoAyNe",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "660914"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "3F1iF879SmLasUTsKUXyQpNEQxSL84qquQ86najip2cr",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "660914"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "5egmjSQ2rd8EdD3kKdfwLbeyiHTQTNYyuc9wSE4HWwXK",
+      "mint_x": "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "655584"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "GX6asWi7RWWnCNfTLBCy5REeLv2EdYK41frgEx59XRyc",
+      "mint_x": "A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "655584"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "3Lid1eyGTAAF1tRBHrjR54Uq2mA3Bbt6UTimxz1VjYRF",
+      "mint_x": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "654188"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "C9uZ6r55YFeXPZCHjxGJu8d5RLEtogYWye7cyye6ZUhm",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "641371"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "4ZkJurD5iYYkQdX1WvdXrHewWoxavS1Cg3ueVJwoNC34",
+      "mint_x": "ANTBTZQ1EUuTxUs3tfeampxdqTWPHmwyJmcWj4xoAyNe",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "633376"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "JD9nmEL6UNBxw5AAsdLQjgFQ2dsg9x4mWP4uviGB3rcN",
+      "mint_x": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "628553"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "3VsrgEfHMkipoJPhfsq9NDpw27niKcYohYyrFh3bD2gP",
+      "mint_x": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "624239"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "74rUqyPu8fcq48psbNWJGRFnhiVpWQjHtnJggDerhF9q",
+      "mint_x": "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "617640"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "uGv7HFB1cKuxoAb36g65BzK8UVorpAR7SfrkwDZRzdJ",
+      "mint_x": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "mint_y": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+      "rank": "605964"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "7o5XuFof5cLZyxJuriATY3taY3kwcdzJXCFV8Eoe4BLg",
+      "mint_x": "A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "602665"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "5q9fT5drhn9E9RoBh7BLu9rYbipckRc3MXEUGsZbwhQA",
+      "mint_x": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "595812"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "4N41hUkrayX6duXJH8oYzybVpH3mcbG8TzoM14VXmTmh",
+      "mint_x": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "mint_y": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+      "rank": "586929"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "3xMzS52k5UjPrtogNrS4LxmJqPhSkrVF9JFhxYeRccnE",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+      "rank": "578807"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "2jqtZSoK6RZbcLExY4XdAMoJPQ52JG2DLFdLXkD4XxES",
+      "mint_x": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "576904"
+    },
+    {
+      "dex": "Raydium-CLMM",
+      "key": "7WMCUyZXrDxNjAWjuh2r7g8CdT2guqvrmdUPAnGdLsfG",
+      "mint_x": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "573325"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "DE99oxYZ5rYdyv2Pwyht7U5WG7jdAoCC6nrUQ8FmTPnM",
+      "mint_x": "A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "559137"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "HYHXVGvwDSJC27iyirQUJjG3zFyHRy3UdB6bBfMhbeon",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "549239"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "63yxcVebZGpVYZFveGWrF174N2a7zgED5LpaArs8jmxa",
+      "mint_x": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh",
+      "mint_y": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+      "rank": "544670"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "7TTYSLfJ3k1ni9X1BdabGCstxcA2aXhAy3H3iYb6rp6s",
+      "mint_x": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "532995"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "8FVK737rss1wajPoMkSsfDGCxzWdcMaryNDWZAQ6jxtV",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh",
+      "rank": "529822"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "HM6b1WFygYQMYspicPrnEQSd9nHX3xsfhd2w3thqabNn",
+      "mint_x": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh",
+      "mint_y": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+      "rank": "529822"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "6WTbcDmtqDNwxxLe9YzHzpSSBKQ7AduZG7SmYWpRwjZZ",
+      "mint_x": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "135045"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "4yNwAxpdfFTQDQGFQcyskgPFSFnr9tZLJcKAozTidJZL",
+      "mint_x": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      "mint_y": "So11111111111111111111111111111111111111112",
+      "rank": "6832"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "Hcj6WHJHve9t8n3MHMF2XBzNiDagSLKAXhon1NLRC7xE",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "2130"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "3M9nHQhxRMrK66hxRVTGLEmrvEK6Pimds6C3f3WaaLyt",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "392"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "C5ruZF7upwp5gmYoSVbn9UrPHZZ1vZvaH8wDiZKPCtuN",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "182"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "5zUTzHRdTtMe2rqTka2bbjYA7y7RMa4aC81azQ3Cmswu",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "42"
+    },
+    {
+      "dex": "Meteora-DLMM",
+      "key": "B9tz2whM54h5V4crRNRwEopJnmSHC5X1rirpVXdShcJT",
+      "mint_x": "So11111111111111111111111111111111111111112",
+      "mint_y": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "rank": "7"
+    }
+  ],
+  "reserves": [
+    {
+      "key": "d4A2prbA2whesmvHaL88BH6Ewn5N4bTSU2Ze8P6Bc4Q",
+      "mint": "So11111111111111111111111111111111111111112"
+    },
+    {
+      "key": "DmaDuxw9NZMAZhsSrGnYSbd7rg6bvqqx3Y76MTkFubRY",
+      "mint": "So11111111111111111111111111111111111111112"
+    },
+    {
+      "key": "6gTJfuPHEg6uRAijRkMqNc9kan4sVZejKMxmvx2grT1p",
+      "mint": "So11111111111111111111111111111111111111112"
+    },
+    {
+      "key": "DQ126djx5db6SMCbejHLNxoosonVes3qW5eVVUQuT93v",
+      "mint": "So11111111111111111111111111111111111111112"
+    },
+    {
+      "key": "3Mf2mmocNbNAc7KS9QmANGEv9BcgwbT1tLRBuruGCdu5",
+      "mint": "So11111111111111111111111111111111111111112"
+    },
+    {
+      "key": "7aTmE2S2ugkPqQyeb8p3sHjKaxdYtQSyakejWdNWkU2w",
+      "mint": "So11111111111111111111111111111111111111112"
+    },
+    {
+      "key": "6a4yWm6FZpvDDS3iyVj6dMficukGqtLqC2Po18LGmzqh",
+      "mint": "So11111111111111111111111111111111111111112"
+    },
+    {
+      "key": "HaVsdBb4mMoYQ3vnS7wCdvhixg5xFQALmFwyL9QJm3fn",
+      "mint": "So11111111111111111111111111111111111111112"
+    },
+    {
+      "key": "4oigbthMAgjTMPyw8dBxhxU59YMtvNDHqhpR3W4HAzBM",
+      "mint": "So11111111111111111111111111111111111111112"
+    },
+    {
+      "key": "EMyn5A2HhvYhojiibR3znk5QyafRVnK4oZ725XYzzf2s",
+      "mint": "So11111111111111111111111111111111111111112"
+    }
+  ]
+}

@@ -2169,16 +2169,22 @@ pub(super) fn fetch_program_accounts_filtered_with_stats(
 
 /// Outcome counters for one Stage-0 mint-hygiene pass. Drop counters are
 /// mutually exclusive per pool (first matching rule wins, in the order
-/// allowlist/denylist -> mint hygiene -> classic-only Token-2022), so
-/// `pools_before - pools_after` equals the sum of the three pool counters.
+/// allowlist/denylist -> missing accounts -> mint/extension -> adapter), so
+/// `pools_before - pools_after` equals all dropped pool counts combined.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct MintHygieneSummary {
     pub unique_mints_checked: usize,
+    pub mint_parsed: usize,
+    pub extension_classified: usize,
     pub pools_before: usize,
     pub pools_after: usize,
     pub dropped_token2022_extension: usize,
     pub dropped_classic_only_token2022: usize,
     pub dropped_allowlist_denylist: usize,
+    pub rejected_by_extension: usize,
+    pub rejected_by_adapter: usize,
+    pub rejected_by_missing_accounts: usize,
+    pub eligible_for_route_construction: usize,
     pub reserves_dropped_transfer_fee: usize,
     // Per-DEX drop attribution (discovery funnel L1 stage).
     pub dropped_allowlist_by_dex: HashMap<&'static str, usize>,
@@ -2188,159 +2194,42 @@ pub(super) struct MintHygieneSummary {
     pub dropped_pool_keys: Vec<(Pubkey, &'static str, &'static str)>,
 }
 
-/// Local verdict for one mint account. `epoch_transfer_fee_bps` is the
-/// Token-2022 transfer fee (bps) in effect at the snapshot epoch; it is
-/// nonzero only for Token-2022 mints carrying a `TransferFeeConfig`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct MintInfo {
-    is_token2022: bool,
-    epoch_transfer_fee_bps: u16,
+impl MintHygieneSummary {
+    pub(super) fn as_json(&self, admitted_to_scheduler: usize) -> Value {
+        serde_json::json!({
+            "discovered": self.pools_before,
+            "unique_mints_checked": self.unique_mints_checked,
+            "mint_parsed": self.mint_parsed,
+            "extension_classified": self.extension_classified,
+            "rejected_by_extension": self.rejected_by_extension,
+            "rejected_by_adapter": self.rejected_by_adapter,
+            "rejected_by_missing_accounts": self.rejected_by_missing_accounts,
+            "rejected_by_allowlist_denylist": self.dropped_allowlist_denylist,
+            "eligible_for_route_construction": self.eligible_for_route_construction,
+            "admitted_to_scheduler": admitted_to_scheduler,
+            "reserves_dropped_transfer_fee": self.reserves_dropped_transfer_fee,
+        })
+    }
 }
 
-// `ExtensionType` discriminants of spl-token-2022 8.0.1 (the workspace-pinned
-// version), `#[repr(u16)]` sequential from `Uninitialized = 0`. The bot crate
-// does not depend on spl-token-2022 directly, so the TLV walk below parses
-// the packed on-chain layout manually (82-byte base mint padded to the
-// 165-byte account length, one `AccountType::Mint` byte, then
-// `[type: u16][length: u16][value]` entries with no inter-entry padding).
-const EXT_UNINITIALIZED: u16 = 0;
-const EXT_TRANSFER_FEE_CONFIG: u16 = 1;
-const EXT_DEFAULT_ACCOUNT_STATE: u16 = 6;
-const EXT_IMMUTABLE_OWNER: u16 = 7;
-const EXT_NON_TRANSFERABLE: u16 = 9;
-const EXT_INTEREST_BEARING_CONFIG: u16 = 10;
-const EXT_PERMANENT_DELEGATE: u16 = 12;
-const EXT_TRANSFER_HOOK: u16 = 14;
-const EXT_METADATA_POINTER: u16 = 18;
-const EXT_TOKEN_METADATA: u16 = 19;
-const EXT_SCALED_UI_AMOUNT: u16 = 25;
-const EXT_PAUSABLE: u16 = 26;
-
-/// Epoch transfer-fee bps from a packed `TransferFeeConfig` value. The two
-/// `TransferFee { epoch: u64, maximum_fee: u64, bps: u16 }` records sit at
-/// the END of the value (older at `len-36`, newer at `len-18`), which makes
-/// this parse independent of the authority-field encoding that precedes
-/// them. Returns `None` for a truncated/malformed value.
-fn transfer_fee_bps_at_epoch(value: &[u8], epoch: u64) -> Option<u16> {
-    if value.len() < 36 {
-        return None;
-    }
-    let read_u64 = |offset: usize| -> Option<u64> {
-        let bytes = value.get(offset..offset + 8)?;
-        Some(u64::from_le_bytes(bytes.try_into().ok()?))
-    };
-    let read_u16 = |offset: usize| -> Option<u16> {
-        let bytes = value.get(offset..offset + 2)?;
-        Some(u16::from_le_bytes(bytes.try_into().ok()?))
-    };
-    // Align with upstream spl-token-2022 `get_epoch_fee`: the newer fee
-    // applies from `newer_epoch` onward, the older fee before it (the
-    // older epoch value itself is not consulted upstream either). The
-    // older_epoch read validates the trailing layout is present.
-    let _older_epoch = read_u64(value.len() - 36)?;
-    let older_bps = read_u16(value.len() - 20)?;
-    let newer_epoch = read_u64(value.len() - 18)?;
-    let newer_bps = read_u16(value.len() - 2)?;
-    Some(if epoch >= newer_epoch {
-        newer_bps
-    } else {
-        older_bps
-    })
+/// Authoritative Stage-0 mint safety check reusing `arb_pool_filter`.
+#[cfg(test)]
+pub(super) fn mint_account_passes_hygiene(owner: &Pubkey, data: &[u8], epoch: u64) -> bool {
+    let policy = arb_pool_filter::DexToken2022SupportPolicy::default();
+    arb_pool_filter::classify_mint_with_policy(Pubkey::default(), owner, data, epoch, &policy)
+        .is_ok_and(|classified| classified.is_supported())
 }
 
-/// Classify one mint account for Stage-0 hygiene. `None` means reject
-/// (fail-closed): wrong token program, uninitialized/malformed mint, or a
-/// Token-2022 extension this scanner does not admit — an active transfer
-/// hook (nonzero hook program id in the trailing pubkey), `NonTransferable`,
-/// a paused `Pausable` mint, a `DefaultAccountState` other than
-/// `Initialized`, or any unsupported extension type. Passive extensions the
-/// venue adapters already admit (`TransferFeeConfig`, `ImmutableOwner`,
-/// `InterestBearingConfig`, `PermanentDelegate`, `MetadataPointer`,
-/// `TokenMetadata`, `ScaledUiAmount`, unpaused `Pausable`, initialized
-/// `DefaultAccountState`) pass, mirroring the adapter-side mint policy.
-fn classify_mint_account(owner: &Pubkey, data: &[u8], epoch: u64) -> Option<MintInfo> {
-    let token_2022_program = arb_config::pins::token_2022_program_id();
-    let is_token2022 = if *owner == spl_token::ID {
-        false
-    } else if *owner == token_2022_program {
-        true
-    } else {
-        return None;
-    };
-    // Base `Mint`: decimals at 44, `is_initialized` at 45.
-    if data.len() < 82 || data[45] != 1 {
-        return None;
-    }
-    if !is_token2022 || data.len() == 82 {
-        return Some(MintInfo {
-            is_token2022,
-            epoch_transfer_fee_bps: 0,
-        });
-    }
-    // StateWithExtensions layout: base padded to 165, account-type byte,
-    // then TLV entries. A partial padding region is malformed -> reject.
-    if data.len() < 166 || data[165] != 1 {
-        return None;
-    }
-    let mut epoch_transfer_fee_bps: u16 = 0;
-    let mut offset = 166usize;
-    while offset < data.len() {
-        if data.len() - offset < 4 {
-            // Trailing slack shorter than a TLV header: only acceptable when
-            // every remaining byte is zero padding.
-            if data[offset..].iter().any(|byte| *byte != 0) {
-                return None;
-            }
-            break;
-        }
-        let ext_type = u16::from_le_bytes([data[offset], data[offset + 1]]);
-        let value_len = u16::from_le_bytes([data[offset + 2], data[offset + 3]]) as usize;
-        if ext_type == EXT_UNINITIALIZED {
-            break;
-        }
-        let value_start = offset.checked_add(4)?;
-        let value_end = value_start.checked_add(value_len)?;
-        let value = data.get(value_start..value_end)?;
-        match ext_type {
-            EXT_TRANSFER_FEE_CONFIG => {
-                epoch_transfer_fee_bps = transfer_fee_bps_at_epoch(value, epoch)?;
-            }
-            EXT_DEFAULT_ACCOUNT_STATE => {
-                // `AccountState::Initialized == 1`; Frozen (2) or
-                // Uninitialized (0) defaults poison every new token account.
-                if value.first() != Some(&1) {
-                    return None;
-                }
-            }
-            EXT_TRANSFER_HOOK => {
-                // Hook value is authority + program_id optionals; an active
-                // hook carries a nonzero program pubkey in the last 32
-                // bytes. Inert hooks (zero program) match adapter policy.
-                if value.len() < 32 || value[value.len() - 32..].iter().any(|byte| *byte != 0) {
-                    return None;
-                }
-            }
-            EXT_NON_TRANSFERABLE => return None,
-            EXT_PAUSABLE => {
-                // `PausableConfig` ends with the `paused` PodBool byte.
-                if value.last() != Some(&0) {
-                    return None;
-                }
-            }
-            EXT_IMMUTABLE_OWNER
-            | EXT_INTEREST_BEARING_CONFIG
-            | EXT_PERMANENT_DELEGATE
-            | EXT_METADATA_POINTER
-            | EXT_TOKEN_METADATA
-            | EXT_SCALED_UI_AMOUNT => {}
-            _ => return None,
-        }
-        offset = value_end;
-    }
-    Some(MintInfo {
-        is_token2022,
-        epoch_transfer_fee_bps,
-    })
+pub(super) fn classify_mint_for_dex(
+    mint: Pubkey,
+    owner: &Pubkey,
+    data: &[u8],
+    epoch: u64,
+    dex: &str,
+    transfer_hook_allowlist: &[Pubkey],
+) -> Result<arb_pool_filter::ClassifiedMintSafety, arb_pool_filter::RejectReason> {
+    let policy = arb_pool_filter::DexToken2022SupportPolicy::for_dex(dex, transfer_hook_allowlist);
+    arb_pool_filter::classify_mint_with_policy(mint, owner, data, epoch, &policy)
 }
 
 fn parse_pubkey_list_env(name: &str) -> HashSet<Pubkey> {
@@ -2378,66 +2267,73 @@ fn parse_pubkey_list_env(name: &str) -> HashSet<Pubkey> {
 /// Supervisor seam: callers that already hold a `RiskConfig` should invoke
 /// this directly; `discover_*_inventory` wires it with the env-loaded
 /// config for the on-chain discovery paths.
-pub(super) fn filter_pools_by_hygiene(
+/// Pure Stage-0 classification over prefetched mint & `ExtraAccountMetaList`
+/// account snapshots so both live RPC hygiene and deterministic unit tests
+/// share the identical extension + adapter classification rules.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn classify_pools_from_snapshots(
     pools: Vec<Pool>,
     reserves: &mut HashMap<Pubkey, LoanReserve>,
-    rpc_urls: &[String],
+    mint_accounts: &HashMap<Pubkey, (Pubkey, Vec<u8>)>,
+    extra_meta_accounts: &HashMap<Pubkey, (Pubkey, Vec<u8>)>,
+    epoch: u64,
     risk_config: &arb_config::RiskConfig,
-) -> Result<(Vec<Pool>, MintHygieneSummary), Box<dyn Error>> {
-    const HYGIENE_CHUNK: usize = 80;
+    pool_denylist: &HashSet<Pubkey>,
+    mint_denylist: &HashSet<Pubkey>,
+    transfer_hook_allowlist: &[Pubkey],
+) -> (Vec<Pool>, MintHygieneSummary) {
     let mut summary = MintHygieneSummary {
         pools_before: pools.len(),
         ..MintHygieneSummary::default()
     };
-
-    let pool_denylist = parse_pubkey_list_env("POOL_DENYLIST");
-    let mint_denylist = parse_pubkey_list_env("MINT_DENYLIST");
-
-    let mut unique_mints: Vec<Pubkey> = Vec::new();
-    let mut seen_mints: HashSet<Pubkey> = HashSet::new();
+    let mut seen_mints = HashSet::new();
     for pool in &pools {
-        for mint in [pool.mint_x, pool.mint_y] {
-            if seen_mints.insert(mint) {
-                unique_mints.push(mint);
-            }
-        }
+        seen_mints.insert(pool.mint_x);
+        seen_mints.insert(pool.mint_y);
     }
     for reserve in reserves.values() {
-        if seen_mints.insert(reserve.mint) {
-            unique_mints.push(reserve.mint);
-        }
+        seen_mints.insert(reserve.mint);
     }
-    summary.unique_mints_checked = unique_mints.len();
+    summary.unique_mints_checked = seen_mints.len();
 
-    // `None` covers both RPC-missing accounts and rejected mints; pools (and
-    // reserves) touching either are dropped fail-closed.
-    let mut verdicts: HashMap<Pubkey, Option<MintInfo>> =
-        HashMap::with_capacity(unique_mints.len());
-    for chunk in unique_mints.chunks(HYGIENE_CHUNK) {
-        match fetch_snapshot_view(rpc_urls, chunk) {
-            Ok(view) => {
-                for mint in chunk {
-                    let verdict = view.get(mint).and_then(|snapshot| {
-                        classify_mint_account(&snapshot.owner, &snapshot.data, view.clock.epoch)
-                    });
-                    verdicts.insert(*mint, verdict);
+    let default_policy = arb_pool_filter::DexToken2022SupportPolicy::default();
+    let mut reserve_mint_ok: HashMap<Pubkey, Option<u16>> = HashMap::new();
+    for mint in &seen_mints {
+        if let Some((owner, data)) = mint_accounts.get(mint) {
+            if let Ok(classified) = arb_pool_filter::classify_mint_with_policy(
+                *mint,
+                owner,
+                data,
+                epoch,
+                &default_policy,
+            ) {
+                summary.mint_parsed = summary.mint_parsed.saturating_add(1);
+                if classified.is_token2022 {
+                    summary.extension_classified = summary.extension_classified.saturating_add(1);
                 }
-            }
-            Err(error) => {
-                eprintln!(
-                    "Stage-0 mint hygiene: chunk of {} mints unavailable ({error}); treating as missing (fail-closed)",
-                    chunk.len()
-                );
-                for mint in chunk {
-                    verdicts.insert(*mint, None);
-                }
+                reserve_mint_ok.insert(*mint, Some(classified.epoch_transfer_fee_bps));
+                continue;
             }
         }
+        reserve_mint_ok.insert(*mint, None);
     }
 
     let pool_allowlist_empty = risk_config.pool_allowlist.is_empty();
     let mint_allowlist: HashSet<Pubkey> = risk_config.mint_allowlist.iter().copied().collect();
     let mut kept: Vec<Pool> = Vec::with_capacity(pools.len());
+
+    let validate_extra_metas = |mint: Pubkey, hook_prog: Pubkey| -> Result<(), &'static str> {
+        let pda = arb_pool_filter::transfer_hook_extra_account_meta_list_pda(&mint, &hook_prog);
+        let Some((owner, data)) = extra_meta_accounts.get(&pda) else {
+            return Err("missing_accounts");
+        };
+        arb_pool_filter::validate_transfer_hook_extra_account_metas(
+            &mint, &hook_prog, &pda, owner, data, 16,
+        )
+        .map(|_| ())
+        .map_err(|_| "extension")
+    };
+
     for pool in pools {
         let allowlisted_out = (!pool_allowlist_empty
             && !risk_config.pool_allowlist.contains(&pool.key))
@@ -2459,12 +2355,46 @@ pub(super) fn filter_pools_by_hygiene(
                 .push((pool.key, pool.dex, "hygiene_allowlist_denylist"));
             continue;
         }
-        let (Some(info_x), Some(info_y)) = (
-            verdicts.get(&pool.mint_x).copied().flatten(),
-            verdicts.get(&pool.mint_y).copied().flatten(),
+
+        let (Some((owner_x, data_x)), Some((owner_y, data_y))) = (
+            mint_accounts.get(&pool.mint_x),
+            mint_accounts.get(&pool.mint_y),
         ) else {
             summary.dropped_token2022_extension =
                 summary.dropped_token2022_extension.saturating_add(1);
+            summary.rejected_by_missing_accounts =
+                summary.rejected_by_missing_accounts.saturating_add(1);
+            *summary
+                .dropped_mint_rejected_by_dex
+                .entry(pool.dex)
+                .or_default() += 1;
+            summary
+                .dropped_pool_keys
+                .push((pool.key, pool.dex, "hygiene_missing_accounts"));
+            continue;
+        };
+
+        let policy =
+            arb_pool_filter::DexToken2022SupportPolicy::for_dex(pool.dex, transfer_hook_allowlist);
+        let class_x = arb_pool_filter::classify_mint_with_policy(
+            pool.mint_x,
+            owner_x,
+            data_x,
+            epoch,
+            &policy,
+        );
+        let class_y = arb_pool_filter::classify_mint_with_policy(
+            pool.mint_y,
+            owner_y,
+            data_y,
+            epoch,
+            &policy,
+        );
+
+        let (Ok(info_x), Ok(info_y)) = (class_x, class_y) else {
+            summary.dropped_token2022_extension =
+                summary.dropped_token2022_extension.saturating_add(1);
+            summary.rejected_by_extension = summary.rejected_by_extension.saturating_add(1);
             *summary
                 .dropped_mint_rejected_by_dex
                 .entry(pool.dex)
@@ -2474,10 +2404,11 @@ pub(super) fn filter_pools_by_hygiene(
                 .push((pool.key, pool.dex, "hygiene_mint_rejected"));
             continue;
         };
-        let classic_only = matches!(pool.dex, "Raydium-AMMv4" | "Raydium-Stable" | "DAMM-V1");
-        if classic_only && (info_x.is_token2022 || info_y.is_token2022) {
+
+        if policy.classic_spl_only && (info_x.is_token2022 || info_y.is_token2022) {
             summary.dropped_classic_only_token2022 =
                 summary.dropped_classic_only_token2022.saturating_add(1);
+            summary.rejected_by_adapter = summary.rejected_by_adapter.saturating_add(1);
             *summary
                 .dropped_classic_token2022_by_dex
                 .entry(pool.dex)
@@ -2487,16 +2418,86 @@ pub(super) fn filter_pools_by_hygiene(
                 .push((pool.key, pool.dex, "hygiene_classic_only_token2022"));
             continue;
         }
+
+        if (!info_x.is_supported() && !info_x.requires_transfer_hook_extra_accounts())
+            || (!info_y.is_supported() && !info_y.requires_transfer_hook_extra_accounts())
+        {
+            let support_worst = if matches!(
+                info_x.overall_support,
+                arb_pool_filter::TokenExtensionSupport::Unsupported
+            ) || matches!(
+                info_y.overall_support,
+                arb_pool_filter::TokenExtensionSupport::Unsupported
+            ) {
+                "adapter"
+            } else {
+                "extension"
+            };
+            summary.dropped_token2022_extension =
+                summary.dropped_token2022_extension.saturating_add(1);
+            if support_worst == "adapter" {
+                summary.rejected_by_adapter = summary.rejected_by_adapter.saturating_add(1);
+            } else {
+                summary.rejected_by_extension = summary.rejected_by_extension.saturating_add(1);
+            }
+            *summary
+                .dropped_mint_rejected_by_dex
+                .entry(pool.dex)
+                .or_default() += 1;
+            summary
+                .dropped_pool_keys
+                .push((pool.key, pool.dex, "hygiene_mint_rejected"));
+            continue;
+        }
+
+        let mut extra_meta_error: Option<&'static str> = None;
+        for (mint_key, info) in [(pool.mint_x, &info_x), (pool.mint_y, &info_y)] {
+            if info.requires_transfer_hook_extra_accounts() {
+                if let Some(hook_prog) = info.transfer_hook_program_id {
+                    if let Err(kind) = validate_extra_metas(mint_key, hook_prog) {
+                        extra_meta_error = Some(kind);
+                        break;
+                    }
+                } else {
+                    extra_meta_error = Some("extension");
+                    break;
+                }
+            }
+        }
+        if let Some(kind) = extra_meta_error {
+            summary.dropped_token2022_extension =
+                summary.dropped_token2022_extension.saturating_add(1);
+            if kind == "missing_accounts" {
+                summary.rejected_by_missing_accounts =
+                    summary.rejected_by_missing_accounts.saturating_add(1);
+                summary
+                    .dropped_pool_keys
+                    .push((pool.key, pool.dex, "hygiene_missing_accounts"));
+            } else {
+                summary.rejected_by_extension = summary.rejected_by_extension.saturating_add(1);
+                summary
+                    .dropped_pool_keys
+                    .push((pool.key, pool.dex, "hygiene_mint_rejected"));
+            }
+            *summary
+                .dropped_mint_rejected_by_dex
+                .entry(pool.dex)
+                .or_default() += 1;
+            continue;
+        }
+
         kept.push(pool);
     }
+
     summary.pools_after = kept.len();
+    summary.eligible_for_route_construction = kept.len();
 
     let dropped_reserve_keys: Vec<Pubkey> = reserves
         .keys()
         .filter(|key| {
             let reserve = &reserves[*key];
-            match verdicts.get(&reserve.mint).copied().flatten() {
-                Some(info) => info.epoch_transfer_fee_bps != 0,
+            match reserve_mint_ok.get(&reserve.mint).copied().flatten() {
+                Some(bps) => bps != 0,
                 None => true,
             }
         })
@@ -2506,6 +2507,98 @@ pub(super) fn filter_pools_by_hygiene(
     for key in dropped_reserve_keys {
         reserves.remove(&key);
     }
+
+    (kept, summary)
+}
+
+pub(super) fn filter_pools_by_hygiene(
+    pools: Vec<Pool>,
+    reserves: &mut HashMap<Pubkey, LoanReserve>,
+    rpc_urls: &[String],
+    risk_config: &arb_config::RiskConfig,
+) -> Result<(Vec<Pool>, MintHygieneSummary), Box<dyn Error>> {
+    const HYGIENE_CHUNK: usize = 80;
+    let pool_denylist = parse_pubkey_list_env("POOL_DENYLIST");
+    let mint_denylist = parse_pubkey_list_env("MINT_DENYLIST");
+
+    let mut unique_mints: Vec<Pubkey> = Vec::new();
+    let mut seen_mints: HashSet<Pubkey> = HashSet::new();
+    for pool in &pools {
+        for mint in [pool.mint_x, pool.mint_y] {
+            if seen_mints.insert(mint) {
+                unique_mints.push(mint);
+            }
+        }
+    }
+    for reserve in reserves.values() {
+        if seen_mints.insert(reserve.mint) {
+            unique_mints.push(reserve.mint);
+        }
+    }
+
+    let mut mint_accounts: HashMap<Pubkey, (Pubkey, Vec<u8>)> =
+        HashMap::with_capacity(unique_mints.len());
+    let mut epoch = 0u64;
+    for chunk in unique_mints.chunks(HYGIENE_CHUNK) {
+        match fetch_snapshot_view(rpc_urls, chunk) {
+            Ok(view) => {
+                epoch = epoch.max(view.clock.epoch);
+                for mint in chunk {
+                    if let Some(snapshot) = view.get(mint) {
+                        mint_accounts.insert(*mint, (snapshot.owner, snapshot.data.to_vec()));
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "Stage-0 mint hygiene: chunk of {} mints unavailable ({error}); treating as missing (fail-closed)",
+                    chunk.len()
+                );
+            }
+        }
+    }
+
+    // If any mint carries an active allowlisted hook for Meteora-DLMM, fetch its
+    // ExtraAccountMetaList PDA before finalizing Stage-0 admission.
+    let dlmm_policy = arb_pool_filter::DexToken2022SupportPolicy::for_dex("Meteora-DLMM", &[]);
+    let mut hook_pdas: Vec<Pubkey> = Vec::new();
+    for (mint, (owner, data)) in &mint_accounts {
+        if let Ok(classified) =
+            arb_pool_filter::classify_mint_with_policy(*mint, owner, data, epoch, &dlmm_policy)
+        {
+            if classified.requires_transfer_hook_extra_accounts() {
+                if let Some(hook_prog) = classified.transfer_hook_program_id {
+                    hook_pdas.push(arb_pool_filter::transfer_hook_extra_account_meta_list_pda(
+                        mint, &hook_prog,
+                    ));
+                }
+            }
+        }
+    }
+    hook_pdas.sort_unstable();
+    hook_pdas.dedup();
+    let mut extra_meta_accounts: HashMap<Pubkey, (Pubkey, Vec<u8>)> = HashMap::new();
+    for chunk in hook_pdas.chunks(HYGIENE_CHUNK) {
+        if let Ok(view) = fetch_snapshot_view(rpc_urls, chunk) {
+            for pda in chunk {
+                if let Some(snapshot) = view.get(pda) {
+                    extra_meta_accounts.insert(*pda, (snapshot.owner, snapshot.data.to_vec()));
+                }
+            }
+        }
+    }
+
+    let (kept, summary) = classify_pools_from_snapshots(
+        pools,
+        reserves,
+        &mint_accounts,
+        &extra_meta_accounts,
+        epoch,
+        risk_config,
+        &pool_denylist,
+        &mint_denylist,
+        &[],
+    );
 
     eprintln!(
         "Stage-0 mint hygiene: {summary:?}; pool_allowlist={} mint_allowlist={} pool_denylist={} mint_denylist={}",
@@ -3562,8 +3655,8 @@ mod devnet_inventory_cache_tests {
 #[cfg(test)]
 mod mint_hygiene_tests {
     use super::{
-        build_gpa_v2_request_filtered, classify_mint_account, transfer_fee_bps_at_epoch,
-        ProgramScanFilter,
+        build_gpa_v2_request_filtered, classify_mint_for_dex, classify_pools_from_snapshots,
+        mint_account_passes_hygiene, ProgramScanFilter,
     };
     use solana_pubkey::Pubkey;
 
@@ -3582,6 +3675,9 @@ mod mint_hygiene_tests {
     fn mint_with_extensions(extensions: &[u8]) -> Vec<u8> {
         let mut data = vec![0u8; 82];
         data[45] = 1;
+        if extensions.is_empty() {
+            return data;
+        }
         data.resize(165, 0);
         data.push(1); // AccountType::Mint
         data.extend_from_slice(extensions);
@@ -3611,73 +3707,202 @@ mod mint_hygiene_tests {
             data[45] = 1;
             data
         };
-        let info = classify_mint_account(&spl_token::ID, &classic, 10).expect("classic ok");
+        let info = classify_mint_for_dex(
+            Pubkey::new_unique(),
+            &spl_token::ID,
+            &classic,
+            10,
+            "Meteora-DLMM",
+            &[],
+        )
+        .expect("classic ok");
+        assert!(info.is_supported());
         assert!(!info.is_token2022);
         assert_eq!(info.epoch_transfer_fee_bps, 0);
 
         let plain_2022 = mint_with_extensions(&[]);
-        let info = classify_mint_account(&token2022_owner(), &plain_2022, 10).expect("t22 ok");
+        let info = classify_mint_for_dex(
+            Pubkey::new_unique(),
+            &token2022_owner(),
+            &plain_2022,
+            10,
+            "Meteora-DLMM",
+            &[],
+        )
+        .expect("t22 ok");
+        assert!(info.is_supported());
         assert!(info.is_token2022);
     }
 
     #[test]
     fn transfer_fee_epoch_selection_uses_newer_at_or_after_its_epoch() {
         let value = transfer_fee_config(0, 50, 100, 25);
-        assert_eq!(transfer_fee_bps_at_epoch(&value, 99), Some(50));
-        assert_eq!(transfer_fee_bps_at_epoch(&value, 100), Some(25));
         let data = mint_with_extensions(&tlv(1, &value));
-        let info = classify_mint_account(&token2022_owner(), &data, 100).expect("fee mint ok");
-        assert_eq!(info.epoch_transfer_fee_bps, 25);
+        let info_pre = classify_mint_for_dex(
+            Pubkey::new_unique(),
+            &token2022_owner(),
+            &data,
+            99,
+            "Meteora-DLMM",
+            &[],
+        )
+        .expect("fee mint ok");
+        assert_eq!(info_pre.epoch_transfer_fee_bps, 50);
+
+        let info_post = classify_mint_for_dex(
+            Pubkey::new_unique(),
+            &token2022_owner(),
+            &data,
+            100,
+            "Meteora-DLMM",
+            &[],
+        )
+        .expect("fee mint ok");
+        assert_eq!(info_post.epoch_transfer_fee_bps, 25);
     }
 
     #[test]
     fn dangerous_extensions_are_rejected() {
         // Active transfer hook: nonzero program pubkey in last 32 bytes.
         let hook_value = {
-            let mut value = vec![0u8; 72];
-            value[40..72].copy_from_slice(&Pubkey::new_unique().to_bytes());
+            let mut value = vec![0u8; 64];
+            value[32..64].copy_from_slice(&Pubkey::new_unique().to_bytes());
             value
         };
         let data = mint_with_extensions(&tlv(14, &hook_value));
-        assert!(classify_mint_account(&token2022_owner(), &data, 0).is_none());
+        assert!(!mint_account_passes_hygiene(&token2022_owner(), &data, 0));
 
-        // Inert hook (zero program) passes.
-        let data = mint_with_extensions(&tlv(14, &[0u8; 72]));
-        assert!(classify_mint_account(&token2022_owner(), &data, 0).is_some());
+        // Authority-only TransferHook (program_id == 0, authority != 0) is Unsafe -> rejected.
+        let auth_only_hook = {
+            let mut value = vec![0u8; 64];
+            value[0..32].copy_from_slice(&Pubkey::new_unique().to_bytes());
+            value
+        };
+        let data = mint_with_extensions(&tlv(14, &auth_only_hook));
+        assert!(!mint_account_passes_hygiene(&token2022_owner(), &data, 0));
+
+        // Fully revoked hook (zero authority + zero program) passes.
+        let data = mint_with_extensions(&tlv(14, &[0u8; 64]));
+        assert!(mint_account_passes_hygiene(&token2022_owner(), &data, 0));
+
+        // PermanentDelegate (12) rejected when not enabled by adapter policy.
+        let mut pd = vec![0u8; 32];
+        pd.copy_from_slice(&Pubkey::new_unique().to_bytes());
+        let data = mint_with_extensions(&tlv(12, &pd));
+        assert!(!mint_account_passes_hygiene(&token2022_owner(), &data, 0));
 
         // NonTransferable (9) rejects on presence.
         let data = mint_with_extensions(&tlv(9, &[]));
-        assert!(classify_mint_account(&token2022_owner(), &data, 0).is_none());
+        assert!(!mint_account_passes_hygiene(&token2022_owner(), &data, 0));
 
-        // Pausable (26): paused byte is the last value byte.
-        let data = mint_with_extensions(&tlv(26, &[0, 0, 0, 0, 0, 1]));
-        assert!(classify_mint_account(&token2022_owner(), &data, 0).is_none());
-        let data = mint_with_extensions(&tlv(26, &[0, 0, 0, 0, 0, 0]));
-        assert!(classify_mint_account(&token2022_owner(), &data, 0).is_some());
+        // Pausable (26): `PausableConfig` is 32-byte authority + 1-byte paused PodBool = 33 bytes.
+        let mut paused_cfg = vec![0u8; 33];
+        paused_cfg[32] = 1;
+        let data = mint_with_extensions(&tlv(26, &paused_cfg));
+        assert!(!mint_account_passes_hygiene(&token2022_owner(), &data, 0));
+        paused_cfg[32] = 0;
+        let data = mint_with_extensions(&tlv(26, &paused_cfg));
+        assert!(mint_account_passes_hygiene(&token2022_owner(), &data, 0));
 
         // DefaultAccountState (6): Frozen (2) rejects, Initialized (1) passes.
         let data = mint_with_extensions(&tlv(6, &[2]));
-        assert!(classify_mint_account(&token2022_owner(), &data, 0).is_none());
+        assert!(!mint_account_passes_hygiene(&token2022_owner(), &data, 0));
         let data = mint_with_extensions(&tlv(6, &[1]));
-        assert!(classify_mint_account(&token2022_owner(), &data, 0).is_some());
+        assert!(mint_account_passes_hygiene(&token2022_owner(), &data, 0));
 
         // Unsupported extension (MemoTransfer = 8) rejects.
         let data = mint_with_extensions(&tlv(8, &[0]));
-        assert!(classify_mint_account(&token2022_owner(), &data, 0).is_none());
+        assert!(!mint_account_passes_hygiene(&token2022_owner(), &data, 0));
 
         // Passive MetadataPointer (18) passes.
         let data = mint_with_extensions(&tlv(18, &[0u8; 64]));
-        assert!(classify_mint_account(&token2022_owner(), &data, 0).is_some());
+        assert!(mint_account_passes_hygiene(&token2022_owner(), &data, 0));
     }
 
     #[test]
     fn uninitialized_wrong_owner_and_malformed_mints_are_rejected() {
         let mut data = vec![0u8; 82];
         data[45] = 0;
-        assert!(classify_mint_account(&spl_token::ID, &data, 0).is_none());
-        assert!(classify_mint_account(&Pubkey::new_unique(), &data, 0).is_none());
+        assert!(!mint_account_passes_hygiene(&spl_token::ID, &data, 0));
+        assert!(!mint_account_passes_hygiene(
+            &Pubkey::new_unique(),
+            &data,
+            0
+        ));
         let truncated = mint_with_extensions(&[1, 0, 200, 0, 1, 2]);
-        assert!(classify_mint_account(&token2022_owner(), &truncated, 0).is_none());
+        assert!(!mint_account_passes_hygiene(
+            &token2022_owner(),
+            &truncated,
+            0
+        ));
+    }
+
+    #[test]
+    fn stage0_rejected_pools_never_enter_kept_set_for_scheduler() {
+        let mint_wsol = super::WSOL_MINT;
+        let mint_ok = Pubkey::new_unique();
+        let mint_pump = Pubkey::new_unique();
+        let mut spl_data = vec![0u8; 82];
+        spl_data[45] = 1;
+        spl_data[44] = 9;
+
+        let mut hook_val = vec![0u8; 64];
+        hook_val[0..32].copy_from_slice(&Pubkey::new_unique().to_bytes());
+        let pump_data = mint_with_extensions(&tlv(14, &hook_val));
+
+        let mut mint_accounts = super::HashMap::new();
+        mint_accounts.insert(mint_wsol, (spl_token::ID, spl_data.clone()));
+        mint_accounts.insert(mint_ok, (token2022_owner(), mint_with_extensions(&[])));
+        mint_accounts.insert(mint_pump, (token2022_owner(), pump_data));
+
+        let pool_ok = super::Pool {
+            key: Pubkey::new_unique(),
+            mint_x: mint_wsol,
+            mint_y: mint_ok,
+            dex: "Meteora-DLMM",
+            vault_x: Pubkey::new_unique(),
+            vault_y: Pubkey::new_unique(),
+            rank: 10,
+        };
+        let pool_pump = super::Pool {
+            key: Pubkey::new_unique(),
+            mint_x: mint_wsol,
+            mint_y: mint_pump,
+            dex: "Meteora-DLMM",
+            vault_x: Pubkey::new_unique(),
+            vault_y: Pubkey::new_unique(),
+            rank: 10,
+        };
+        let pool_classic_t22 = super::Pool {
+            key: Pubkey::new_unique(),
+            mint_x: mint_wsol,
+            mint_y: mint_ok,
+            dex: "Raydium-AMMv4",
+            vault_x: Pubkey::new_unique(),
+            vault_y: Pubkey::new_unique(),
+            rank: 10,
+        };
+
+        let mut reserves = super::HashMap::new();
+        let (kept, summary) = classify_pools_from_snapshots(
+            vec![pool_ok.clone(), pool_pump, pool_classic_t22],
+            &mut reserves,
+            &mint_accounts,
+            &super::HashMap::new(),
+            0,
+            &arb_config::RiskConfig::default(),
+            &super::HashSet::new(),
+            &super::HashSet::new(),
+            &[],
+        );
+
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].key, pool_ok.key);
+        assert_eq!(summary.pools_before, 3);
+        assert_eq!(summary.pools_after, 1);
+        assert_eq!(summary.eligible_for_route_construction, 1);
+        assert_eq!(summary.rejected_by_extension, 1);
+        assert_eq!(summary.rejected_by_adapter, 1);
     }
 
     #[test]
