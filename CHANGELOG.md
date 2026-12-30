@@ -4,6 +4,22 @@ All notable changes to this project are documented here. Format: Keep a Changelo
 
 ## [Unreleased]
 
+### Added/Changed — 2026-12-30 (Phase 3: controlled WS fault injection, stage profiling, obsolete-work cancellation)
+
+- **Env-gated fault injection (`scan_multi`, default OFF)**: `SCAN_FAULT_INJECT_SHARD/AFTER_SECS/RESTORE_AFTER_SECS` shut down this scanner's own target-shard connection (new additive `SolanaWebSocketProvider::close()` in `arb-ingestion`) and restore it on a fresh provider with bounded 5s retries. Read-error poll paths now use the same scoped degrade/uncertain policy as `Disconnected` events. Evidence: healthy shard +312 slots and +19 jobs during a 45s injection window with the store degraded-but-certain.
+- **Per-stage snapshot latency (`snapshot.rs`)**: `provider_selection_cpu`, `account_batch_fetch_rpc`, `provider_attempt_total_rpc`, `snapshot_assembly_cpu`, `snapshot_validation_cpu` sampled (p50/p95/p99/count) into the final report. Finding: RPC fetch dominates (p50 119–398ms); assembly/validation/selection CPU ≤41µs p50.
+- **Obsolete-work cancellation (`quote_workers.rs`)**: workers check the shared route-revision snapshot before any RPC fetch; moved-on tasks cancel as counted fast-rejects (15–42 per shadow run) instead of spending snapshot fetches whose results harvest would discard.
+- **Curated priority scheduling**: routes touching JUP/WBTC/ZEC/PUMP pools admit at WS-triggered tier in curated mode (WBTC/SOL reached exact quote). Live check: ANT and NVDAx mints exist on-chain and DLMM/Raydium pools exist — Phase-2 absence was local-inventory only.
+- **Kamino fee probe (`examples/kamino_fee_probe.rs`)**: decodes all 58 primary-market reserves with the real adapter; WSOL reserve raw fee equals the env floor exactly (0.001%), most reserves are 0 (the Dec-29 sample), a few are 0.3%. Discrepancy resolved as per-reserve heterogeneity; no fee behaviour changed.
+- **Hermeticity**: env-test guard also clears this phase's scanner/probe keys.
+
+### Added/Changed — 2026-12-30 (Phase 2: WS resilience, quote-latency split, curated coverage)
+
+- **F-01 WS recovery resilience (`scan_multi`)**: per-shard slot heads (one dead `slotSubscribe` stream no longer freezes the global head); single-shard disconnects degrade to per-route HTTP snapshots instead of marking the global store uncertain (total outage still fails closed; only the dead shard's observation evidence is cleared); watermark recovery probes bypass ordinary quote-provider cooldown with a bounded plan (all healthy providers + at most one cooled probe per round, primary first); fixed 2s retry replaced by bounded exponential backoff + jitter (2s→30s cap); recovery failures are typed/counted (`transport_error`, `http_429`, `http_403`, `provider_cooldown`, `slot_lag`, `clock_decode_failure`, `timeout`, `no_available_provider`) and single-line sanitized. Same-slot/same-provider coherence gates unchanged.
+- **F-02 latency accounting (`scan_multi/run/scheduler.rs`, `quote_workers.rs`)**: fast-rejects (worker never reached an RPC snapshot fetch, e.g. WS-uncertain) are sampled separately from genuine exact quotes, excluded from AIMD adaptation, and per-family (DEX-pair) p50/p95/p99 + fast-reject counts are emitted in the scheduler summary. AIMD window floor remains the worker count.
+- **F-03 curated target-market inventory (`scan_multi/curated.rs`, `SCAN_CURATED_MARKETS=1`)**: monitored pools restricted to the 8 tasked pairs (mints from verified `arb-pool-filter::majors`); final report carries a per-market funnel ending in an explicit typed state (exact-quoted/gross/net unprofitable, marginal rejected, route-graph disconnected, no supported pool, or deferred with a typed missing-data reason).
+- **P3 test hermeticity (`arb-config`)**: `env_test_lock` now snapshots and clears ambient config keys (`APP_MODE`, `CONFIG_PROFILE`, endpoints, live gates, …) for the test's duration and restores them on drop; `cargo test --workspace` passes under a hostile ambient shadow/production env mix (previously 5 failures).
+
 ### Fixed — 2026-12-29 (final correctness audit: clippy-for-workspace clean)
 
 - `crates/arb-strategy/src/graph/depth_sizing.rs`: `numerator % denominator == 0` → `is_multiple_of` (zero-denominator guard already present) and `#[allow(clippy::too_many_arguments)]` on `map_depth_boundary_to_loan_with_profile`, matching the codebase pattern on compose fns. `cargo clippy --workspace --all-targets -- -D warnings` now exits 0 (previously failed on these two lints). No behavior change; `arb-strategy` tests re-run green.

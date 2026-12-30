@@ -1,439 +1,219 @@
-# Meteora Invent — Deep Audit vs SOLANA-HFT (2026-12-30)
+# Meteora Invent Deep Audit — code-level comparison vs SOLANA-HFT
 
-> **Scope lock:** Audit `https://github.com/mohamedazooz/meteora-invent` (cloned to
-> `%TEMP%\meteora-invent-audit`, outside this working tree) against SOLANA-HFT actual Rust
-> code. **Report-only outcome: no production code changed.** No mainnet/devnet transaction
-> was sent, no live-trading config was touched, nothing was committed or pushed.
-> Difference ≠ bug: a finding is called *proven* only with source evidence on both sides.
+**Date:** 2026-12-30 · **Scope:** `github.com/mohamedazooz/meteora-invent` (cloned outside the workspace)
+vs SOLANA-HFT Meteora adapters, quote path, scanner, atomic composition, and fee accounting.
+**Result:** no P0 correctness bug proven in SOLANA-HFT; no P1 code change made (rationale per item in §G).
+The only SOLANA-HFT file created by this audit is this report.
 
-## A. Executive Summary
-
-### A.1 What Meteora Invent actually is
-
-Invent (`meteora-invent`, pnpm/turbo monorepo, Node ≥22.12, pnpm ≥10) is Meteora's
-**token-launch toolkit**: a CLI "Studio" of ~90 single-purpose actions
-(`studio/src/actions/**`), thin TypeScript wrappers in `studio/src/lib/**` and
-`studio/src/helpers/**`, scaffolds (`scaffolds/fun-launch`, a Next.js launchpad UI), and an
-agent skill pack (`skills/meteora/**`). It contains **no protocol math of its own** and **no
-Rust**. Every quote/swap delegates to an official TS SDK pinned in `studio/package.json`:
-
-| SDK (Invent `studio/package.json`) | Version | Used by |
-|---|---|---|
-| `@meteora-ag/dlmm` | `^1.9.14` | DLMM (`lib/dlmm/trading.ts:18`) |
-| `@meteora-ag/dlmm-pro-sdk` | `^0.1.4` | DLMM Pro (`lib/dlmm_pro/trading.ts:13`) |
-| `@meteora-ag/cp-amm-sdk` | `^1.5.1` | DAMM v2 / cp-amm (`lib/damm_v2/trading.ts:19`) |
-| `@meteora-ag/dynamic-amm-sdk` | `^2.0.0` | DAMM v1 (`lib/damm_v1/trading.ts:18`) |
-| `@meteora-ag/dynamic-bonding-curve-sdk` | `^2.0.0` | DBC (`lib/dbc/trading.ts:182`) |
-| `@meteora-ag/zap-sdk`, `vault-sdk`, `alpha-vault`, `farming-sdk`, `met-lock-sdk`, `dynamic-fee-sharing-sdk`, `presale`, `m3m3` | various | launch/vault products — not trading adapters |
-
-Invent's own code is: config parsing (`helpers/config.ts`, `config-validation.ts`), human-unit
-→ lamport conversion (`helpers/common.ts:18`), legacy/v0 transaction sending
-(`helpers/transaction.ts`), CLI actions that call one SDK method and
-`sendAndConfirmTransaction`, and pool-creation/liquidity-seeding flows. There are **zero**
-`*.test.ts` files in the clone (verified by file search); tests exist only as local-validator
-`.so` artifacts under `studio/src/tests/artifacts/` (program binaries for
-`solana-test-validator`, incl. `lb_clmm.so`, `cp_amm.so`, `dynamic_amm.so`,
-`dynamic_bonding_curve.so`). No IDL JSON ships in the Invent tree — IDLs live inside the SDK
-packages (`node_modules` was not installed for this audit; see §H "not-run").
-
-### A.2 Value to SOLANA-HFT
-
-1. **Confirmation, not new math.** Invent's per-protocol call patterns (full-consume gate,
-   transfer-fee-excluded minimum-out, activation-point checks, `swap2` for cp-amm) match what
-   the Rust adapters already implement from the *same* upstream SDKs/programs. This raises
-   confidence in the Rust ports; it does not reveal a quote bug.
-2. **One real coverage gap: DBC (Dynamic Bonding Curve)** — SOLANA-HFT has no DBC adapter.
-   Classified **P3** (new adapter, launchpad-phase pools, §F), not P0/P1.
-3. **Two deliberate safety divergences where Rust is stricter than Invent** (DLMM Pro
-   ActivationAccess/whitelisted-swapper, DAMM v1 partner-fee + Token-2022 rejection) — Rust
-   behaviour is correct per `AGENTS.md` rule 10 (unknown ⇒ reject) and must not be "aligned"
-   down to Invent's looser single-wallet CLI behaviour.
-4. **Nothing for scanner discovery.** Invent has no pool discovery, classification, or
-   monitoring: each action takes one pool address from a hand-edited JSONC config. SOLANA-HFT's
-   `arb-pool-filter` + `apps/bot/src/scanner/scan_multi` already implement this (incl. all
-   eight focus pairs, §B.6). Porting Invent "discovery logic" is impossible — there is none.
-
-### A.3 What NOT to port
-
-- Studio/Next.js scaffold, launchpad, vault/presale/lock/farming actions (explicitly out of scope).
-- Invent's RPC-per-action flow (balance check → fetch pool → unpack mints → epoch/slot/block-time
-  fetches → quote → build → `sendAndConfirmTransaction`): sequential network round-trips,
-  legacy 1,232-byte transactions, no flash loan, no atomic composition, retry-by-resend
-  (`helpers/transaction.ts` `sendOrderedInstructions` explicitly documents giving up atomicity
-  across transactions, `helpers/transaction.ts:337`).
-- `getAmountInLamports(amount: number|string)` via `decimal.js` on a JS `number`
-  (`helpers/common.ts:18-22`): float-adjacent human-unit conversion. Rust integer path is correct.
-- Hardcoded example CU price `100000` micro-lamports (`studio/config/dlmm_config.jsonc:12`):
-  an example config value, not a fee source. Local priority fee is derived from network
-  state (`getRecentPrioritizationFees` path in executor, README "Production operations layer").
-- Invent's `modifyComputeUnitPriceIx`-only budget (price without limit) in `lib/*/trading.ts`:
-  DLMM Pro/zap paths in Invent itself fix this by simulation sizing (§B.4); local executor
-  already has `ComputeUnitLimitMode::Measured` + `tx_budget.rs` headroom sizing.
-
-### A.4 Bottom line
-
-**No P0 or P1 defect in the Rust Meteora adapters was proven by this audit, so no production
-code was changed (§G).** The Rust adapters are ports of the same official implementations
-Invent wraps (pinned Rust `commons` for DLMM, local cp-amm port for DAMM v2,
-`dynamic-amm-quote` for DAMM v1, commons port for DLMM Pro), with stricter fail-closed
-gates, integer-only math, cached PDAs, snapshot-coherent quoting, and Tx-V1 atomic
-composition that Invent does not attempt. Remaining work is feature work (DBC adapter,
-DLMM Pro whitelisted-swapper path) requiring its own ADR/scope — see §I.
+Language note: existing `docs/reports/` files are English technical reports; this file follows that convention.
 
 ---
 
-## B. Protocol Coverage
+## Step 0 — Inventory (both repos)
 
-Program IDs cross-checked: Invent skill refs and `studio/src/utils/constants.ts` vs
-`crates/arb-config/src/lib.rs:110-136` — DLMM `LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo`,
-DAMM v2 `cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG`, DAMM v1
-`Eo7WjKq67rjJQSZxS6z3YkapzY3eMj6Xy8X5EQVn5UaB`, DLMM Pro
-`dPro1D5wiqnGMH8vMDG23jh35btTHoWdyqXjqkqxe8n`, DBC
-`dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN` (DBC: Invent only, no Rust adapter).
+### SOLANA-HFT (`C:\Users\azoozz\Projects\SOLANA-HFT`)
 
-| Protocol | Invent coverage | SOLANA-HFT coverage | Verdict |
+| Item | Observed |
+|---|---|
+| Branch (from `.git/HEAD` file) | `feat/track-a-hardening-and-dual-envelope` |
+| `audit/main-engineering-hardening` ref | `31d22406d91c062d6d819336e6aba2a28d752505` (also last reflog commit, "feat: audit hardening, scanner fixes, borrow sizing, and shadow-run evidence") |
+| Git usability | **BROKEN (pre-existing, untouched by this audit):** `.git/config` is 10,648 bytes of all-zero bytes (non-zero byte count = 0, mtime 2026-12-30 10:47). Every `git` command in this repo fails with `fatal: bad config line 1 in file .git/config`. `git status` dirty-file list was therefore **not obtainable** this pass. The `.git/refs/heads/feat/track-a-hardening-and-dual-envelope` file also does not contain cleanly readable text. `.git/index` mtime 2026-12-30 10:46:57. |
+| Prompt-stated dirty state | Many modified files + untracked `artifacts/`, `docs/plan.md`/`plan.md`, `target.md` — presence of `artifacts/`, `docs/plan.md`, `plan.md`, `target.md` verified on disk; full list blocked by the corrupt config above. **No user file was modified, reset, cleaned, or reformatted by this audit** (only `cargo test`/`clippy` outputs under `target/`, plus this new report). |
+| Workspace | Rust workspace, edition 2021, rust-version 1.93 (`Cargo.toml`). Members include all four Meteora crates: `arb-meteora-dlmm`, `arb-meteora-dlmm-pro`, `arb-meteora-damm-v1`, `arb-damm-v2` (`Cargo.toml:13-16`), plus `arb-kamino-klend`, `arb-pool-filter`, `arb-strategy`, `arb-tx`, `arb-executor`, `arb-ingestion`, `arb-state`, Raydium/Pump adapters, `apps/bot`, `apps/notifier`. |
+| DLMM pin | `commons = { git = "https://github.com/MeteoraAg/dlmm-sdk", rev = "1532e540db41ac405dbf4c5bb2ddfceaa1f98ff1" }` (`Cargo.toml:96`, workspace-inherited; `crates/arb-meteora-dlmm/Cargo.toml` uses `commons = { workspace = true }`). The pinned tree's TS client is version **1.9.15**; Rust `commons` is 0.3.3. |
+| Solana stack | 2.x protocol line (`solana-sdk 2.1`, `spl-token-2022 8.0.1`) coexisting with a 4.x Transaction-v1 boundary confined to `arb-tx` (`Cargo.toml:70-76` comment). `anchor-lang 0.31`. |
+| Meteora-related files | `crates/arb-meteora-dlmm/src/lib.rs` (3663 L) + `src/pda.rs` (549 L) + tests (fixtures 2884 L); `crates/arb-meteora-dlmm-pro/src/lib.rs` (3941 L); `crates/arb-meteora-damm-v1/src/lib.rs` (1510 L); `crates/arb-damm-v2/src/{lib,fees,state,swap_math,u256}.rs`; KB under `docs/knowledge/protocols/meteora-dlmm/`; scanner in `apps/bot/src/universe.rs` + `apps/bot/src/scanner/scan_multi/`. **No DBC crate exists** (grep for bonding/DBC hits only `arb-pump`'s Pump.fun bonding curve). |
+
+### Meteora Invent (cloned to `C:\Users\azoozz\Projects\meteora-invent-audit`, outside the workspace)
+
+| Item | Observed |
+|---|---|
+| Origin / branch / HEAD | `https://github.com/mohamedazooz/meteora-invent`, branch `main`, HEAD `bdc994c3f9e91253a419fd27e6d9f95d77aaba7c` ("Merge pull request #88 from MeteoraAg/feat/dlmm-pro-studio"), shallow clone (depth 1), **clean working tree** (`git status --porcelain` empty, re-verified at end). |
+| Shape | pnpm/turbo monorepo (`packageManager: pnpm@10.27.0`, Node ≥22.12). Workspaces: `studio/` (CLI actions `@meteora-invent/studio`), `scaffolds/fun-launch/` (Next.js launchpad UI), `packages/{config,shared}` (lint/tsconfig/formatting utils only), `skills/meteora/` (agent SKILL.md + reference markdown). |
+| Trading code location | `studio/src/lib/{dlmm,dlmm_pro,damm_v1,damm_v2,dbc}/trading.ts` + `studio/src/actions/**` (one CLI per action) + `studio/src/helpers/{transaction,common,accounts,token,connection,…}.ts`. **Invent contains no swap math, no account-layout decoders, and no PDA tables of its own** — every trading wrapper delegates to a published TS SDK (see next row). BPF artifacts under `studio/src/tests/artifacts/*.so` exist only to boot a local test validator (`studio/package.json` `start-test-validator`). |
+| SDK pins (`studio/package.json` deps) | `@meteora-ag/dlmm ^1.9.14`, `@meteora-ag/dlmm-pro-sdk ^0.1.4`, `@meteora-ag/cp-amm-sdk ^1.5.1`, `@meteora-ag/dynamic-amm-sdk ^2.0.0`, `@meteora-ag/dynamic-bonding-curve-sdk ^2.0.0`, `@solana/web3.js ^1.98.4`, `@coral-xyz/anchor ^0.31.1`, `bn.js`, `decimal.js`. **Zero test files** in the repo (no `*.test.ts` outside the BPF fixtures). |
+| Excluded as UI/scaffold (not ported, not audited for math) | `scaffolds/fun-launch/**` (Next.js pages/components, Jupiter plugin types, chart providers), `studio/src/actions/{alpha_vault,presale_vault,lock,dynamic_vault,fee_sharing,zap,farming}/**`, all `create_pool`/`seed_liquidity`/position-management actions. Only read/calc/swap logic was in scope. |
+| Upstream reference clones (also outside workspace, for differential checks) | `dlmm-sdk-audit` (MeteoraAg/dlmm-sdk HEAD `da1ce97`, ts-client 2.0.1), `dlmm-pro-sdk-audit` (HEAD `ce0caf1`, SDK 0.3.1 / program 0.2.0), `damm-v2-sdk-audit` (HEAD `38d953a`, cp-amm-sdk 2.0.1), `dynamic-amm-sdk-audit` (HEAD `c4ec8ff`, DAMM v1 program 0.6.0 / SDK 2.1.0). None are dependencies of SOLANA-HFT. |
+
+---
+
+## A. Executive summary
+
+1. **What Invent is:** a token-launch toolkit — a CLI (`studio`) that creates pools, seeds liquidity, manages positions/locks/vaults, and executes *single* swaps by calling Meteora's published TypeScript SDKs, plus a Next.js launchpad scaffold. It is **not** a quoting engine, scanner, or arbitrage system, and it contains no independent protocol math to port.
+2. **What can add value:** exactly one new venue surface SOLANA-HFT lacks — **DBC** (Dynamic Bonding Curve) swap/quote semantics (program `dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN`). Everything else Invent wraps (DLMM, DLMM Pro, DAMM v1, DAMM v2) already exists in SOLANA-HFT as Rust adapters whose pinned sources are **the same or newer** than Invent's SDK pins (§C, §D).
+3. **What is not worth porting:** all Studio actions, configs (`*.jsonc`), helpers (`modifyComputeUnitPriceIx`, Decimal-based human-unit amount conversion, `sendAndConfirmTransaction` retry flows), the fun-launch scaffold, and every position/liquidity-management action. Porting TS wrapper behaviour would regress SOLANA-HFT (DAMM v2 rate-limiter semantics are *behind* SOLANA-HFT in Invent's pin, §D2).
+4. **Proven differences (evidence in §D):** one DLMM fee-*attribution* change upstream of both pins (amount-out and net profit unaffected); DAMM v2 program 0.2.6 semantics where SOLANA-HFT is already on the new side and Invent is not; DLMM Pro 0.2.0 layout/`AmountIsZero` semantics where SOLANA-HFT already matches; DAMM v1 min-fee-1 where SOLANA-HFT already matches. No difference was proven to change a SOLANA-HFT `amount_out`, consumed input, swap instruction bytes, or net-profit result.
+5. **Implementation outcome:** **none** (§G). Adding edits without a proven bug would violate the task guardrails and AGENTS.md rule 7 (do not reimplement/duplicate working adapter logic).
+
+## B. Protocol coverage
+
+| Protocol | Invent (this clone) | SOLANA-HFT | Verdict |
 |---|---|---|---|
-| DLMM (`lb_clmm`) | swap, create, seed, limit orders, claim fees, positions via `@meteora-ag/dlmm@1.9.14` | Full adapter: decode, PDA cache, bin/bitmap traversal, dynamic fees, exact-in quote via pinned Rust `commons`, swap-ix builder, Token-2022 gates | Rust ≥ Invent for trading; Invent-only = pool creation/limit orders (not arb legs) |
-| DLMM Pro | swap (exact-in only), positions/limit orders via `@meteora-ag/dlmm-pro-sdk@0.1.4` (beta) | Full adapter: tick traversal, bitmap extension, activation, transfer fees, exact-in quote, swap-ix builder; `VERIFICATION_STATUS = ReferenceTested` | Rust ≥ Invent; Rust stricter on ActivationAccess (§D.2) |
-| DAMM v2 (`cp-amm`) | swap, create (balanced/one-sided), positions, vesting via `@meteora-ag/cp-amm-sdk@1.5.1` | Full adapter: pool decode, vault PDA validation, base/dynamic/scheduler fees, `swap2` builder, collect-fee modes incl. compounding | Parity; Rust adds provenance-drift hard error Invent lacks |
-| DAMM v1 (`dynamic_amm` + Dynamic Vault) | swap, create, stake2earn via `@meteora-ag/dynamic-amm-sdk@2.0.0` | Adapter: quote via pinned `dynamic-amm-quote`, swap-ix builder; rejects partner-fee pools, Token-2022 mints, stable/depeg math | Rust stricter (fail-closed); Invent relies on SDK's own handling |
-| DBC | create config/pool, swap (incl. transfer-hook `swap2`), claim fees, migrate → DAMM v2/v1 via `@meteora-ag/dynamic-bonding-curve-sdk@2.0.0` | **No adapter.** Only Pump bonding-curve (`arb-pump`) and DAMM-v2-as-graduation-target exist | **Gap — P3 new adapter (§F), not a bugfix** |
+| DLMM (`lb_clmm`, `LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo`) | `studio/src/lib/dlmm/trading.ts` `swap()`: `DLMM.create` → `getBinArrayForSwap(swapForY)` → `swapQuote(amountIn, swapForY, slippageBps, binArrays, false, 3)` → `dlmmPool.swap({…, minOutAmount: quote.minOutAmount, binArraysPubkey: quote.binArraysPubkey})`. Limit-order/position actions exist but are launch-side. SDK `@meteora-ag/dlmm@1.9.14`. | `arb-meteora-dlmm`: decode LbPair/BinArray/BitmapExtension with owner+discriminator checks, quote via pinned `commons::quote_exact_in`, `swap`/`swap2` instruction builders incl. Token-2022 hook remaining-account resolution (fail-closed). Pin ts-client 1.9.15 / commons 0.3.3 — **newer than Invent's 1.9.14**. | Equivalent-or-better in SOLANA-HFT. No port. |
+| DLMM Pro (`dPro1D5wiqnGMH8vMDG23jh35btTHoWdyqXjqkqxe8n`, beta) | `studio/src/lib/dlmm_pro/trading.ts` `swap()`: `client.pool.quoteExactIn`, explicit `amountLeft.isZero()` rejection, `minimumOutputAmount = transferFeeExcludedOutAmount × (10000−slippageBps)/10000`, then `client.pool.swap` with SDK-returned `tickArrays` + bitmap extension. SDK 0.1.4. | `arb-meteora-dlmm-pro`: local port of pinned `dlmm-pro-sdk@908b1d8` commons (anchor 1.0.2 conflict documented in crate header), tick-walk exact-in, rejects `amount_left>0`, rejects active transfer hooks, 17-fixed-account swap incl. `pool_authority` at index 1 and bitmap-extension-or-program fallback. | Semantics match, incl. upstream program-0.2.0 layout (see §D4). No port. |
+| DAMM v2 (`cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG`) | `studio/src/lib/damm_v2/trading.ts` `swap()`: `CpAmm.getQuote` (fetches pool, both mints, epoch, slot→block-time for Token-2022 fee epoch + activation) → `cpAmmInstance.swap` (legacy `swap`, referral `null`). SDK cp-amm-sdk 1.5.1 = program **0.2.5**. | `arb-damm-v2`: local port targeting program **0.2.6** (RateLimiter pools charge cliff flat; `swap2` discriminator `[65,75,63,76,235,91,91,136]`, 14 accounts, no sysvar). Exact-in only. | SOLANA-HFT is one program minor **ahead** of Invent's pin. Porting Invent semantics would regress (§D2). |
+| DAMM v1 (`Eo7WjKq67rjJQSZxS6z3YkapzY3eMj6Xy8X5EQVn5UaB`) | `studio/src/lib/damm_v1/trading.ts` `swap()`: `AmmImpl.create` → `pool.updateState()` → `getSwapQuote` → `pool.swap`. SDK dynamic-amm-sdk 2.0.0 (program 0.5.7 IDL). | `arb-meteora-damm-v1`: local port of pinned `dynamic-amm-quote@5386170`; constant-product only; **stable-curve and non-zero partner-fee pools reject fail-closed**; classic SPL mints only; min-fee-1 implemented. | SOLANA-HFT covers CP subset atomically; Invent's TS also quotes stable/depeg — coverage gap is P2, not a bug (§D5). |
+| DBC (`dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN`) | `studio/src/lib/dbc/trading.ts` `swap()`: `getPoolByBaseMint` → `getPoolConfig` → activation point (slot if `activationType==0` else block time) → `pool.swapQuote({…, eligibleForFirstSwapWithMinFee: false, …getSwapQuoteTransferFees})` → `pool.swap` or `swap2WithTransferHook` if base mint has a hook. Plus create-config/create-pool/migrate-to-DAMM-v1/v2 actions. SDK `@meteora-ag/dynamic-bonding-curve-sdk@2.0.0`. | **No adapter.** No DBC program id, layout, quote, or discovery anywhere in `crates/` or `apps/bot` (grep evidence §0). | Only genuine coverage gap. Classified **P2** (new venue), not P0/P1: absence fails closed (nothing quotes or builds DBC swaps). Porting plan in §F; **not implemented** (large new crate without pinned Rust reference or differential vectors). |
 
-### B.1 DLMM — Invent specifics
+Invent scaffolding explicitly excluded from any port: `scaffolds/fun-launch` (Next.js UI, Jupiter plugin types, chart/data providers), `packages/shared` formatting utils, all vault/lock/farm/zap/presale/fee-sharing actions, and the local-validator BPF artifact set (except as a future LiteSVM vector source).
 
-- Discovery of bins: `dlmmPool.getBinArrayForSwap(swapForY)` (default count 4) then
-  `swapQuote(amountIn, swapForY, slippageBps, binArrays, false /*partialFill*/, 3 /*maxExtra*/)`
-  (`lib/dlmm/trading.ts:54-63`); `swap({... binArraysPubkey: quote.binArraysPubkey})`.
-- Local equivalent: `quote_account_keys` + `max_bin_arrays` cap (`mainnet()` = 4,
-  `crates/arb-meteora-dlmm/src/lib.rs:701`), bitmap-extension-aware traversal, and
-  `commons::quote_exact_in` admission (`:1386-1392`, `:2627-2769`). Local cap is configurable;
-  Invent's 4+3 is an SDK default, not a protocol constant.
+## C. Code comparison (per-protocol)
 
-### B.2 DAMM v2 — Invent specifics
+Citations are `path:line` in the respective checkout. Invent line numbers are for the clone at HEAD `bdc994c`.
 
-- `CpAmm.getQuote({inAmount, inputTokenMint, slippage /*percent*/, poolState, currentTime,
-  currentSlot, inputTokenInfo, outputTokenInfo, tokenADecimal, tokenBDecimal})`
-  (`lib/damm_v2/trading.ts:82-94`); Token-2022 mints pass `{mint, currentEpoch}`, classic
-  mints pass `null`. Swap via `cpAmm.swap({..., tokenAProgram: getTokenProgram(tokenAFlag), ...,
-  referralTokenAccount: null})` (`:106-120`) — i.e. the legacy `swap`, while the SDK also
-  offers `swap2` (ExactIn/PartialFill/ExactOut) per `skills/meteora/references/damm-v2.md`.
-- Local: builds `swap2` directly (discriminator `sha256("global:swap2")[:8]`,
-  `crates/arb-damm-v2/src/lib.rs:58-64`), validates vault PDAs from mint+pool seeds
-  (`:195-219`), rejects Token-2022 wrapped SOL (`:266`), and hard-errors on quote→build
-  digest drift (`:1213-1221`) — a guard Invent's fresh-RPC-per-call flow cannot even express.
+| # | Component | SOLANA-HFT | Meteora Invent | Difference | Risk | Action |
+|---|---|---|---|---|---|---|
+| 1 | DLMM program id / PDA | `commons::dlmm::ID` (`crates/arb-meteora-dlmm/src/lib.rs:36`, `DEFAULT_PROGRAM_ID:647`); bounded PDA cache in `src/pda.rs` (pair, bin arrays, oracle, reserves, bitmap ext, rewards, badges…) | SDK constant `LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo` (mainnet+devnet unambiguous in `skills/meteora/references/dlmm.md`); `LbVRzDTvBDEcrthxfZ4RL6yiq3uZw8bS6MwtdY6UhFQ` appears only as the **localhost** override (`studio/src/utils/constants.ts:24`) | None for production ids | Low | None |
+| 2 | DLMM decode | Owner + Anchor discriminator checks before `commons` decode (`lib.rs:733-775` LbPair/BinArray/BitmapExtension; oracle `:844-851`); missing → reject | Delegated to SDK (`DLMM.create`); fetch failures throw | SOLANA-HFT is stricter (snapshot-pure, no RPC in crate per AGENTS rule 4) | Low | None |
+| 3 | DLMM quote (exact-in) | `commons::quote_exact_in` at pinned rev 1532e54; full-consumption gate preserved via prefix search (`lib.rs:1355-1400`, `:2705-2740`); boundary-truncated bitmap-edge detection (`:2688-2718`) | TS `swapQuote(..., false, 3)` (partial fill disallowed, ≤3 extra bin arrays) in `studio/src/lib/dlmm/trading.ts` `swap()` | Same contract (reject partial fill); SOLANA-HFT additionally handles bitmap-edge truncation explicitly | Low | None |
+| 4 | DLMM swap ix | `swap` (SPL) / `swap2` (Token-2022) via commons account structs (`lib.rs:2928-2968`); hook slices before bin arrays, `RemainingAccountsSlice` u8 length checked, overflow rejects (`:3033-3047`); digest-parity guard quote→build (`:2894-2906`) | SDK `swap({minOutAmount: quote.minOutAmount, binArraysPubkey})`; CU-price ix patched after the fact if caller remembers (`modifyComputeUnitPriceIx` return value ignored by all trading wrappers) | SOLANA-HFT emits hook remaining accounts itself; Invent relies on SDK + ignores CU-patch failure | Invent pattern is not atomic-safe; SOLANA-HFT pattern is correct | None — do not copy helper |
+| 5 | DLMM fees / dynamic fee | Gross trading fee + protocol subset from commons quote; `ProtocolQuote.fee = non_protocol_fee(quote.fee, quote.protocol_fee)` (`lib.rs:2831,2841-2843`); transfer fees added separately from mint bytes at snapshot epoch (`:2786-2793`) | SDK `quote.fee` / `quote.protocolFee` display values; Token-2022 handled inside SDK math | **Split attribution differs from upstream HEAD** (see §D1); gross fee and `amount_out` identical | Reporting-only (ledger components), §D1 | Documented; pin-bump task recommended (§F) |
+| 6 | DLMM limit orders | Quotes include LO liquidity in bins via commons (`get_max_amount_out_with_limit_orders` in depth walk, `:1470`); no LO placement (not an arb function) | Place/cancel/get limit-order actions (launch-side) | No arb-relevant gap | Low | None |
+| 7 | DLMM-Pro layout | Pool 640 B header + extension tails (352 B reward / 128 B activation), TickArray 56 B + 160/192 B ticks, bitmap ext 800 B (`lib.rs:76-98`); discriminators at `:68-74` | SDK 0.1.4 generated types | Same per pinned IDL `dlmm_pro 0.1.0` | Low | None |
+| 8 | DLMM-Pro swap ix | 17 fixed accounts: pool, **pool_authority (readonly, idx 1)**, bitmap-ext-or-program, reserves, user tokens, referral=program sentinel, mints, oracle, user signer, token programs from mint snapshots, memo, event authority, program; tick arrays appended (`lib.rs:3328-3352`; asserted `:3776-3788`) | SDK 0.1.4 `client.pool.swap` returns `{tx}` with same account set (pre-0.2.0 SDK also resolves `poolAuthority`) | Matches upstream program-0.2.0 IDL account name/order exactly (verified against `dlmm-pro-sdk-audit/commons/idls/dlmm_pro.json` `swap`: 17 accounts) | Low (deployed-program version unverified offline, §I) | None |
+| 9 | DLMM-Pro fees | Base fee modes (Fixed/time/mcap scheduler), dynamic volatility fee, host/MM/LO protocol shares (`HOST_FEE_BPS=2000`, `MM_PROTOCOL_FEE_BPS=1000`, LO 5000 at `lib.rs:93-99` region constants); transfer-fee-excluded input (`:3081-3088` rejects when excluded input = 0) | `getTotalTradingFeeNumerator` equivalents in SDK; quote returns `transferFeeExcludedOutAmount` | SOLANA-HFT rejects whole-input-consumed-by-transfer-fee, matching program 0.2.0 `AmountIsZero` (upstream `commons/src/quote.rs:433,628,646`) | Low | None |
+| 10 | DAMM v2 fees | `fees.rs`: cliff/time/mcap schedulers, dynamic fee ceiling-scaled; **RateLimiter mode → flat cliff** (0.2.6 behaviour, crate header `lib.rs:9-17`); min/max numerator V0/V1 exported | cp-amm-sdk 1.5.1 `getQuote` applies rate-limiter increment for `BaseFeeMode.RateLimiter` pools (program 0.2.5) | **Invent pin is one program minor behind**; for RateLimiter pools Invent quotes a higher fee than the 0.2.6 program charges | Porting Invent semantics would *overstate* fees (conservative direction) but break parity | None — keep SOLANA-HFT |
+| 11 | DAMM v2 swap ix | `swap2` only: 25-byte data (disc + `amount_0`/`amount_1`/`swap_mode=0` ExactIn), 14 accounts, event authority + program, referral sentinel = program id when absent (`lib.rs:58-84,1249-1264`; custom-program sentinel test `:1768`) | SDK legacy `swap` builder (also supports swap2 in newer SDKs; Invent wrapper calls `swap`) | SOLANA-HFT targets current program instruction; account *order* unchanged per IDL | Low | None |
+| 12 | DAMM v2 liquidity model | Concentrated (sqrt range) + compounding branches (`swap_math.rs:44,131`; `MAX_SQRT_PRICE` bounds); one-sided pools are just ranges in state | Same model via SDK `fetchPoolState`/`getQuote` | None proven | Low | None |
+| 13 | DAMM v1 quote | Constant-product via `calculate_fee` floor with **1-unit minimum** (`lib.rs:290-303`), locked-profit-degrading vault supplies (`:305-360`), activation slot/timestamp | TS `getSwapQuote` after `pool.updateState()` (SDK 2.0.0 changelog: min trading+protocol fee 1 "as the program does") | Identical min-fee rule; SOLANA-HFT computes vault state from decoded Dynamic Vault accounts instead of SDK-cached reserves | Low | None |
+| 14 | DAMM v1 stable / partner / Token-2022 | **Reject** stable curve (`lib.rs:554-557`), non-zero partner fee (`:559-562`), non-SPL mints (crate header `:25-37`) | TS SDK quotes stable/depeg (extra accounts) and partner fees | Coverage gap, fail-closed (no wrong quote possible) | Medium for coverage only | P2 candidate (§F), not now |
+| 15 | DBC quote/swap | — absent — | `swapQuote` with `eligibleForFirstSwapWithMinFee:false` hard-coded, `getSwapQuoteTransferFees(connection, poolConfig, {baseMint})`, slot-vs-timestamp `currentPoint`; `swap`/`swap2WithTransferHook` split on hook presence (`studio/src/lib/dbc/trading.ts` `swap()`) | Whole venue missing in SOLANA-HFT; Invent wrapper itself hard-codes a first-swap fee assumption | Coverage only | P2 porting plan (§F) |
+| 16 | Amount conversion | Integer raw amounts end-to-end (AGENTS rule 8); decimals read from mint snapshots (`spl_mint_decimals`) | `getAmountInLamports(amount: number\|string, decimals)` via `Decimal` (`studio/src/helpers/common.ts`): `new BN(decimal.mul(10**decimals).toString())` — JS `number` inputs already lost precision before conversion; fractional-lamport results unchecked | Invent helper is scaffold-grade | Must not port | None |
+| 17 | Discovery | Data-API HTTP discovery with 10 rps global token bucket (`apps/bot/src/universe.rs:1018,1121`), program-id classification for all 9 venues (`:955-995`), TVL/volume floors (`:1443-1510`) | None — every action takes a pool address from CLI/config file | SOLANA-HFT far ahead (§Step handled in §F/I) | Low | None |
+| 18 | Tx construction | Transaction-v1 only, snapshot `FeeSnapshot` validated against sealed message (`crates/arb-tx/src/lib.rs:219,282-357`) | Legacy `Transaction`, `sendAndConfirmTransaction` with retries; helpers even print "re-running does NOT resume — will repeat an already-landed action" guidance for multi-tx flows | Invent flow is explicitly non-idempotent multi-tx; unsuitable for atomic arb | Must not port | None |
 
-### B.3 DAMM v1 — Invent specifics
+## D. Critical findings (proven, with evidence)
 
-- `AmmImpl.create(...)` → `pool.updateState()` → `pool.getSwapQuote(mint, amountIn, slippage)`
-  → `pool.swap(user, mint, amountIn, minOut)` (`lib/damm_v1/trading.ts:34-63`), with
-  `as any` casts because the SDK pins its own web3.js copy.
-- Local: `dynamic-amm-quote::compute_quote` port with independent-Python differential tests
-  (`crates/arb-meteora-damm-v1/src/lib.rs:1405-1438`); explicitly rejects pools with
-  `PartnerInfo.fee_numerator != 0` (`:561`), Token-2022-owned mints (`:509`), and stable/depeg
-  pools whose math the pinned crate does not model (module docs `:26-32`). These rejections
-  are the correct fail-closed behaviour; Invent's wrapper would quote them through the SDK
-  (whose `updateState()` also mutates pool state from a fresh RPC read, unsuitable for a
-  snapshot-coherent atomic builder).
+### D1 — DLMM `split_fee` limit-order gating: upstream changed after both pins (P1-attribution / P3 economics)
 
-### B.4 DLMM Pro — Invent specifics (beta)
+- **Pinned (SOLANA-HFT & Invent-era):** `commons@1532e54/src/quote.rs` `split_fee` returns `(0,0)` when `total_amount_in==0 || trading_fee==0`, and always awards `LIMIT_ORDER_FEE_SHARE (5000 bps)` of the LO-attributed fee to the placer. TS 1.9.15 `ts-client/src/dlmm/helpers/fee.ts:131-145` is identical.
+- **Upstream HEAD (dlmm-sdk `da1ce97`, ts 2.0.1):** `split_fee(..., has_limit_order_out)` — zero-input case returns `(0, trading_fee)`; LO share is paid **only if a limit order actually filled** (`total_amount_out > mm_fill.out_amount`), otherwise the protocol takes the whole LO-attributed fee. TS HEAD `fee.ts:113-132` carries the same gate. `git diff --no-index` over `commons/src` pin→HEAD touches only 4 files (`quote.rs` +36/−12 effective, `constants.rs`, `extensions/bin.rs` generic `get_amount_in`, `extensions/dynamic_position.rs`); `constants.rs` also changes `SLOT_BUFFER 9000 → 18000` and adds an `ADMIN` const.
+- **Economic impact on SOLANA-HFT: none.** `amount_out` is computed from the fee-excluded amount before `split_fee` is called (pin `quote.rs:242-259`); `split_fee` only partitions `trading_fee` into `(user_fee, protocol_fee)`. SOLANA-HFT stores `fee = gross − protocol_fee` (`arb-meteora-dlmm/src/lib.rs:2831`) and the strategy fee ledger is explicitly reporting-only — "`net_profit_raw` … must never be subtracted from `net_profit_raw` again" (`crates/arb-strategy/src/lib.rs:570`), with net computed by `net_profit_waterfall` (`:911`). The DexFee + DexProtocolFee ledger sum equals the gross trading fee under both rules. The only changed cases are (a) zero-fill bins (protocol attribution `0 → trading_fee`) and (b) LO-attributed fee with no LO fill (attribution placer→protocol) — the latter is near-unreachable in exact-in MM fills because `mm_fee = ceil(trading_fee × mm_in/total_in)` leaves `total_lo_fee > 0` only when non-MM input was consumed.
+- **Disposition:** do not bump the workspace pin inside an audit diff. Recommend a separate, reviewed pin-bump task (§F) since `Cargo.toml:96` is a shared dependency (AGENTS rule 3) and the golden fixtures (`crates/arb-meteora-dlmm/tests/fixtures.rs`, 56 tests) must be revalidated. Invent (1.9.14) predates the fix as well, so Invent is **not** a source for this correction.
 
-- SDK `0.1.4`, program `dPro1D5wiqnGMH8vMDG23jh35btTHoWdyqXjqkqxe8n` mainnet **and** devnet,
-  access registry `regUFehW9oycnaV2auYyfqyYjKG1W1uLNT7rtUeemQr` (token badges) —
-  `skills/meteora/references/dlmm-pro.md`. Exact-in only; `quoteExactIn` throws
-  `LiquidityIsZero` / `InvalidActivationAccess`; swapper-relevant: the SDK knows the wallet.
-- Invent swap wrapper checks `quote.amountLeft.isZero()` (`lib/dlmm_pro/trading.ts:44`) and
-  derives `minimumOutputAmount` from `quote.transferFeeExcludedOutAmount × (10000−slippageBps)/10000`
-  (`:49-52`) — exactly the local full-consume gate (`crates/arb-meteora-dlmm-pro/src/lib.rs:3104-3107`)
-  and transfer-fee-excluded output (`:3116`).
-- Invent's DLMM Pro utils add simulation-based CU sizing (`lib/dlmm_pro/utils.ts:394,465-482`:
-  probe at 1.4M, limit = min(ceil(units×1.2), 1.4M)) and explicit "no builder adds compute
-  budget" warnings. Local executor already implements the same pattern generically
-  (`ComputeUnitLimitMode::Measured`, `crates/arb-executor/src/engine/cycle.rs:188-192`;
-  `crates/arb-executor/src/tx_budget.rs:276-347` clamp `[1, 1_400_000]` with headroom).
-- Beta limits (Invent skill): tickPrice precision bug ≤0.1.3 below tick ≈ −200k (fixed 0.1.4);
-  positions up to 45 ranges; limit orders up to 25 ticks/side; `OnlyY` fee collection needs
-  WSOL/USDC/token badge for Y; Token-2022 mints with extensions beyond transfer-fee/metadata
-  need a badge (`UnsupportedMint`). Local integer tick math
-  (`get_sqrt_price_from_tick_id`, `crates/arb-meteora-dlmm-pro/src/lib.rs:857-900`) has no
-  float/Decimal precision path to regress.
+### D2 — DAMM v2: Invent's SDK pin implements superseded 0.2.5 fee semantics
 
-### B.5 DBC — Invent specifics (no Rust counterpart)
+`damm-v2-sdk` CHANGELOG 1.6.0 (upstream clone): "Synced the IDL and program fixture to cp_amm 0.2.6 … Existing `BaseFeeMode.RateLimiter` pools charge `cliffFeeNumerator` as a flat base fee. Fee quotes for those pools no longer apply the rate-limiter fee increment," and `swap`/`swap2` no longer add the instructions sysvar. SOLANA-HFT already implements exactly this (`crates/arb-damm-v2/src/lib.rs:9-17` header, `SWAP_INSTRUCTION_ACCOUNTS=14` at `:81-84`). Invent pins cp-amm-sdk 1.5.1 (program 0.2.5, `studio/src/lib/damm_v2/trading.ts` uses legacy `swap`). **Difference ≠ bug in SOLANA-HFT; the regression risk is in the direction Invent → SOLANA-HFT.** No action.
 
-- Curve phases: partner config → creator virtual pool → trading along curve → graduation at
-  `migrationQuoteThreshold` → DAMM v2 (migrationOption 1; DAMM v1 only for pre-2.0 configs).
-- Swap: `swapQuote({virtualPool, config, swapBaseForQuote, amountIn, slippageBps, hasReferral,
-  currentPoint, eligibleForFirstSwapWithMinFee:false, ...getSwapQuoteTransferFees(...)})`
-  (`lib/dbc/trading.ts:229-239`); transfer-hook pools must use `swap2WithTransferHook`
-  (`:248`), plain `swap` rejects them. Migration to DAMM v2 needs two position-NFT keypairs
-  co-signing (`skills/.../dbc.md` "migrateToDammV2 returns {transaction, first..., second...}").
-- For SOLANA-HFT this is a *new venue* whose pools are pre-graduation bonding curves: price is
-  a deterministic curve of quoteReserve, liquidity is effectively the curve itself, and the
-  "second leg" for atomic arb would be the migrated DAMM v2 pool of the same pair (which
-  exists only after graduation, when the DBC pool is dead). No evidence was found in Invent
-  (no scanner, no profitability data) that DBC legs improve atomic arb; see §F (P3).
+### D3 — DLMM: SOLANA-HFT pin is newer than Invent's SDK
 
-### B.6 Scanner / ~100-pool coverage — local state (Invent: none)
+Pinned tree ts-client = 1.9.15 (`~/.cargo/git/checkouts/dlmm-sdk-*/1532e54/ts-client/package.json`), Invent = 1.9.14. The pin→HEAD delta relevant to quotes is D1 only (plus `SLOT_BUFFER`). No Invent-specific DLMM behaviour exists to port.
 
-Focus pairs are already catalogued and live-verified in
-`crates/arb-pool-filter/src/majors.rs`: WSOL `So111…112` (:38), USDC `EPjFW…` (:40),
-USDT `Es9vM…` (:42), WBTC `3NZ9J…` (:61), JUP `JUPyi…` (:73), ZEC `A7bdi…` (:106),
-ANT `ANTBT…` (:110), NVDAx `Xsc9q…` (:114), PUMP `pumpC…` (:118); pairs SOL/USDC, SOL/USDT,
-JUP/SOL, WBTC/SOL, ZEC/SOL, ANT/USDC, NVDAx/SOL, WSOL/PUMP at `:197-221` and asserted at
-`:510-530` ("verified live via on-chain MPL metadata"). Discovery is dynamic (DEX APIs +
-program-account scans, `majors.rs:3-11` module docs; `apps/bot/src/scanner/scan_multi/discovery.rs`
-batched `getMultipleAccounts` at 100/batch `:1337-1347`), with static/hot gates classifying
-tradable vs dead/incomplete (`crates/arb-pool-filter/src/static_gate.rs`, `hot_gate.rs`:
-zero-active-bin DLMM rejected, WS-dirty/silence breakers, Kamino liquidity cap). **No Invent
-logic conflicts or improves this lifecycle; none was ported (§F P2 = none).**
+### D4 — DLMM Pro 0.2.0: SOLANA-HFT already matches the two quote-affecting changes
 
----
+Upstream `dlmm-pro-sdk` CHANGELOG (0.2.0): (a) fifteen instructions gain a `pool_authority` account — `swap`'s 17-account list in HEAD IDL is pool, **pool_authority**, bitmap extension, reserve_x/y, … and SOLANA-HFT emits exactly that order with `pool_authority` readonly at index 1 (`crates/arb-meteora-dlmm-pro/src/lib.rs:3334`, layout test `:3776-3788`); (b) `quote_exact_in` returns `AmountIsZero` when the input transfer fee consumes the whole input — SOLANA-HFT rejects `excluded_input == 0` (`:3084-3088`). New 0.2.0 surface (`swap_partial_fill`, circuit breaker) is correctly absent: atomic exact-in arb must fail closed on partial fills, which SOLANA-HFT does (`:3104-3107`). Residual uncertainty: which program version is *deployed* on mainnet was not verified offline (§I) — if 0.1.x is deployed, both SOLANA-HFT and Invent target it correctly; if 0.2.0 is deployed, SOLANA-HFT's layout already matches. Either way no code change follows from Invent.
 
-## C. Code Comparison
+### D5 — DAMM v1: min-fee, activation, vault-supply semantics already match; stable/partner are fail-closed gaps
 
-### C.1 Per-protocol comparison table
+Upstream `state.rs` `calculate_fee` (minimum 1 token for non-zero trades rounding to 0) matches SOLANA-HFT `lib.rs:290-303` byte-for-byte in behaviour, with a dedicated test (`:1331-1339`). SOLANA-HFT rejects stable-curve (`:554-557`), partner-fee (`:559-562`), and Token-2022 mints by design (crate header `:25-37`). Invent's TS quotes those cases, but a reject is never a wrong quote. **P2 coverage item, not P0/P1.**
 
-| Component | SOLANA-HFT (Rust) | Meteora Invent (TS) | Difference | Risk if ported naïvely | Recommended action |
-|---|---|---|---|---|---|
-| DLMM decode/layout | `decode_lb_pair/decode_bin_array/decode_bitmap_extension` (`arb-meteora-dlmm/src/lib.rs:733,750,764`) via pinned `commons` rev `1532e540…` (`Cargo.toml:96`) | SDK `DLMM.create()` decodes via Anchor coder | Same upstream source; Rust adds owner/disc/layout checks | None — already same source | None |
-| DLMM PDA | Cached derivation (`pda.rs:1-80`, capacity 16,384, stats at `lib.rs:728`) | SDK `findProgramAddress` per call, no cache in Invent code | Rust faster on hot path | Porting TS pattern would regress perf | None (Rust superior) |
-| DLMM quote | `commons::quote_exact_in`, full-consume admission (`lib.rs:1350-1392,2627ff`), dynamic fee per-bin (`:2126,2332ff`) | `swapQuote(...,false,3)` (`trading.ts:54`) | Equivalent semantics; Rust exposes no partial-fill path | None | None |
-| DLMM swap ix | `build_swap_instruction` (`lib.rs:2868`), remaining accounts from quote keys, bin-array cap enforced (`:902-905,2911`) | SDK `swap({binArraysPubkey})` legacy Tx | Rust ix is TxV1/atomic-ready; Invent Tx is standalone 1232 B | Legacy Tx cannot join flash bundle | None |
-| DLMM fees | Base+volatility from `LbPair` state, Token-2022 transfer-fee gross-up (`:1520-1548,2780-2850`) | SDK `quote.fee/protocolFee` | Same formulas (same commons lineage) | None | None |
-| DAMM v2 decode | Snapshot decode + vault-PDA validation (`arb-damm-v2/src/lib.rs:146,195-230`) | `fetchPoolState` (Anchor) | Rust validates PDA↔state binding; TS trusts fetched account | Skipping PDA check risks wrong-vault pool | None |
-| DAMM v2 quote/fees | Local cp-amm port: base/scheduler/dynamic fees with pre/post-swap reference cycle (`fees.rs:72-131,246-263`), ceiling scaling (`:640-655` test) | `cpAmm.getQuote` needs caller-supplied `currentTime/currentSlot` + TokenInfo | Rust derives point from snapshot clock (`lib.rs:242-249`); Invent trusts caller RPC reads | Wrong clock ⇒ wrong dynamic fee | None |
-| DAMM v2 swap ix | `swap2` disc+data 25 B (`lib.rs:58-64,1255-1258`), provenance-drift hard error (`:1219-1221`) | `cpAmm.swap` legacy (not `swap2`) | Rust uses newer ix + drift guard | Legacy swap lacks ExactOut/PartialFill modes | None |
-| DAMM v1 quote | `dynamic-amm-quote` port + Python differential (`lib.rs:1405ff`); rejects partner-fee/Token-2022/stable (`:509,561`) | SDK `getSwapQuote` after `updateState()` mutation | Rust stricter & snapshot-coherent | Quoting partner-fee pools understates fees | None (keep rejections) |
-| DLMM Pro decode | `decode_pool/decode_tick_array/decode_bitmap_extension` (`arb-meteora-dlmm-pro/src/lib.rs:337,509,563`), extension tails | SDK 0.1.4 Anchor decode | Same layouts; Rust rejects unknown activation modes (`:2600-2604`) | — | None |
-| DLMM Pro quote | Integer tick walk, `amount_left!=0` reject (`:3104`), transfer-fee-excluded out (`:3116`) | `quoteExactIn` + `amountLeft` check (`trading.ts:38-49`) | Equivalent; Rust no Decimal/float tick path | TS ≤0.1.3 tickPrice precision loss | None |
-| DLMM Pro activation | Conservative not-whitelisted reject (`:2619-2634`) | SDK checks actual `swapper` (`InvalidActivationAccess`) | Rust misses whitelisted-swapper opportunities; safe default | Allowing without wallet-aware API = unsafe | P2 future: wallet-aware quote (ADR) |
-| DLMM Pro swap ix | `build_swap_instruction` (`:3285`), memo account pinned in tests (`:3787`) | SDK `pool.swap` legacy Tx, builders add no CU budget (skill gotcha) | Rust ix atomic-ready; CU handled by executor | Legacy Tx + default 200k CU fails wide swaps | None |
-| DBC (all) | — | SDK curve quote/swap/migrate (`trading.ts:182ff`) | Entire venue missing in Rust | Curve/migration/hook complexity; pre-graduation only | P3 new adapter (§F) |
-| Tx construction | TxV1 ≤4096 B, Jito v1-only dispatch (`arb-executor/src/lib.rs:311-324`), Measured CU sizing (`tx_budget.rs`) | Legacy/v0 1232 B, `sendAndConfirmTransaction`, CU price only in most wrappers | Invent cannot compose Kamino flash→swap→repay | Single-swap ≠ atomic-ready | None |
-| Errors | Typed `ArbError` (Decode/Protocol/Risk), fail-closed | `throw new Error(string)` | Rust classifies for funnel/retry policy | String errors lose retry semantics | None |
+### D6 — DBC: absent venue + a hard-coded assumption in Invent's wrapper
 
-### C.2 Quote-engine assessment (perf without accuracy loss)
+No DBC code exists in SOLANA-HFT. Invent's wrapper hard-codes `eligibleForFirstSwapWithMinFee: false` and derives `currentPoint` from `activationType` (slot vs timestamp) — both would need state-derived handling in a real port, plus curve modes 0–5, dynamic fees, transfer-fee inclusion/exclusion, hook variant (`swap2WithTransferHook`), and migration thresholds. This is a new-crate project (§F), unjustifiable as an audit-diff edit without differential vectors.
 
-- **Reusable decoded state:** Rust quotes from `SnapshotView` (one coherent slot view);
-  Invent re-fetches pool + mints + epoch + slot/block-time per action (e.g.
-  `lib/damm_v2/trading.ts:44-80` — five sequential RPC calls before quoting). Rust is
-  structurally faster and slot-coherent; no Invent technique improves it.
-- **Traversal:** DLMM bin walk and DLMM Pro tick walk are bounded by configured caps
-  (DLMM `max_bin_arrays`, DLMM Pro tick-array cap at `new()` `:2823`) with exhausted-supply
-  rejection — stricter than Invent's SDK-default fetch counts.
-- **Closed-form sizing:** local analytical solver (`arb-strategy/src/analytical.rs`,
-  Möbius segment composition) operates on exact integer quotes; Invent has no sizing at all
-  (fixed human `amountIn` from config). Nothing to port.
-- **Benchmarks:** no before/after measurement is claimed (§E). Invent was not installed/run
-  (no `node_modules`; installing a launchpad monorepo to benchmark a CLI wrapper would not
-  measure a Rust hot path). Local targeted tests complete in milliseconds (§H).
+### D7 — Invent helper hazards (why "port the wrappers" was rejected wholesale)
 
-### C.3 Atomic-arbitrage compatibility
+- `modifyComputeUnitPriceIx` (`studio/src/helpers/transaction.ts`): for `VersionedTransaction`s it only rewrites an *existing* ComputeBudget price ix and returns `false` otherwise; every trading wrapper ignores the return value. Legacy `Transaction`s get an ix appended unconditionally. Neither behaviour fits SOLANA-HFT's v1 message-config priority-fee model (`crates/arb-tx/src/lib.rs:511-514`).
+- `getAmountInLamports` accepts JS `number` (float) human units — violates AGENTS rule 8 if copied into any execution path; SOLANA-HFT is integer-raw-only.
+- All swap wrappers `sendAndConfirmTransaction` with retries after simulation; the multi-tx helper text itself warns re-runs repeat landed actions. Atomic arb requires the opposite (single sealed tx, no blind retry).
 
-Verified in local executor (not Invent): Kamino flash source → adapter swap instructions →
-repay, composed as one TxV1 with final-asset SOL/WSOL accounting
-(`crates/arb-executor/src/engine.rs:114-158` flash/tip wiring, `:231-250` repayment/tip
-fields; `engine/cycle.rs:86,168,188-192,266-269` CU-budget + simulation gate;
-`engine/multihop.rs:365,516,735,812` multi-hop composition; `arb-executor/src/lib.rs:311-324`
-v1-only Jito routing, 4096 B cap). Invent composes nothing: each action is one legacy
-transaction, and its most advanced helper (`sendOrderedInstructions`,
-`helpers/transaction.ts:337`) documents that splitting "gives up atomicity". **Invent swap
-support therefore does not imply atomic readiness, and no Invent tx-construction code was
-ported.**
+### D8 — Local repo blocker (pre-existing)
 
-### C.4 Fee accuracy
+`.git/config` zero-filled (Step 0). Impact: no `git status`/diff evidence and no commit possible from this workspace until a human repairs it. This audit did not modify `.git` in any way. Recommended human fix: restore a valid `[core]` config (e.g. from a fresh clone's config shape) **before** anyone relies on git in this checkout; do not run `git clean -fdx`/reset blindly given the dirty tree.
 
-Local: protocol fees come from decoded pool state (DLMM dynamic fee at `lib.rs:2126`;
-DAMM v2 scheduler/dynamic at `fees.rs:235,246-263`); Token-2022 transfer fees applied
-gross/net (`arb-meteora-dlmm/src/lib.rs:2780-2850`; DLMM Pro `:2779,3083,3116`); Kamino flash
-fee from reserve SF60 → ppm ceiling conversion (`arb-pool-filter/src/types.rs:423-425`,
-`arb-strategy/src/evaluation.rs:63-104` live fraction, `analytical.rs:640-673` incl. minimum
-fee); priority fee from network percentiles and Jito tip from tip-floor/landing policy
-(`arb-executor` `landing.rs`, `tip_floor`). One synchronized snapshot feeds sizing and
-execution (quote provenance digests rechecked at build, §C.1). Invent has no fee ledger:
-SDK `totalFee` aggregates are logged, CU price is a config literal, and there is no
-flash/priority/tip accounting. **No hardcoded Invent fee value was ported; none exists to port.**
+## E. Performance opportunities (quote engine)
 
----
+**No performance claim is made** — nothing below was benchmarked as before/after, per the task rule.
 
-## D. Critical Findings
+Code-evidence only:
 
-### D.1 Proven bugs in SOLANA-HFT Meteora adapters? — None found
+1. **DLMM prefix re-quoting.** After the authoritative quote succeeds, `quote_exact_in` calls `commons_traversed_bin_arrays` (`crates/arb-meteora-dlmm/src/lib.rs:2720-2733`), which re-quotes with prefix subsets `1..=K` (each rebuilding a `HashMap` subset) to find the shortest fully-consuming prefix for `traversed_aux_accounts` (`:1355-1400`). Default `K` (bin-array take count) is 4 (`mainnet_with_bin_array_cap(…, 4)`, `:700-720` region), configurable up to the risk cap. Worst case ≈ 1 + K commons walks per adapter quote; typical small fills exit at prefix 1 (≈2 walks). A binary search was considered and **rejected on analysis**: the common case (needed = 1) would probe prefix 2 first (2 walks, larger subsets) — worse than the current linear-from-1. Deferring the search to `build_swap_instruction` would change `traversed_aux_accounts` semantics that fixtures assert (`tests/fixtures.rs:486,968,1134,1176,1250,2402-2410`) and that build-time digest parity relies on (`lib.rs:2894-2910`) — a shared-interface decision (AGENTS rule 3), classified **P2** with a measurement plan in §F.
+2. **Invent is not a perf reference.** Its DLMM/DLMM-Pro wrappers perform RPC fetches per quote (`getBinArrayForSwap`, `fetchPoolState`, mint fetches, epoch/slot/block-time fetches in `damm_v2/trading.ts`); SOLANA-HFT quotes from a pre-hydrated `SnapshotView` with a bounded PDA cache (`src/pda.rs`). There is no TS-side optimisation to import.
+3. **Hot-path hygiene verified by grep:** no `f32`/`f64` in the four Meteora crates' production code (hits are inside `#[cfg(test)]` helpers in `arb-damm-v2`); `unwrap`/`expect` hits in production files are all inside test modules (line ranges >3000 in `arb-meteora-dlmm`, >3400 in dlmm-pro, etc.). Checked arithmetic is the norm (`checked_*`, `ArbError::Protocol` on overflow).
 
-No P0/P1 defect was proven. Specifically re-checked against Invent/SDK behaviour:
+## F. Rust porting plan (priority / cost / risk) — recommendations only
 
-1. **Partial-fill admission (DLMM):** Invent passes `isPartialFill=false`
-   (`lib/dlmm/trading.ts:54`); Rust treats commons `Ok` as full-fill and documents why
-   (`lib.rs:1389-1392`). Aligned.
-2. **DLMM Pro unconsumed input:** Invent throws on `amountLeft != 0`
-   (`lib/dlmm_pro/trading.ts:44`); Rust rejects identically (`:3104-3107`). Aligned.
-3. **DAMM v2 activation point:** Invent relies on SDK `getQuote` clock params; Rust rejects
-   pre-activation pools (`arb-damm-v2/src/lib.rs:176-180`). Rust stricter, correct.
-4. **Tick-price precision:** Invent SDK ≤0.1.3 lost precision below tick −200k (its own skill
-   doc). Rust uses integer sqrt-price tables/log inversion (`:857-900`) — not affected.
-5. **CU budget absence in SDK builders:** flagged by Invent's own DLMM Pro skill; local
-   executor sizes CU by simulation in Measured mode (§C.2). Not a Rust bug.
-
-### D.2 Known divergences (deliberate, fail-closed — not bugs)
-
-| # | Divergence | Evidence | Disposition |
-|---|---|---|---|
-| 1 | DLMM Pro ActivationAccess pools always rejected at quote (swapper treated as not-whitelisted) | `arb-meteora-dlmm-pro/src/lib.rs:2627-2628` comment "conservative = not whitelisted" | Correct under AGENTS.md rule 10. P2 opportunity: wallet-aware activation check needs interface change + ADR (§F) |
-| 2 | DAMM v1 partner-fee pools rejected (pinned quote crate lacks partner-fee bucket) | `arb-meteora-damm-v1/src/lib.rs:561` | Correct fail-closed; quoting would understate fees |
-| 3 | DAMM v1 Token-2022 mints rejected; DAMM v2 Token-2022 WSOL rejected | `arb-meteora-damm-v1/src/lib.rs:509`; `arb-damm-v2/src/lib.rs:266` | Correct; unsupported extensions ⇒ reject |
-| 4 | DLMM unsupported `collect_fee_mode` rejected rather than assumed | `arb-meteora-dlmm/src/lib.rs:506-512` (+ test `:3100`) | Correct |
-
-### D.3 Risks in Invent itself (why auto-porting would be harmful)
-
-1. **Human-unit float conversion:** `getAmountInLamports(number|string)` multiplies
-   `Decimal(amount)` by `10**decimals` (`helpers/common.ts:18-22`) — a JS `number` input like
-   `0.1` (seen in `dlmm_config.jsonc:134`) carries binary-float error before conversion.
-2. **No slot coherence:** pool state, mint info, epoch, slot, and block-time are fetched in
-   separate RPC calls (`lib/damm_v2/trading.ts:44-80`); quotes can mix slots. Rust snapshot
-   views exist precisely to prevent this.
-3. **Blind resend semantics:** `sendAndConfirmTransaction(..., maxRetries: 3)` on value-moving
-   swaps (`lib/dlmm/trading.ts:77-84` etc.) with no idempotency key; local executor implements
-   no-blind-retry signed-tx journaling instead.
-4. **Legacy-only envelopes:** 1,232-byte legacy/v0 transactions cannot carry
-   flash→multi-swap→repay atomic routes; `sendOrderedInstructions` splits sequences across
-   transactions and states atomicity is given up (`helpers/transaction.ts:337` docblock).
-5. **Beta DLMM Pro SDK:** 0.1.4 is explicitly beta (skill header); several builders throw on
-   unsupported mint extensions/badges — adopting Invent's wrapper would import that surface
-   without the Rust adapter's typed rejections.
-
-### D.4 Hardcoding review
-
-Invent: program IDs in `utils/constants.ts` include a **localhost** DLMM program
-(`LbVRzDTvBDEcrthxfZ4RL6yiq3uZw8bS6MwtdY6UhFQ`) alongside mainnet — correct for its test
-validator, dangerous if copied into a mainnet adapter (local pins are mainnet-only in
-`arb-config/src/lib.rs:110-136` with byte-form duplicates + pin tests). Config examples embed
-fee/CU literals (§A.3). No secrets were found in Invent files inspected for this audit; its
-`.env.example` pattern was not copied anywhere. Local focus-pair mints in `majors.rs` are
-catalogue constants with live-verification provenance (§B.6), used for discovery only —
-quotes always read live mint state.
-
----
-
-## E. Performance Opportunities
-
-No code was changed, so there are no before/after measurements to claim — and none are
-invented here.
-
-| Opportunity examined | Invent behaviour | Local state | Verdict |
-|---|---|---|---|
-| PDA caching | None (SDK derives per call) | Cache 16,384 entries, stats exposed (`pda.rs`) | Already done |
-| Re-decode avoidance | Re-fetch + re-decode per action | Decoded `SnapshotView` reused across quote workers | Already done |
-| CU sizing by simulation | Present only in DLMM Pro utils + zap helper (`utils.ts:465-482`, `transaction.ts:264-299`) | Present generically (Measured mode, `tx_budget.rs`) | Already done |
-| Bin/tick traversal limits | SDK defaults (4 arrays + 3 extra) | Configurable caps with exhaustion rejection | Already done |
-| Exact-in/out | DAMM v2 `swap2` ExactOut available in SDK; Invent wrapper uses legacy exact-in `swap` | Exact-in admission everywhere (arb needs exact-in sizing); ExactOut not required by executor | No action |
-
-Invent's per-action RPC fan-out (§C.2) is strictly slower than the local snapshot path;
-the only "perf" lesson is negative: do not adopt it.
-
----
-
-## F. Rust Porting Plan
-
-| Priority | Item | Source in Invent | Effort / risk | Decision |
+| Item | Priority | Cost | Risk | Notes / next step |
 |---|---|---|---|---|
-| — | DLMM / DAMM v2 / DAMM v1 / DLMM Pro quote+swap | SDK wrappers | — | **Already ported** from same upstream sources; reuse current Rust. No port. |
-| **P3** | DBC adapter (curve quote/swap, config decode, transfer-hook variant, migration-state read) | `@meteora-ag/dynamic-bonding-curve-sdk` via `lib/dbc/trading.ts` | **Large**: new crate, curve math port (no official Rust SDK known), fee scheduler + dynamic fee, hook extra accounts, graduation detection; pools are pre-migration launchpad curves | Deferred. Revisit only with evidence of profitable DBC↔DAMM-base atomic routes and an ADR. Never auto-ported here |
-| **P2** (future, ADR-gated) | DLMM Pro ActivationAccess: allow quote when the *executing wallet* is whitelisted | SDK `quoteExactIn({swapper})` / `InvalidActivationAccess` | Medium: `DexAdapter` quote API has no signer parameter; touches shared interface ⇒ Architecture Owner ADR per `AGENTS.md` rule 3 | Not implemented (interface change, evidence = opportunity loss only, no bug) |
-| P2 | Scanner changes from Invent | — | — | **None available**: Invent has no discovery/classification/monitoring logic to port (§B.6) |
-| P3 (never) | Studio actions, scaffolds, vault/presale/lock/farming/zap, launchpad UI | `studio/`, `scaffolds/` | — | Out of scope by instruction; not trading-adapter logic |
+| DBC adapter (new crate `arb-meteora-dbc`) | P2 (coverage) | **Large**: Pool+Config layouts, curve modes 0–5, dynamic/first-swap fees, Token-2022 transfer fees + hook `swap2` variant, activation slot/timestamp, exact-in quote + swap ix, discovery classification | Medium: no pinned Rust reference exists (TS SDK 2.0.0 only); needs LiteSVM/BPF differential vectors (Invent ships `dynamic_bonding_curve.so` for local validator — usable as a vector source) and a decision on `eligibleForFirstSwapWithMinFee` derivation from pool state (Invent hard-codes `false`) | Gate: human-approved venue-expansion task with its own ADR; do not bolt onto existing crates. Suggested first milestone: decode + exact-in quote + differential tests vs TS SDK on recorded snapshots, ix building second. |
+| `commons` pin bump 1532e54 → upstream HEAD (DLMM `split_fee` LO gating, `SLOT_BUFFER`, generic `get_amount_in`) | P3 (attribution only) | Small–medium: one workspace line (`Cargo.toml:96`) + KB index refresh (`SDK_SOURCE_INDEX.md`, `REPO_CODE_INDEX.md`, `SOURCE_REGISTRY.md`) + full DLMM fixture revalidation | Low–medium: upstream commons/src delta is 4 files, but ts-client 2.0.1 is a major TS release (check for IDL/account changes before bumping; Rust commons IDL may pin a newer program) | Separate reviewed PR; re-run `cargo test -p arb-meteora-dlmm` + live/same-slot vectors. No economic urgency. |
+| DAMM v1 stable-curve quoting | P2 (coverage) | Medium: port `stable_swap` + depeg (marinade/solido/spl-stake) math from pinned quote crate, extra accounts for LST pools | Medium: depeg pools need additional account/state inputs; wrong-math risk is exactly why it was deferred | Only with differential vectors per curve subtype; keep CP-only until then. |
+| DAMM v1 partner-fee modelling | P2 (coverage) | Small–medium if on-chain treatment is confirmed | Medium: pinned quote crate doesn't model it; on-chain processor not public — needs simulation/LiteSVM parity evidence first | Keep fail-closed reject until parity is proven. |
+| DLMM traversed-prefix deferral / quote-path cost | P2 (throughput) | Medium: interface change (`traversed_aux_accounts` semantics) + fixture updates | Medium: build-time account selection must remain the *shortest* prefix (tx size); digest parity must be preserved | Requires Architecture Owner approval (shared `ProtocolQuote` field). Measure first: add a timing harness over `tests/fixtures.rs` quote loop in release mode (note workspace release = LTO fat, slow to build) before optimising. |
+| DLMM Pro `swap_partial_fill` / circuit breaker (program 0.2.0 additions) | P3 (do not port for arb) | — | — | Partial fills are correctly rejected for atomic exact-in; circuit-breaker state, if ever needed, is a decode-only read. Revisit only if execution strategy changes. |
+| Scanner discovery from Invent | — (nothing to port) | — | — | Invent has no discovery. SOLANA-HFT already: Data-API fetchers per venue with shared 10 rps bucket (`universe.rs:737-804,1018`), all-program classification (`:955-995`), TVL ≥ $50k / 24h-volume ≥ $5k default floors, env-tunable (`:1443-1510`, `SCAN_MIN_POOL_TVL_USD`), mint allowlist env (`arb-config/src/env.rs:920`), scheduler/lifecycle/quote-worker separation under `scan_multi/run/`. Live per-pair existence for SOL/USDC, SOL/USDT, JUP/SOL, WBTC/SOL, ZEC/SOL, ANT/USDC, NVDAx/SOL, WSOL/PUMP was **not** queried this pass (offline constraint; see §H not-run) — run the bot's existing discovery in shadow mode to answer that, not Invent. |
+| Atomic composition from Invent | — (reject) | — | — | Invent single-swap legacy txs ≠ atomic-ready. SOLANA-HFT composition already enforces: Transaction-v1 only, no ALT/CB ixs, ≤64 inline keys, ≤4096 B wire, explicit CU limit ≤ 1.4M, explicit loaded-accounts-data limit, duplicate-address rejection (`crates/arb-tx/src/lib.rs:11-23,59-76,327-357`). Meteora swap ixs from all four adapters are plain `Instruction`s with adapter-appended remaining accounts, composable between Kamino flash borrow/repay ixs; shared-writable conflicts surface at seal-time duplicate rejection. |
 
-No new dependencies, no public-interface changes, no live-trading behaviour changes.
+## Fee review (Step 6 summary)
 
----
-
-## G. Implementation
-
-**No production code was implemented.** Rationale (per task rule: "If evidence weak,
-implement nothing and say so — report-only is acceptable"):
-
-- Every Meteora trading path in Invent is a wrapper over an official TS SDK whose Rust
-  counterpart already exists in SOLANA-HFT (pinned `commons` `1532e540…` for DLMM,
-  cp-amm port for DAMM v2, `dynamic-amm-quote` for DAMM v1, commons port for DLMM Pro),
-  with equal-or-stricter semantics proven in §C–D.
-- The only genuine gaps (DBC venue, wallet-aware DLMM Pro activation) are **P3/P2 feature
-  work**, not P0/P1 bugfixes; P3 is never automatic and P2 here requires a shared-interface
-  ADR. Implementing either inside this audit would violate the smallest-complete-change rule.
-- The working tree was already heavily dirty in exactly the relevant files
-  (`git diff --stat` at audit start: 17 files, +3,727/−193 across scanner/executor/Meteora
-  adapters). Adding speculative changes on top would risk destroying/conflicting with that
-  uncommitted work. The sole file added by this audit is this report.
-
-Changed files (this audit): **only** `docs/reports/METEORA-INVENT-DEEP-AUDIT.md` (new).
-
----
-
-## H. Testing Evidence
-
-All tests offline (no RPC, no devnet, no mainnet transaction). Commands run 2026-12-30 on the
-pre-existing dirty tree (branch `audit/main-engineering-hardening`, HEAD
-`31d22406d91c062d6d819336e6aba2a28d752505`):
-
-| Check | Command | Result |
+| Component | Source of truth in SOLANA-HFT | Invent comparison |
 |---|---|---|
-| Format | `cargo fmt --all -- --check` | **PASS** (exit 0, no diffs) |
-| Targeted Meteora + pool-filter | `cargo test -p arb-meteora-dlmm -p arb-damm-v2 -p arb-meteora-damm-v1 -p arb-meteora-dlmm-pro -p arb-pool-filter` | **PASS — 233 passed, 0 failed** (DLMM 18+56+1+1, DAMM v2 53+14+9, DAMM v1 9+3 differential, DLMM Pro 14+4 differential, pool-filter 51) |
-| Workspace | `cargo test --workspace` | **PASS — 1,507 passed, 0 failed, 2 ignored** |
-| Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | **PASS** (exit 0; compiler emitted only incremental-cache lock notes from a concurrent process using `target\debug\incremental`, no warnings) |
+| DLMM trading fee (base+volatility) | `commons` from `LbPair` state at snapshot clock; fee-on-input/output per collect mode | SDK-internal, same formulas at its pin |
+| DLMM protocol share | commons `protocol_fee`; stored separately from non-protocol `fee` | Same fields; attribution rule differs post-pin (§D1, reporting only) |
+| Token-2022 transfer fees | Mint bytes at snapshot epoch (`calculate_transfer_fee_excluded/included_amount`, `arb-meteora-dlmm/src/lib.rs:2786-2793`); DAMM v2 same pattern; DAMM v1 rejects Token-2022 outright | SDK `unpackMint` + epoch fetch per quote (RPC) |
+| DAMM v2 trading/dynamic fees | Pool config state (schedulers/cliff/compounding/dynamic) in `fees.rs`; 0.2.6 RateLimiter-flat rule | 1.5.1 SDK: 0.2.5 rate-limiter increment (§D2) |
+| DAMM v1 fees | `PoolFees::calculate_fee` floor + 1-unit minimum, protocol split, locked-profit vault pricing | Identical rule in TS 2.0.0 |
+| DLMM-Pro fees | Fee config in pool state; host/MM/LO shares; input transfer-fee exclusion with zero-reject | SDK quote returns transfer-fee-excluded out; min-out derived from it in wrapper |
+| Kamino flash fee | Live reserve `flash_loan_fee_sf`, `max(live, configured floor)`, sentinel `u64::MAX` reject, round-half-away (`crates/arb-kamino-klend/src/lib.rs:108-113,178-213`) | n/a (no flash loans in Invent) |
+| Network base fee | Computed exactly from sealed v1 message (`arb-tx/src/lib.rs:199-219`) and snapshot validated against seal (`:219,282+`) | n/a |
+| Priority fee | Total lamports in v1 message config (`V1Budget`, `arb-tx/src/lib.rs:511-514`); percentile + caps from env (`arb-config/src/env.rs:1047-1054`, `MAX_PRIORITY_FEE_LAMPORTS:924`) | Invent patches a CU-price ix from config; silently no-ops on VT without one (§D7) |
+| Jito tip | Tip accounts refreshed on interval; min/cap from env (`env.rs:88-91,768-778,929-932`); treated as conditional execution cost in waterfall | n/a |
+| ATA creation | **Not** a per-trade ledger component (ledger components enumerated at `arb-strategy/src/lib.rs:985-1020`); existing-ATA accounts are used as-is by swap builders | Invent launch flows use `getOrCreateAssociatedTokenAccount` at setup time only |
 
-Existing differential/offline evidence relied upon (not re-run beyond the suites above):
-DLMM SDK historical vectors + live-slot vector (`arb-meteora-dlmm/tests/sdk_historical_vector.rs`,
-`live_slot_vector.rs`), DAMM v1 independent-Python differential
-(`arb-meteora-damm-v1/tests/differential.rs`, `lib.rs:1405ff`), DLMM Pro differential
-(`arb-meteora-dlmm-pro/tests/differential.rs`), DAMM v2 mainnet-pool fixture
-(`arb-damm-v2/tests/fixtures.rs`).
+No hard-coded fee rate was found in the four Meteora adapters' quote paths: every rate is decoded from pool/mint/reserve state or config caps with documented defaults. Documented constants reviewed: Data-API bucket 10 rps (`universe.rs:1018`, sourced from the API's published limit in the adjacent comment), TVL/volume floors (`:1452-1453`, env-overridable), DAMM v2 default depth step 25 bps (`arb-damm-v2/src/lib.rs:142`, constructor-arg), DLMM default bin-array take 4 (`arb-meteora-dlmm/src/lib.rs:700-720`). No secrets were read or printed; `.env` was not opened (config key *names* only, via code grep).
 
-**Not run / not verified (stated plainly):**
+## G. Implementation — changes actually made
 
-- Invent TS code was **not installed or executed** (no `pnpm install`; creating
-  `node_modules` for a launchpad monorepo was unnecessary to prove the wrappers delegate to
-  SDKs, and its test-validator flows require keys/funding). No TS-vs-Rust differential run
-  was performed; comparisons are source-level against the same upstream SDKs/programs.
-- No allocation/throughput benchmarks were run (no code changed; §E).
-- No devnet/mainnet RPC reads were made for this audit; focus-pair mint provenance is the
-  in-repo live-verification record in `majors.rs:510-520`, not a fresh check.
-- DLMM knowledge-base topic pages `01`–`08` were **not** re-read line-by-line: no DLMM code
-  was edited, and the KB `README.md` + pinned-rev check (rule for editing) were satisfied.
-  This is a disclosure, not a claim of full KB review.
+**None to code.** Changed/created files in SOLANA-HFT: **only this report** (`docs/reports/METEORA-INVENT-DEEP-AUDIT.md`, new file). No adapter, scanner, strategy, executor, config, KB, or lockfile edits. Rationale, per candidate item:
 
----
+- No P0 (funds-loss / wrong-quote / wrong-ix) defect was proven in any existing adapter — every candidate difference resolved to "SOLANA-HFT already matches or is newer" (§D2–D5) or "attribution-only, amount-out unchanged" (§D1).
+- DBC and DAMM-v1-stable are coverage gaps that fail closed; building them inside an audit diff without pinned references/differential vectors on hand would be exactly the unproven port the guardrails forbid → §F plan instead.
+- The DLMM prefix re-quote is bounded (default K=4) and the obvious optimisation (binary search) is worse in the common case (§E) → measurement-first P2, not a drive-by edit.
+- DLMM pin bump (§D1) is a shared-dependency change requiring its own review + fixture revalidation → recommended task, not an audit edit.
 
-## I. Remaining Work
+KB/index files (`docs/knowledge/protocols/meteora-dlmm/`) intentionally **not** updated: this audit verified no new *on-chain* behaviour beyond what the KB already states for the pinned rev; the upstream `split_fee` change belongs to the future pin-bump task, which must update `SDK_SOURCE_INDEX.md`/`REPO_CODE_INDEX.md`/`SOURCE_REGISTRY.md` together. (Per the meteora-dlmm rule: log unresolved on-chain parity — the DLMM-Pro deployed-version question is recorded in §I rather than as a KB edit, since nothing was verified on-chain.)
 
-1. **DBC adapter (P3, ADR first):** scope curve-math source (official Rust SDK existence must
-   be re-verified before any port), config/pool layouts, transfer-hook `swap2` account
-   order, graduation→DAMM-v2 successor detection, and measured evidence that DBC legs
-   (`dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN`) appear in profitable atomic routes before
-   writing code. Invent's `lib/dbc/trading.ts` + skill ref are the starting checklist, not a
-   port source to transliterate.
-2. **DLMM Pro wallet-aware activation (P2, ADR-gated):** design a signer-aware guard at the
-   executor/build layer (keep quote fail-closed by default) so whitelisted-swapper pools are
-   not permanently excluded. Requires shared-interface approval (`AGENTS.md` rule 3).
-3. **Differential TS↔Rust vectors (optional assurance):** if deeper parity proof is wanted,
-   run `@meteora-ag/dlmm@1.9.14` / `cp-amm-sdk@1.5.1` / `dlmm-pro-sdk@0.1.4` quote functions
-   offline against the existing Rust fixtures (same pool snapshots, fixed clock/slot) and
-   diff `amount_out`/fees. Expected diffs: none for exact-in full-consume cases; classify
-   any DAMM v2 legacy-`swap` vs `swap2` rounding separately.
-4. **Scanner pool-count goal (~100 qualified pools):** progress belongs to the existing
-   `arb-pool-filter`/`scan_multi` lifecycle (discovery inventory quality, venue coverage),
-   not to Invent. No Invent-derived change applies.
-5. **DLMM Pro beta tracking:** re-check `@meteora-ag/dlmm-pro-sdk` changelogs (post-0.1.4)
-   before relying on new SDK behaviours; Rust adapter follows the program/commons, not the
-   TS beta wrapper.
+## H. Testing evidence (exact commands and observed results)
 
-### Git disclosure
+All commands run offline in `C:\Users\azoozz\Projects\SOLANA-HFT` on 2026-12-30. No mainnet transaction was sent; no live-trading config was changed; no keys were used.
 
-- SOLANA-HFT before: branch `audit/main-engineering-hardening`, HEAD
-  `31d22406d91c062d6d819336e6aba2a28d752505`, 30 modified + 12 untracked paths (full list in
-  §H / audit transcript; snapshot saved to `%TEMP%\hft-before.txt`).
-- SOLANA-HFT after: identical pre-existing dirty set **plus only**
-  `docs/reports/METEORA-INVENT-DEEP-AUDIT.md` (untracked). No pre-existing change was lost,
-  reverted, or reformatted (`cargo fmt --check` clean throughout).
-- Invent clone: `%TEMP%\meteora-invent-audit` (outside the repo, shallow `--depth 50`),
-  remote `https://github.com/mohamedazooz/meteora-invent.git`, branch `main`, HEAD
-  `bdc994c3f9e91253a419fd27e6d9f95d77aaba7c` ("Merge pull request #88 … dlmm-pro-studio").
-  No clone artifacts exist inside SOLANA-HFT.
-- **No commit, no push, no mainnet/live transaction, no live-trading config change.**
+| Command | Result |
+|---|---|
+| `cargo test -p arb-meteora-dlmm -p arb-meteora-dlmm-pro -p arb-meteora-damm-v1 -p arb-damm-v2` | **PASS, exit 0.** Suites: damm-v2 unit 53, fixtures 14, marginal_rate 9; damm-v1 unit 9, differential 3; dlmm unit 18, fixtures 56, live_slot_vector 1, sdk_historical_vector 1; dlmm-pro unit 14, differential 4 — **182 tests, 0 failed**. First (cold) run 95 s; warm re-run 26 s. |
+| `cargo test --workspace` | **PASS, exit 0** (77.5 s warm). 0 failed suites; summed per-suite passes = **1507** (regex sum over `test result: ok. N passed` lines; includes 1 pre-existing ignored test). |
+| `cargo clippy -p arb-meteora-dlmm -p arb-meteora-dlmm-pro -p arb-meteora-damm-v1 -p arb-damm-v2 --all-targets -- -D warnings` | **PASS, exit 0** (28.8 s). |
+| `cargo fmt -p arb-meteora-dlmm -p arb-meteora-dlmm-pro -p arb-meteora-damm-v1 -p arb-damm-v2 -- --check` | **PASS, exit 0** (no diffs). |
+| `cargo fmt --all -- --check` | **PASS, exit 0** (no diffs printed) — user's dirty files were not reformatted by this audit (check-only mode; and nothing needed reformatting). |
+| Invent repo tests | **None exist to run** (no test files in clone). Its BPF artifacts were not executed (no local validator started). |
+| Upstream differential execution (TS vs Rust quotes on live snapshots) | **NOT RUN.** Evidence for §D is source/changelog-level (pin↔HEAD diffs, IDL comparison, existing Rust fixture/differential suites passing). Running TS SDKs would require `pnpm install` of Invent + RPC access; network was also observed flaky (one GitHub fetch failed, later retry succeeded). |
+| Live discovery for focus pairs (SOL/USDC, SOL/USDT, JUP/SOL, WBTC/SOL, ZEC/SOL, ANT/USDC, NVDAx/SOL, WSOL/PUMP) | **NOT RUN / BLOCKED by offline constraint.** Code-level answer: discovery is universe-wide (no hard-coded pair list found), filtered by TVL/volume floors and optional mint allowlist (§F, scanner row). Whether >100 qualified pools exist per pair today requires a shadow-mode discovery run with RPC/Data-API access — left as next step (§I), not guessed here. |
+| Benchmarks (quote throughput before/after) | **NOT RUN** — no code change to measure; no perf claim made (§E). |
+| On-chain simulation / BPF parity (LiteSVM), CU measurement on live pools | **NOT RUN** — prohibited by offline guardrail for this pass (no mainnet tx; devnet/sim not attempted). Existing offline vectors (sdk_historical_vector, live_slot_vector fixtures) pass within the suites above. |
+
+Failed/skipped/blocked summary: **failed: none. Skipped by design (guardrails): live submission, mainnet tx, TS execution. Blocked: `git status` (corrupt `.git/config`, §D8), live pair-count verification (offline). Not-run: benchmarks, BPF parity.**
+
+## I. Remaining work and next steps
+
+1. **Human:** repair `.git/config` (zero-filled) before any commit workflow in this checkout; then re-run `git status` to catalogue the pre-existing dirty tree this audit could not enumerate.
+2. **Separate reviewed task (P3):** bump `commons` pin (`Cargo.toml:96`) to upstream HEAD; revalidate DLMM fixtures; update KB indexes + `SOURCE_REGISTRY.md`; confirm IDL/program compatibility of the 2.0.1 line before adopting (TS-side major bump — check Rust commons IDL diff first).
+3. **Separate approved task (P2):** DBC venue — ADR + new crate, decode/quote first, differential vectors from TS SDK 2.0.0 on recorded snapshots (Invent's validator artifacts can seed LiteSVM tests), derive first-swap-min-fee eligibility from state (do not copy Invent's hard-coded `false`), transfer-hook variant handling, then discovery classification in `universe.rs` `classify_dex`.
+4. **Separate approved task (P2):** DAMM v1 stable-curve + partner-fee parity (LiteSVM/simulation vectors against deployed program 0.6.0; note upstream 2.1.0 deprecates several non-swap endpoints with `EndpointDeprecated` — swap is unaffected).
+5. **Measurement task (P2):** release-mode timing harness for DLMM `quote_exact_in` over fixture pools at take-count 4 vs higher caps; only then decide on deferring traversed-prefix search to build time (needs Architecture Owner sign-off for `ProtocolQuote` semantics).
+6. **Open questions (unresolved, recorded honestly):**
+   - Which DLMM-Pro program version (0.1.x vs 0.2.0) is deployed on mainnet today? SOLANA-HFT's swap layout already matches 0.2.0 IDL; verify via read-only program-data fetch + one shadow simulation before any live DLMM-Pro enablement.
+   - Was the upstream DLMM `split_fee` change (HEAD) driven by an on-chain program update or an SDK reporting fix? Affects only pin-bump urgency (currently: none economic).
+   - Live counts/quality of pools for the eight focus pairs per DEX (needs shadow discovery run; code paths exist and are inventoried in §F).
+
+## Definition of Done — status
+
+- [x] Step 0 inventory for both repos (branch/HEAD/deps/structure; SOLANA-HFT dirty list **blocked** by pre-existing `.git/config` corruption — recorded, file untouched)
+- [x] Step 1 Invent analysis DLMM / DAMM v2 / DAMM v1 / DLMM Pro / DBC; UI/scaffold excluded explicitly
+- [x] Step 2 per-protocol comparison with file:line citations both sides; pinned `commons` rev confirmed (`Cargo.toml:96` = `1532e540…`)
+- [x] Step 3 quote-engine assessment (closed-form via commons / local ports; no perf claim without measurement)
+- [x] Step 4 scanner/coverage assessment (code-level; live pair counts not-run, stated)
+- [x] Step 5 atomic-arb compatibility (v1 seal rules, account counts, CU/data limits, duplicate rejection)
+- [x] Step 6 fee accuracy (protocol/network/execution/conditional separation; no hard-coded rates in quote paths)
+- [x] Step 7 classification P0–P3; **P0/P1 code changes: none proven → none made** (documented recommendations instead, per guardrails)
+- [x] Step 7 verification: targeted tests 182 pass, workspace 1507 pass, clippy scoped clean, fmt check (scoped + `--all`) clean — exact outputs in §H
+- [x] Step 8 this report (`docs/reports/METEORA-INVENT-DEEP-AUDIT.md`, sections A–I + inventory/hardcoding/fees/DoD)
+- [x] Safety confirmations: **no local user changes lost or modified** (only new report file; `target/` build outputs only) · **no mainnet transaction** · **no live trading enabled / no config changed** · **no commit, no push** · external clones live outside the workspace (`meteora-invent-audit`, `dlmm-sdk-audit`, `dlmm-pro-sdk-audit`, `damm-v2-sdk-audit`, `dynamic-amm-sdk-audit` under `C:\Users\azoozz\Projects\`) and may be deleted freely

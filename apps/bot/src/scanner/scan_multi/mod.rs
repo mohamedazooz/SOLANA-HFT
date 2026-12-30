@@ -266,6 +266,7 @@ pub(super) fn configured_min_loan_amount() -> Result<u64, Box<dyn Error>> {
 
 mod candidates;
 mod cu_probe;
+mod curated;
 mod discovery;
 mod env;
 mod evaluation;
@@ -291,6 +292,9 @@ use candidates::{
 };
 #[cfg(test)]
 use candidates::{build_candidates_bounded, prioritize_candidates, route_kind};
+use curated::{
+    build_market_funnels, curated_markets_enabled, curated_pair_pools, priority_market_pool_keys,
+};
 #[cfg(test)]
 use discovery::take_dirty_budget;
 use discovery::{
@@ -319,7 +323,7 @@ use simulation::{
 use smoke::run_devnet_smoke;
 use snapshot::{
     ensure_pool_unchanged, fetch_snapshot_view, live_or_rpc_snapshot_view, merge_discovered_keys,
-    recover_account_store_watermark, warm_snapshot_providers,
+    recover_account_store_watermark, stage_latency_summary, warm_snapshot_providers,
 };
 
 #[cfg(test)]

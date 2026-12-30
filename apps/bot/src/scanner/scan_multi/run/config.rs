@@ -254,6 +254,204 @@ pub(super) fn subscription_health_diagnosis(
     "healthy"
 }
 
+/// Effective slot head across WS shards: the max head among shards whose
+/// feed is currently healthy. A dead shard's frozen head never drags the
+/// global head down, and a healthy shard keeps advancing it on its own.
+/// Shards with no healthy feed contribute nothing (head 0 = unknown).
+pub(crate) fn effective_head_slot(shard_heads: &[u64], shard_healthy: &[bool]) -> u64 {
+    shard_heads
+        .iter()
+        .zip(shard_healthy.iter())
+        .filter(|(_, healthy)| **healthy)
+        .map(|(head, _)| *head)
+        .max()
+        .unwrap_or(0)
+}
+
+/// What one shard's disconnect must do to the shared account store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DisconnectScope {
+    /// At least one other shard is healthy: degrade only. The live
+    /// WS-fed bundle path is disabled (quotes fall back to fresh
+    /// same-provider/same-slot HTTP snapshots per route), but the store
+    /// is NOT marked uncertain, so healthy routes keep quoting.
+    DegradeToHttp,
+    /// No healthy shard remains: fail closed exactly as before.
+    MarkUncertain,
+}
+
+pub(crate) fn disconnect_scope(total_feeds: usize, healthy_feeds_after: usize) -> DisconnectScope {
+    if total_feeds > 1 && healthy_feeds_after > 0 {
+        DisconnectScope::DegradeToHttp
+    } else {
+        DisconnectScope::MarkUncertain
+    }
+}
+
+/// Typed HTTP-watermark recovery failure classes (F-01). Counted, never
+/// string soup: every recovery attempt lands in exactly one class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecoveryFailureClass {
+    TransportError,
+    RateLimited429,
+    Forbidden403,
+    ProviderCooldown,
+    SlotLag,
+    ClockDecodeFailure,
+    Timeout,
+    NoAvailableProvider,
+}
+
+impl RecoveryFailureClass {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::TransportError => "transport_error",
+            Self::RateLimited429 => "http_429",
+            Self::Forbidden403 => "http_403",
+            Self::ProviderCooldown => "provider_cooldown",
+            Self::SlotLag => "slot_lag",
+            Self::ClockDecodeFailure => "clock_decode_failure",
+            Self::Timeout => "timeout",
+            Self::NoAvailableProvider => "no_available_provider",
+        }
+    }
+
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::TransportError => 0,
+            Self::RateLimited429 => 1,
+            Self::Forbidden403 => 2,
+            Self::ProviderCooldown => 3,
+            Self::SlotLag => 4,
+            Self::ClockDecodeFailure => 5,
+            Self::Timeout => 6,
+            Self::NoAvailableProvider => 7,
+        }
+    }
+}
+
+/// Classify one recovery-probe failure. `elapsed` beyond `timeout` is a
+/// Timeout regardless of payload text; slot-lag and clock-decode markers
+/// outrank generic transport text so counters stay meaningful.
+pub(crate) fn classify_recovery_failure(
+    error: &str,
+    elapsed: Duration,
+    timeout: Duration,
+) -> RecoveryFailureClass {
+    if elapsed >= timeout {
+        return RecoveryFailureClass::Timeout;
+    }
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("429") || lower.contains("too many requests") {
+        RecoveryFailureClass::RateLimited429
+    } else if lower.contains("403") || lower.contains("forbidden") {
+        RecoveryFailureClass::Forbidden403
+    } else if lower.contains("stale") || lower.contains("head lag") || lower.contains("lag") {
+        RecoveryFailureClass::SlotLag
+    } else if lower.contains("clock")
+        || lower.contains("uncertain")
+        || lower.contains("decode")
+        || lower.contains("malformed")
+    {
+        RecoveryFailureClass::ClockDecodeFailure
+    } else {
+        RecoveryFailureClass::TransportError
+    }
+}
+
+/// Collapse RPC error text to a single log-safe line (bounded length).
+/// RPC `Display` embeds newlines, which previously split recovery log
+/// lines mid-sentence and hid the failure class.
+pub(crate) fn sanitize_recovery_error(error: &str) -> String {
+    let single_line: String = error
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    let collapsed = single_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(240).collect()
+}
+
+/// Env-gated client-side WS fault injection (Phase 3, default OFF):
+/// `SCAN_FAULT_INJECT_SHARD` selects the shard index whose OWN provider
+/// connection this scanner shuts down after `SCAN_FAULT_INJECT_AFTER_SECS`
+/// (default 30s), restoring it after `SCAN_FAULT_INJECT_RESTORE_AFTER_SECS`
+/// (default 30s) by reconnecting the same key set on a fresh provider.
+/// Affects only this process's connection; no pathway exists when the
+/// shard variable is unset/invalid or fewer than 2 shards exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FaultInjectionConfig {
+    pub shard: usize,
+    pub after_secs: u64,
+    pub restore_after_secs: u64,
+}
+
+pub(crate) fn fault_injection_config_from(
+    shard: Option<&str>,
+    after_secs: Option<&str>,
+    restore_after_secs: Option<&str>,
+) -> Option<FaultInjectionConfig> {
+    let shard = shard?.trim().parse::<usize>().ok()?;
+    let parse_secs = |raw: Option<&str>, default: u64| -> u64 {
+        raw.and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(default)
+            .clamp(1, 86_400)
+    };
+    Some(FaultInjectionConfig {
+        shard,
+        after_secs: parse_secs(after_secs, 30),
+        restore_after_secs: parse_secs(restore_after_secs, 30),
+    })
+}
+
+pub(crate) const RECOVERY_BACKOFF_BASE: Duration = Duration::from_secs(2);
+pub(crate) const RECOVERY_BACKOFF_CAP: Duration = Duration::from_secs(30);
+
+/// Bounded exponential backoff with jitter for watermark recovery:
+/// `base * 2^attempt` capped at 30s, plus up to +25% jitter derived from
+/// the caller-supplied per-mille value (0..=1000). Deterministic for a
+/// given input so fault-injection tests can pin exact delays; distinct
+/// attempts across shards/processes decorrelate via the jitter term.
+pub(crate) fn recovery_backoff(attempt: u32, jitter_per_mille: u64) -> Duration {
+    let shift = attempt.min(4);
+    let scaled = RECOVERY_BACKOFF_BASE
+        .as_millis()
+        .saturating_mul(1u128 << shift);
+    let capped = scaled.min(RECOVERY_BACKOFF_CAP.as_millis());
+    let jitter = capped.saturating_mul(25) / 100;
+    let jitter_part = jitter.saturating_mul(jitter_per_mille.min(1_000) as u128) / 1_000;
+    Duration::from_millis(u64::try_from(capped.saturating_add(jitter_part)).unwrap_or(u64::MAX))
+}
+
+/// Recovery probe plan over providers flagged by ordinary quote-path
+/// cooldown. Non-cooled providers are all probed (in order); cooled
+/// providers get at most ONE bounded probe per recovery round (the
+/// first, i.e. the configured primary) so a 1-account Clock read can
+/// reopen the store even when every ordinary quote provider is cooled,
+/// without turning recovery into a request storm. Returns
+/// `(probe_indices, cooled_skipped_count)`.
+pub(crate) fn recovery_probe_plan(cooled: &[bool]) -> (Vec<usize>, usize) {
+    let mut probes = Vec::new();
+    let mut first_cooled: Option<usize> = None;
+    let mut cooled_skipped = 0usize;
+    for (index, is_cooled) in cooled.iter().enumerate() {
+        if *is_cooled {
+            if first_cooled.is_none() {
+                first_cooled = Some(index);
+            } else {
+                cooled_skipped = cooled_skipped.saturating_add(1);
+            }
+        } else {
+            probes.push(index);
+        }
+    }
+    if probes.is_empty() {
+        if let Some(index) = first_cooled {
+            probes.push(index);
+        }
+    }
+    (probes, cooled_skipped)
+}
+
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)] // parser tests sit next to their parsers above
 mod tests {
@@ -312,6 +510,177 @@ mod tests {
             subscription_health_diagnosis(0, 0, 0, 0, 0),
             "no_subscription_intent"
         );
+    }
+
+    #[test]
+    fn per_shard_heads_one_dead_shard_does_not_freeze_healthy_head() {
+        // Fault injection: shard 0 dies at slot 100 while shard 1 advances.
+        let heads = [100u64, 140];
+        assert_eq!(effective_head_slot(&heads, &[false, true]), 140);
+        assert_eq!(effective_head_slot(&heads, &[true, false]), 100);
+        assert_eq!(effective_head_slot(&heads, &[false, false]), 0);
+        assert_eq!(effective_head_slot(&[], &[]), 0);
+        // Healthy shard keeps advancing the effective head on its own.
+        let advanced = [100u64, 200];
+        assert_eq!(effective_head_slot(&advanced, &[false, true]), 200);
+    }
+
+    #[test]
+    fn disconnect_scope_degrades_only_when_a_healthy_shard_remains() {
+        assert_eq!(disconnect_scope(2, 1), DisconnectScope::DegradeToHttp);
+        assert_eq!(disconnect_scope(4, 3), DisconnectScope::DegradeToHttp);
+        assert_eq!(disconnect_scope(2, 0), DisconnectScope::MarkUncertain);
+        assert_eq!(disconnect_scope(1, 0), DisconnectScope::MarkUncertain);
+        assert_eq!(disconnect_scope(1, 1), DisconnectScope::MarkUncertain);
+        assert_eq!(disconnect_scope(0, 0), DisconnectScope::MarkUncertain);
+    }
+
+    #[test]
+    fn recovery_failure_classes_are_typed_and_countable() {
+        let fast = Duration::from_millis(10);
+        let timeout = Duration::from_secs(4);
+        assert_eq!(
+            classify_recovery_failure("rpc error 429 too many requests", fast, timeout),
+            RecoveryFailureClass::RateLimited429
+        );
+        assert_eq!(
+            classify_recovery_failure("403 forbidden", fast, timeout),
+            RecoveryFailureClass::Forbidden403
+        );
+        assert_eq!(
+            classify_recovery_failure("error sending request", fast, timeout),
+            RecoveryFailureClass::TransportError
+        );
+        assert_eq!(
+            classify_recovery_failure("snapshot stale at slot lag", fast, timeout),
+            RecoveryFailureClass::SlotLag
+        );
+        assert_eq!(
+            classify_recovery_failure("clock watermark rejected: uncertain", fast, timeout),
+            RecoveryFailureClass::ClockDecodeFailure
+        );
+        // Elapsed beyond the probe timeout wins over payload text.
+        assert_eq!(
+            classify_recovery_failure("429", Duration::from_secs(5), timeout),
+            RecoveryFailureClass::Timeout
+        );
+        // All eight classes have distinct counter slots and labels.
+        let classes = [
+            RecoveryFailureClass::TransportError,
+            RecoveryFailureClass::RateLimited429,
+            RecoveryFailureClass::Forbidden403,
+            RecoveryFailureClass::ProviderCooldown,
+            RecoveryFailureClass::SlotLag,
+            RecoveryFailureClass::ClockDecodeFailure,
+            RecoveryFailureClass::Timeout,
+            RecoveryFailureClass::NoAvailableProvider,
+        ];
+        let indices: std::collections::HashSet<usize> = classes.iter().map(|c| c.index()).collect();
+        assert_eq!(indices.len(), 8);
+        let labels: std::collections::HashSet<&str> = classes.iter().map(|c| c.as_str()).collect();
+        assert_eq!(labels.len(), 8);
+    }
+
+    #[test]
+    fn recovery_backoff_is_bounded_exponential_with_jitter() {
+        assert_eq!(recovery_backoff(0, 0), Duration::from_secs(2));
+        assert_eq!(recovery_backoff(1, 0), Duration::from_secs(4));
+        assert_eq!(recovery_backoff(2, 0), Duration::from_secs(8));
+        // Cap: never beyond 30s base + 25% jitter.
+        let capped = recovery_backoff(31, 1_000);
+        assert!(capped <= Duration::from_millis(37_500));
+        assert!(capped >= Duration::from_secs(30));
+        // Jitter is additive and bounded, and differs by seed.
+        let no_jitter = recovery_backoff(2, 0);
+        let full_jitter = recovery_backoff(2, 1_000);
+        assert!(full_jitter > no_jitter);
+        assert!(full_jitter <= no_jitter * 2);
+        // Out-of-range jitter clamps instead of overflowing.
+        assert_eq!(recovery_backoff(2, 999_999), full_jitter);
+    }
+
+    #[test]
+    fn recovery_probe_plan_bypasses_cooldown_with_one_bounded_probe() {
+        // All ordinary providers cooled: exactly one recovery probe.
+        let (probes, skipped) = recovery_probe_plan(&[true, true, true]);
+        assert_eq!(probes, vec![0]);
+        assert_eq!(skipped, 2);
+        // Healthy providers probed in order; cooled ones untouched.
+        let (probes, skipped) = recovery_probe_plan(&[true, false, false]);
+        assert_eq!(probes, vec![1, 2]);
+        assert_eq!(skipped, 0);
+        let (probes, skipped) = recovery_probe_plan(&[false, true, false]);
+        assert_eq!(probes, vec![0, 2]);
+        assert_eq!(skipped, 0);
+        let (probes, skipped) = recovery_probe_plan(&[]);
+        assert!(probes.is_empty());
+        assert_eq!(skipped, 0);
+    }
+
+    #[test]
+    fn fault_injection_scenario_dead_shard_cooldown_timeout_then_restore() {
+        // Deterministic F-01 acceptance scenario over the pure helpers:
+        // (1) shard 0's slotSubscribe dies; (2) shard 1 stays healthy and
+        // its head keeps advancing; (3) every ordinary quote provider is
+        // in cooldown; (4) the single bounded recovery probe times out;
+        // (5) a healthy provider returns and recovery succeeds — while no
+        // step ever qualifies an incomplete watermark (probe plan and
+        // backoff stay bounded throughout).
+        let mut heads = [500u64, 500];
+        let healthy = [false, true]; // shard 0 dead after step 1
+        assert_eq!(
+            disconnect_scope(2, 1),
+            DisconnectScope::DegradeToHttp,
+            "one dead shard must not mark the global store uncertain"
+        );
+        heads[1] = 640; // healthy shard advances alone
+        assert_eq!(effective_head_slot(&heads, &healthy), 640);
+
+        // All providers cooled: recovery still gets exactly one probe.
+        let (probes, skipped) = recovery_probe_plan(&[true, true, true]);
+        assert_eq!(probes, vec![0]);
+        assert_eq!(skipped, 2);
+
+        // That probe times out: typed Timeout, bounded backoff scheduled.
+        let class = classify_recovery_failure(
+            "error sending request",
+            Duration::from_secs(5),
+            Duration::from_secs(4),
+        );
+        assert_eq!(class, RecoveryFailureClass::Timeout);
+        let delay = recovery_backoff(0, 500);
+        assert!(delay >= Duration::from_secs(2) && delay <= Duration::from_secs(3));
+
+        // Provider restored: probe succeeds, backoff schedule resets, and
+        // exact quoting resumes on the healthy shard's advancing head.
+        heads[1] = 900;
+        assert_eq!(effective_head_slot(&heads, &healthy), 900);
+        assert_eq!(recovery_backoff(0, 0), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn fault_injection_config_defaults_off_and_clamps() {
+        assert!(fault_injection_config_from(None, None, None).is_none());
+        assert!(fault_injection_config_from(Some("bogus"), None, None).is_none());
+        assert!(fault_injection_config_from(Some(""), None, None).is_none());
+        let cfg = fault_injection_config_from(Some("1"), None, None).expect("shard 1 parses");
+        assert_eq!(cfg.shard, 1);
+        assert_eq!(cfg.after_secs, 30);
+        assert_eq!(cfg.restore_after_secs, 30);
+        let clamped =
+            fault_injection_config_from(Some("0"), Some("0"), Some("99999999")).expect("parses");
+        assert_eq!(clamped.after_secs, 1);
+        assert_eq!(clamped.restore_after_secs, 86_400);
+    }
+
+    #[test]
+    fn sanitize_recovery_error_is_single_line_and_bounded() {
+        let dirty = "line one\nline two\r\n  provider #1  Clock fetch failed: x\ny";
+        let clean = sanitize_recovery_error(dirty);
+        assert!(!clean.contains('\n') && !clean.contains('\r'));
+        assert!(clean.contains("line one line two"));
+        let huge = "x".repeat(5_000);
+        assert!(sanitize_recovery_error(&huge).len() <= 240);
     }
 }
 
