@@ -7,7 +7,12 @@ class DevnetSmokeConfigTests(unittest.TestCase):
     def setUpClass(cls):
         root = Path(__file__).resolve().parents[1]
         cls.workflow = (root / ".github/workflows/devnet-smoke.yml").read_text()
-        cls.scanner = (root / "apps/bot/src/scanner/scan_multi/run.rs").read_text()
+        # scan_multi/run.rs was split into the run/ module directory
+        # (entry.rs, config.rs, ws.rs, ...); assert over the whole module.
+        run_dir = root / "apps/bot/src/scanner/scan_multi/run"
+        cls.scanner = "\n".join(
+            path.read_text() for path in sorted(run_dir.glob("*.rs"))
+        )
 
     def full_scan_blocks(self):
         names = {

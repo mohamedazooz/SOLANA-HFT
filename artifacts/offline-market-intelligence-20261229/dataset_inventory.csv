@@ -1,0 +1,74 @@
+path,bytes,mtime_utc,format,records
+artifacts/dlmm-2pool-scan2-20261223.json,6999715,2026-12-23T16:41:10.096728+00:00,dict,keys=124 candidate_routes=200
+artifacts/meteora-2pool-scan-20261223.json,3772807,2026-12-23T14:49:38.486499+00:00,dict,keys=124 candidate_routes=200
+artifacts/shadow-2hop-targeted-20261229.jsonl,3430787,2026-12-29T12:14:09.079666+00:00,jsonl(+header),lines=2532 json_ok=2531
+artifacts/local-shadow-watch-full-20261223.json,2343023,2026-12-23T22:02:42.410261+00:00,dict,keys=128 candidate_routes=200
+docs/reports/_mainnet-cu-probe-non-damm-128-2026-12-20.log,1426300,2026-12-20T15:35:00.066116+00:00,log,lines=30685
+artifacts/mainnet-shadow-postfix-20261227.json,1363492,2026-12-27T02:08:36.320466+00:00,dict,keys=133 candidate_routes=100
+docs/reports/_mainnet-scan-cycle-net-2026-12-21.log,1153236,2026-12-21T10:47:22.985946+00:00,log,lines=2659
+docs/reports/_mainnet-scan-non-damm-unlimited-2026-12-20.log,869666,2026-12-20T15:36:19.527812+00:00,log,lines=2023
+artifacts/mainnet-targeted-pair-report-postpatch-20261217.json,683416,2026-12-22T08:27:59.852213+00:00,dict,keys=111 candidate_routes=50
+docs/reports/_mainnet-cu-probe-non-damm-64-2026-12-20.log,672916,2026-12-20T15:24:02.791866+00:00,log,lines=14395
+artifacts/mainnet-shadow-postfix-20261227.log,642772,2026-12-27T02:08:36.320466+00:00,log,lines=16237
+docs/reports/_mainnet-canary-2026-12-20.log,489144,2026-12-20T09:44:14.762331+00:00,log,lines=3907
+docs/reports/_mainnet-cu-probe-flash-128-2026-12-20.log,310834,2026-12-20T15:00:03.100293+00:00,log,lines=3457
+docs/reports/_mainnet-cu-probe-sizing-128-2026-12-20.log,299468,2026-12-20T11:14:21.975180+00:00,log,lines=3405
+docs/reports/_mainnet-canary-flash-2026-12-20.log,281546,2026-12-20T15:12:45.101492+00:00,log,lines=1837
+docs/reports/_mainnet-scan-non-damm-2026-12-20.log,220958,2026-12-20T15:24:52.479106+00:00,log,lines=631
+docs/reports/_mainnet-cu-probe-cycle-net-sol-usdc-2026-12-21.log,219720,2026-12-21T10:32:22.285233+00:00,log,lines=4793
+docs/reports/_mainnet-cu-probe-sol-usdc-flash-2026-12-20.log,132834,2026-12-20T15:16:42.037461+00:00,log,lines=2771
+artifacts/shadow-2hop-targeted-20261229.stderr.log,125153,2026-12-29T12:12:09.385519+00:00,log,lines=34
+docs/reports/_mainnet-cu-probe-flash-32-2026-12-20.log,86788,2026-12-20T14:54:29.148530+00:00,log,lines=933
+docs/reports/_mainnet-cu-probe-sizing-32-2026-12-20.log,82684,2026-12-20T11:12:06.318295+00:00,log,lines=909
+artifacts/mainnet-targeted-pair-report-freshness30s-20261217.json,73337,2026-12-22T08:27:59.845143+00:00,dict,keys=108 candidate_routes=2
+artifacts/mainnet-targeted-pair-report-diagnostics-20261217.json,73150,2026-12-22T08:27:59.843467+00:00,dict,keys=108 candidate_routes=2
+artifacts/mainnet-targeted-pair-report-20261217.json,67097,2026-12-22T08:27:59.841813+00:00,dict,keys=108 candidate_routes=2
+docs/reports/_mainnet-cu-probe-Raydium_CLMM-after-fix-2026-12-20.log,63848,2026-12-20T10:11:13.462471+00:00,log,lines=1345
+docs/reports/_mainnet-cu-probe-Meteora_DLMM-2026-12-20.log,58812,2026-12-20T09:36:35.373351+00:00,log,lines=1211
+artifacts/devnet/2026-12-05_17-30-00/scanner2.log,47355,2026-12-06T08:52:49.789155+00:00,log,lines=227
+docs/reports/_mainnet-cu-probe-damm-unify-2026-12-20.log,44046,2026-12-20T13:31:17.708543+00:00,log,lines=349
+docs/reports/_mainnet-cu-probe-Raydium_CLMM-2026-12-20.log,41326,2026-12-20T09:35:40.902916+00:00,log,lines=721
+docs/reports/_mainnet-cu-probe-sizing-2026-12-20.log,40368,2026-12-20T11:11:25.669590+00:00,log,lines=333
+docs/reports/_mainnet-cu-probe-2026-12-20.log,37006,2026-12-20T09:34:49.684515+00:00,log,lines=319
+artifacts/devnet/2026-12-05_17-30-00/scanner.log,32991,2026-12-06T08:52:49.788640+00:00,log,lines=162
+artifacts/mainnet-targeted-pair-inventory-20261217.json,32907,2026-12-22T08:27:59.839143+00:00,dict,keys=2 pools=2 reserves=299
+artifacts/devnet/2026-12-05_17-30-00/scanner4.log,32635,2026-12-06T08:52:49.790187+00:00,log,lines=137
+artifacts/devnet/2026-12-05_17-30-00/scanner3.log,28473,2026-12-06T08:52:49.789670+00:00,log,lines=130
+docs/reports/_mainnet-cu-probe-DAMM_V2-2026-12-20.log,28394,2026-12-20T09:37:20.866685+00:00,log,lines=285
+artifacts/devnet/2026-12-05_17-30-00/scanner5.log,23696,2026-12-06T08:52:49.790703+00:00,log,lines=104
+docs/reports/MARKET-INTELLIGENCE-2026-12-29.md,18765,2026-12-29T12:39:03.701502+00:00,md,
+docs/reports/DEVNET-EXECUTION-REPORT-2026-12-06.md,16888,2026-12-07T17:25:33.986195+00:00,md,
+docs/reports/DEVNET-LIVE-MEASUREMENT-2026-12-20.md,15187,2026-12-22T08:28:00.008280+00:00,md,
+artifacts/devnet/2026-12-05_17-30-00/connectivity.log,12295,2026-12-06T08:52:49.787604+00:00,log,lines=96
+artifacts/local-shadow-watch-smoke-20261223.json,10793,2026-12-23T21:49:03.905793+00:00,dict,keys=128 candidate_routes=0
+docs/reports/FLASH-LOAN-SIZING-AND-NEGATIVE-PROFIT-AUDIT-2026-12-27.md,10496,2026-12-27T09:25:30.620809+00:00,md,
+docs/reports/MAINNET-LIVE-MEASUREMENT-2026-12-20.md,10103,2026-12-22T08:28:00.016392+00:00,md,
+artifacts/devnet/2026-12-05_17-30-00/bot2.log,10016,2026-12-06T08:52:49.787088+00:00,log,lines=52
+artifacts/devnet/2026-12-05_17-30-00/bot.log,9134,2026-12-06T08:52:49.786572+00:00,log,lines=56
+docs/reports/PERFORMANCE-PLAN-2026-12-28.md,8809,2026-12-28T15:03:38.295429+00:00,md,
+docs/reports/MAINNET-CYCLE-NET-RESCAN-2026-12-21.md,7758,2026-12-22T08:28:00.008280+00:00,md,
+docs/reports/_mainnet-segment-readonly-cycle-net-2026-12-21.log,5362,2026-12-21T10:29:27.626928+00:00,log,lines=55
+docs/reports/MAINNET-FLASH-CYCLE-2026-12-20.md,5220,2026-12-22T08:28:00.014616+00:00,md,
+docs/reports/_mainnet-segment-readonly-flash-2026-12-20.log,5130,2026-12-20T14:53:30.079648+00:00,log,lines=53
+docs/reports/HANDOFF.md,5092,2026-12-06T08:52:49.816940+00:00,md,
+docs/reports/_mainnet-segment-readonly-damm-unify-2026-12-20.log,5070,2026-12-20T13:30:55.368723+00:00,log,lines=55
+docs/reports/_mainnet-segment-readonly-sizing-2026-12-20.log,4980,2026-12-20T11:11:09.350777+00:00,log,lines=49
+docs/reports/_mainnet-segment-readonly-2026-12-20.log,4974,2026-12-20T09:34:31.485383+00:00,log,lines=49
+docs/reports/PHASE-ABC-IMPLEMENTATION-REPORT.md,4950,2026-12-06T08:52:49.817940+00:00,md,
+docs/reports/MAINNET-DISCOVERY-EXECUTION-2026-12-20.md,4664,2026-12-22T08:28:00.013149+00:00,md,
+docs/reports/_mainnet-probe-rpc-2026-12-20.log,4344,2026-12-20T09:38:16.009553+00:00,log,lines=29
+docs/reports/_mainnet-probe-rpc-flash-2026-12-20.log,4306,2026-12-20T14:53:10.392945+00:00,log,lines=29
+docs/reports/_mainnet-cu-probe-Raydium_CPMM-2026-12-20.log,3976,2026-12-20T09:35:16.662987+00:00,log,lines=69
+docs/reports/PHASE-F-IMPLEMENTATION-REPORT.md,3918,2026-12-06T08:52:49.819086+00:00,md,
+docs/reports/DEVNET-ATA-SETUP-CYCLE-2026-12-21.md,3912,2026-12-22T08:28:00.004785+00:00,md,
+docs/reports/MAINNET-POSITIVE-ROUTE-SEARCH-2026-12-20.md,3437,2026-12-22T08:28:00.019001+00:00,md,
+docs/reports/KB-CODE-IMPLEMENTATION-COMPARISON.md,3378,2026-12-14T22:23:41.848897+00:00,md,
+docs/reports/MAINNET-CANARY-2026-12-15.md,3350,2026-12-15T21:43:26.741527+00:00,md,
+docs/reports/MAINNET-SIZING-REMEASURE-2026-12-20.md,3323,2026-12-22T08:28:00.020424+00:00,md,
+docs/reports/MAINNET-OPPORTUNITY-IO-TRACE-2026-12-20.md,3055,2026-12-22T08:28:00.017454+00:00,md,
+docs/reports/MAINNET-DAMM-UNIFY-REMEASURE-2026-12-20.md,2443,2026-12-22T08:28:00.011067+00:00,md,
+docs/reports/PHASE-E-IMPLEMENTATION-REPORT.md,2383,2026-12-06T08:52:49.817940+00:00,md,
+artifacts/shadow-fullmode-discovery-20261229.log,1866,2026-12-29T11:24:49.601829+00:00,log,lines=25
+docs/reports/README.md,1733,2026-12-22T08:28:00.021498+00:00,md,
+artifacts/mainnet-shadow-20261228.err.log,1172,2026-12-29T08:01:26.997368+00:00,log,lines=10
+artifacts/mainnet-shadow-20261228.log,0,2026-12-29T07:46:21.540824+00:00,log,lines=0

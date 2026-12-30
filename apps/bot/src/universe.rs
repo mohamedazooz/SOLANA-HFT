@@ -719,7 +719,21 @@ pub fn fetch_and_write(path: &str, max_pages: u32, cluster: Cluster) -> ArbResul
         .timeout_global(Some(Duration::from_secs(20)))
         .build()
         .into();
+    let mut pacer = DataApiPacer::new(page_cache_ttl_from_value(
+        std::env::var("DISCOVERY_PAGE_CACHE_TTL_SECS")
+            .ok()
+            .as_deref(),
+    ));
     let mut pools = Vec::new();
+    // Optional sources: a failure is recorded and coverage is labeled
+    // incomplete, but DLMM/Raydium/Kamino discovery still proceeds. DAMM v2
+    // must never block the rest of the universe (it previously aborted the
+    // whole refresh on any error, including a single HTTP 429).
+    let mut source_failures: Vec<String> = Vec::new();
+    // Per-source funnel accounting (serialized as coverage.source_funnel;
+    // additive — all consumers key-lookup Value fields and ignore unknowns).
+    let mut source_funnels: std::collections::BTreeMap<&'static str, SourceFunnel> =
+        std::collections::BTreeMap::new();
     fetch_meteora_pages(
         &agent,
         "https://dlmm.datapi.meteora.ag/pools",
@@ -728,8 +742,10 @@ pub fn fetch_and_write(path: &str, max_pages: u32, cluster: Cluster) -> ArbResul
         100,
         &filters,
         &mut pools,
+        &mut pacer,
+        source_funnels.entry("Meteora-DLMM").or_default(),
     )?;
-    fetch_meteora_pages(
+    if let Err(error) = fetch_meteora_pages(
         &agent,
         "https://damm-v2.datapi.meteora.ag/pools",
         "DAMM-V2",
@@ -737,11 +753,15 @@ pub fn fetch_and_write(path: &str, max_pages: u32, cluster: Cluster) -> ArbResul
         100,
         &filters,
         &mut pools,
-    )?;
-    // Newer venue inventory endpoints are best-effort additions to the
-    // established DLMM/DAMM-v2/Raydium universe: an outage there warns and
-    // continues rather than discarding the whole refresh, mirroring the
-    // try/catch fallback in `apps/bot/scripts/scan_multi.ps1`.
+        &mut pacer,
+        source_funnels.entry("DAMM-V2").or_default(),
+    ) {
+        tracing::warn!(%error, "DAMM-V2 inventory unavailable; continuing without it");
+        if let Some(funnel) = source_funnels.get_mut("DAMM-V2") {
+            funnel.error = Some(error.to_string());
+        }
+        source_failures.push(format!("DAMM-V2: {error}"));
+    }
     if let Err(error) = fetch_meteora_pages(
         &agent,
         "https://dlmm-pro.datapi.meteora.ag/pools",
@@ -750,14 +770,39 @@ pub fn fetch_and_write(path: &str, max_pages: u32, cluster: Cluster) -> ArbResul
         100,
         &filters,
         &mut pools,
+        &mut pacer,
+        source_funnels.entry("DLMM-Pro").or_default(),
     ) {
         tracing::warn!(%error, "DLMM-Pro inventory unavailable; continuing without it");
+        if let Some(funnel) = source_funnels.get_mut("DLMM-Pro") {
+            funnel.error = Some(error.to_string());
+        }
+        source_failures.push(format!("DLMM-Pro: {error}"));
     }
-    if let Err(error) = fetch_damm_v1_pages(&agent, pages, &filters, &mut pools) {
+    if let Err(error) = fetch_damm_v1_pages(
+        &agent,
+        pages,
+        &filters,
+        &mut pools,
+        &mut pacer,
+        source_funnels.entry("DAMM-V1").or_default(),
+    ) {
         tracing::warn!(%error, "DAMM-V1 inventory unavailable; continuing without it");
+        if let Some(funnel) = source_funnels.get_mut("DAMM-V1") {
+            funnel.error = Some(error.to_string());
+        }
+        source_failures.push(format!("DAMM-V1: {error}"));
     }
-    fetch_raydium_all_pages(&agent, pages, &filters, &mut pools)?;
-    let reserves = fetch_kamino_reserves(&agent)?;
+    fetch_raydium_all_pages(
+        &agent,
+        pages,
+        &filters,
+        &mut pools,
+        &mut pacer,
+        source_funnels.entry("Raydium").or_default(),
+    )?;
+    let reserves = fetch_kamino_reserves(&agent, &mut pacer)?;
+    let (pools, final_dedupe_dropped) = dedupe_inventory_pools(pools);
     if pools.is_empty() {
         return Err(ArbError::Config(ConfigError::InvalidValue {
             field: "DISCOVERY_INVENTORY_FILE",
@@ -770,9 +815,23 @@ pub fn fetch_and_write(path: &str, max_pages: u32, cluster: Cluster) -> ArbResul
             reason: "Kamino API returned no reserves".into(),
         }));
     }
+    let source_funnel_json = Value::Object(
+        source_funnels
+            .iter()
+            .map(|(source, funnel)| (source.to_string(), funnel.to_json()))
+            .collect(),
+    );
     let body = json!({
         "coverage": {
-            "complete": true,
+            "complete": source_failures.is_empty(),
+            "source_failures": source_failures,
+            "source_funnel": source_funnel_json,
+            "filters": {
+                "min_tvl_usd": filters.min_tvl_usd.to_string(),
+                "min_volume_24h_usd": filters.min_volume_24h_usd.to_string(),
+                "max_pool_fee_bps": filters.max_pool_fee_bps.to_string(),
+            },
+            "final_dedupe_dropped": final_dedupe_dropped,
             "cluster": "mainnet-beta",
             "pagination": "all pages fetched until the upstream API reports an empty page or hasNextPage=false",
             "configured_max_pages": if max_pages == 0 { Value::Null } else { json!(max_pages) }
@@ -947,38 +1006,325 @@ fn json_u128(value: &Value) -> u128 {
     digits.parse().unwrap_or(0)
 }
 
-fn get_json(agent: &ureq::Agent, url: &str) -> ArbResult<Value> {
-    let response = agent.get(url).call().map_err(|err| {
-        ArbError::Config(ConfigError::InvalidValue {
-            field: "DISCOVERY_INVENTORY_FILE",
-            reason: format!("inventory request failed: {err}"),
-        })
-    })?;
-    if !response.status().is_success() {
-        return Err(ArbError::Config(ConfigError::InvalidValue {
-            field: "DISCOVERY_INVENTORY_FILE",
-            reason: format!("inventory request status {}", response.status()),
-        }));
+/// Global pacing for venue discovery APIs.
+///
+/// The Meteora Data API (DAMM v2 included) allows 10 requests/second; all
+/// `*.meteora.ag` hosts share one token bucket here so concurrent sources
+/// cannot collectively exceed it. Per-host circuit breakers stop hammering
+/// a failing source, successful pages are cached briefly, and transient
+/// failures (429/5xx/transport) retry with exponential backoff + jitter,
+/// honoring `Retry-After`. Before this, a single 429 aborted the whole
+/// inventory refresh with no retry at all.
+const METEORA_DATAPI_MAX_RPS: u64 = 10;
+const BREAKER_FAILURE_THRESHOLD: u32 = 5;
+const BREAKER_COOLDOWN: Duration = Duration::from_secs(30);
+const GET_JSON_MAX_ATTEMPTS: u32 = 4;
+
+/// Integer token bucket in milli-tokens (1000 per request), refilled
+/// continuously at `rate_per_sec` requests/second. No floats.
+struct RateBucket {
+    tokens_milli: u64,
+    rate_per_sec: u64,
+    last_refill: std::time::Instant,
+}
+
+impl RateBucket {
+    fn new(rate_per_sec: u64, now: std::time::Instant) -> Self {
+        Self {
+            tokens_milli: rate_per_sec.saturating_mul(1_000),
+            rate_per_sec,
+            last_refill: now,
+        }
     }
-    response.into_body().read_json().map_err(|err| {
-        ArbError::Config(ConfigError::InvalidValue {
-            field: "DISCOVERY_INVENTORY_FILE",
-            reason: format!("inventory response was not JSON: {err}"),
-        })
+
+    /// Ok(()) when a token was consumed; Err(wait) otherwise.
+    fn try_acquire(&mut self, now: std::time::Instant) -> Result<(), Duration> {
+        let capacity = self.rate_per_sec.saturating_mul(1_000);
+        let elapsed_ms = u64::try_from(now.saturating_duration_since(self.last_refill).as_millis())
+            .unwrap_or(u64::MAX);
+        self.last_refill = now;
+        let refill = elapsed_ms.saturating_mul(self.rate_per_sec);
+        self.tokens_milli = self.tokens_milli.saturating_add(refill).min(capacity);
+        if self.tokens_milli >= 1_000 {
+            self.tokens_milli -= 1_000;
+            return Ok(());
+        }
+        let deficit = 1_000 - self.tokens_milli;
+        let wait_ms =
+            deficit.saturating_add(self.rate_per_sec.saturating_sub(1)) / self.rate_per_sec.max(1);
+        Err(Duration::from_millis(wait_ms.max(1)))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BreakerState {
+    Closed,
+    Open { until: std::time::Instant },
+    HalfOpen,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HostBreaker {
+    state: BreakerState,
+    consecutive_failures: u32,
+}
+
+impl HostBreaker {
+    fn allow(&mut self, now: std::time::Instant) -> bool {
+        match self.state {
+            BreakerState::Closed | BreakerState::HalfOpen => true,
+            BreakerState::Open { until } => {
+                if now >= until {
+                    self.state = BreakerState::HalfOpen;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    fn record_success(&mut self) {
+        self.state = BreakerState::Closed;
+        self.consecutive_failures = 0;
+    }
+
+    fn record_failure(&mut self, now: std::time::Instant) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures >= BREAKER_FAILURE_THRESHOLD {
+            self.state = BreakerState::Open {
+                until: now + BREAKER_COOLDOWN,
+            };
+        }
+    }
+}
+
+fn page_cache_ttl_from_value(configured: Option<&str>) -> Duration {
+    let secs = configured
+        .filter(|value| !value.trim().is_empty())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(300)
+        .min(3_600);
+    Duration::from_secs(secs)
+}
+
+struct DataApiPacer {
+    bucket: RateBucket,
+    breakers: HashMap<String, HostBreaker>,
+    cache: HashMap<String, (std::time::Instant, Value)>,
+    cache_ttl: Duration,
+}
+
+impl DataApiPacer {
+    fn new(cache_ttl: Duration) -> Self {
+        Self {
+            bucket: RateBucket::new(METEORA_DATAPI_MAX_RPS, std::time::Instant::now()),
+            breakers: HashMap::new(),
+            cache: HashMap::new(),
+            cache_ttl,
+        }
+    }
+
+    fn host_of(url: &str) -> String {
+        url.split("://")
+            .nth(1)
+            .unwrap_or(url)
+            .split('/')
+            .next()
+            .unwrap_or_default()
+            .split('@')
+            .next_back()
+            .unwrap_or_default()
+            .split(':')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    }
+
+    fn rate_limited(url: &str) -> bool {
+        Self::host_of(url).ends_with("meteora.ag")
+    }
+
+    fn try_acquire(&mut self, url: &str, now: std::time::Instant) -> Result<(), Duration> {
+        if !Self::rate_limited(url) {
+            return Ok(());
+        }
+        self.bucket.try_acquire(now)
+    }
+
+    fn breaker_allow(&mut self, host: &str, now: std::time::Instant) -> bool {
+        self.breakers
+            .entry(host.to_string())
+            .or_insert(HostBreaker {
+                state: BreakerState::Closed,
+                consecutive_failures: 0,
+            })
+            .allow(now)
+    }
+
+    fn record_success(&mut self, host: &str) {
+        if let Some(breaker) = self.breakers.get_mut(host) {
+            breaker.record_success();
+        }
+    }
+
+    fn record_failure(&mut self, host: &str, now: std::time::Instant) {
+        self.breakers
+            .entry(host.to_string())
+            .or_insert(HostBreaker {
+                state: BreakerState::Closed,
+                consecutive_failures: 0,
+            })
+            .record_failure(now);
+    }
+
+    fn cache_get(&self, url: &str, now: std::time::Instant) -> Option<Value> {
+        if self.cache_ttl.is_zero() {
+            return None;
+        }
+        let (stored_at, value) = self.cache.get(url)?;
+        if now.duration_since(*stored_at) <= self.cache_ttl {
+            Some(value.clone())
+        } else {
+            None
+        }
+    }
+
+    fn cache_put(&mut self, url: &str, value: Value, now: std::time::Instant) {
+        if self.cache_ttl.is_zero() {
+            return;
+        }
+        self.cache.insert(url.to_string(), (now, value));
+    }
+}
+
+fn retryable_status(code: u16) -> bool {
+    code == 429 || code >= 500
+}
+
+fn retry_backoff(attempt: u32, url: &str, retry_after: Option<Duration>) -> Duration {
+    if let Some(retry_after) = retry_after {
+        return retry_after.min(Duration::from_secs(60));
+    }
+    // Deterministic jitter (no RNG): FNV-style hash of URL + attempt, so
+    // retries spread out across pages instead of synchronizing.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in url.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let jitter_ms = hash.wrapping_add(u64::from(attempt).wrapping_mul(7_919)) % 250;
+    let base_ms = 250u64.saturating_mul(1u64 << attempt.min(5)).min(8_000);
+    Duration::from_millis(base_ms.saturating_add(jitter_ms))
+}
+
+fn inventory_error(reason: String) -> ArbError {
+    ArbError::Config(ConfigError::InvalidValue {
+        field: "DISCOVERY_INVENTORY_FILE",
+        reason,
     })
 }
 
-/// Parse one page of a Meteora-style venue API response into `out` and report
-/// whether the page is terminal (empty, `hasNextPage=false`, or shorter than
-/// `page_size`). Rows are always parsed before the terminal check so the
-/// final page of a result set is never silently dropped.
-fn process_meteora_page(
+fn dedupe_inventory_pools(pools: Vec<InventoryPool>) -> (Vec<InventoryPool>, usize) {
+    let mut seen: HashSet<(Pubkey, String)> = HashSet::new();
+    let mut out = Vec::with_capacity(pools.len());
+    let mut dropped = 0usize;
+    for pool in pools {
+        if seen.insert((pool.key, pool.dex.clone())) {
+            out.push(pool);
+        } else {
+            dropped += 1;
+        }
+    }
+    (out, dropped)
+}
+
+fn get_json(agent: &ureq::Agent, url: &str, pacer: &mut DataApiPacer) -> ArbResult<Value> {
+    if let Some(cached) = pacer.cache_get(url, std::time::Instant::now()) {
+        return Ok(cached);
+    }
+    let host = DataApiPacer::host_of(url);
+    if !pacer.breaker_allow(&host, std::time::Instant::now()) {
+        return Err(inventory_error(format!(
+            "inventory circuit breaker open for host {host}; discovery source temporarily unavailable"
+        )));
+    }
+    let mut last_error = String::new();
+    for attempt in 0..GET_JSON_MAX_ATTEMPTS {
+        loop {
+            match pacer.try_acquire(url, std::time::Instant::now()) {
+                Ok(()) => break,
+                Err(wait) => std::thread::sleep(wait),
+            }
+        }
+        let retry_after = |headers: &ureq::http::HeaderMap| {
+            headers
+                .get(ureq::http::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|text| text.trim().parse::<u64>().ok())
+                .map(Duration::from_secs)
+        };
+        match agent.get(url).call() {
+            Ok(response) => {
+                let status = response.status();
+                if status.is_success() {
+                    let parsed: Result<Value, ureq::Error> = response.into_body().read_json();
+                    match parsed {
+                        Ok(value) => {
+                            pacer.record_success(&host);
+                            pacer.cache_put(url, value.clone(), std::time::Instant::now());
+                            return Ok(value);
+                        }
+                        Err(err) => {
+                            last_error = format!("inventory response was not JSON: {err}");
+                        }
+                    }
+                } else {
+                    let code = status.as_u16();
+                    let wait_hint = retry_after(response.headers());
+                    last_error = format!("inventory request status {status}");
+                    if !retryable_status(code) {
+                        pacer.record_failure(&host, std::time::Instant::now());
+                        return Err(inventory_error(last_error));
+                    }
+                    if attempt + 1 < GET_JSON_MAX_ATTEMPTS {
+                        std::thread::sleep(retry_backoff(attempt, url, wait_hint));
+                    }
+                }
+            }
+            Err(ureq::Error::StatusCode(status)) => {
+                let code = status;
+                last_error = format!("inventory request status {status}");
+                if !retryable_status(code) {
+                    pacer.record_failure(&host, std::time::Instant::now());
+                    return Err(inventory_error(last_error));
+                }
+                if attempt + 1 < GET_JSON_MAX_ATTEMPTS {
+                    std::thread::sleep(retry_backoff(attempt, url, None));
+                }
+            }
+            Err(err) => {
+                last_error = format!("inventory request failed: {err}");
+                if attempt + 1 < GET_JSON_MAX_ATTEMPTS {
+                    std::thread::sleep(retry_backoff(attempt, url, None));
+                }
+            }
+        }
+    }
+    pacer.record_failure(&host, std::time::Instant::now());
+    Err(inventory_error(format!(
+        "inventory request failed after {GET_JSON_MAX_ATTEMPTS} attempts: {last_error}"
+    )))
+}
+
+fn process_meteora_page_counted(
     body: &Value,
     dex: &str,
     page: u32,
     page_size: u32,
     filters: &PoolScanFilters,
     out: &mut Vec<InventoryPool>,
+    funnel: &mut SourceFunnel,
 ) -> ArbResult<bool> {
     let rows = body["data"].as_array().ok_or_else(|| {
         ArbError::Config(ConfigError::InvalidValue {
@@ -986,27 +1332,34 @@ fn process_meteora_page(
             reason: format!("{dex} page {page} did not contain a data array"),
         })
     })?;
+    funnel.rows_fetched = funnel.rows_fetched.saturating_add(rows.len());
     if rows.is_empty() {
         return Ok(true);
     }
     for row in rows {
         if row["is_blacklisted"].as_bool() == Some(true) {
+            funnel.reject("blacklisted");
             continue;
         }
         // DLMM-Pro rows carry `swap_enabled`; a disabled pool can never be
         // quoted, so it never enters the inventory. Rows without the field
         // (classic DLMM/DAMM-v2 payloads) are unaffected.
         if row["swap_enabled"].as_bool() == Some(false) {
+            funnel.reject("swap_disabled");
             continue;
         }
-        let Some(pool) = pool_from_meteora(row, dex, filters) else {
-            continue;
-        };
-        out.push(pool);
+        match pool_from_meteora_counted(row, dex, filters) {
+            Ok(pool) => {
+                funnel.parsed = funnel.parsed.saturating_add(1);
+                out.push(pool);
+            }
+            Err(reason) => funnel.reject(reason),
+        }
     }
     Ok(body["hasNextPage"].as_bool() == Some(false) || rows.len() < page_size as usize)
 }
 
+#[allow(clippy::too_many_arguments)] // venue walk inputs plus shared pacer
 fn fetch_meteora_pages(
     agent: &ureq::Agent,
     base: &str,
@@ -1015,6 +1368,8 @@ fn fetch_meteora_pages(
     page_size: u32,
     filters: &PoolScanFilters,
     out: &mut Vec<InventoryPool>,
+    pacer: &mut DataApiPacer,
+    funnel: &mut SourceFunnel,
 ) -> ArbResult<()> {
     let mut reached_terminal_page = false;
     for page in 1..=pages {
@@ -1022,8 +1377,9 @@ fn fetch_meteora_pages(
         // Never return a "successful" inventory after silently skipping a
         // failed page. Callers must retain the previous snapshot and report
         // incomplete discovery rather than presenting a partial universe.
-        let body = get_json(agent, &url)?;
-        if process_meteora_page(&body, dex, page, page_size, filters, out)? {
+        let body = get_json(agent, &url, pacer)?;
+        funnel.pages_fetched = funnel.pages_fetched.saturating_add(1);
+        if process_meteora_page_counted(&body, dex, page, page_size, filters, out, funnel)? {
             reached_terminal_page = true;
             break;
         }
@@ -1039,19 +1395,26 @@ fn fetch_meteora_pages(
     Ok(())
 }
 
-fn pool_from_meteora(row: &Value, dex: &str, filters: &PoolScanFilters) -> Option<InventoryPool> {
-    let key = Pubkey::from_str(row["address"].as_str()?).ok()?;
-    let mint_x = Pubkey::from_str(row["token_x"]["address"].as_str()?).ok()?;
-    let mint_y = Pubkey::from_str(row["token_y"]["address"].as_str()?).ok()?;
+fn pool_from_meteora_counted(
+    row: &Value,
+    dex: &str,
+    filters: &PoolScanFilters,
+) -> Result<InventoryPool, &'static str> {
+    let key = Pubkey::from_str(row["address"].as_str().ok_or("missing_fields")?)
+        .map_err(|_| "missing_fields")?;
+    let mint_x = Pubkey::from_str(row["token_x"]["address"].as_str().ok_or("missing_fields")?)
+        .map_err(|_| "missing_fields")?;
+    let mint_y = Pubkey::from_str(row["token_y"]["address"].as_str().ok_or("missing_fields")?)
+        .map_err(|_| "missing_fields")?;
     if mint_x == mint_y {
-        return None;
+        return Err("identical_mints");
     }
     let tvl = json_decimal_scaled(&row["tvl"], 0);
     let volume_24h = optional_decimal_scaled(&row["volume"]["24h"], 0);
-    if !pool_passes_filters(tvl, volume_24h, None, filters) {
-        return None;
+    if let Some(reason) = filter_reject_reason(tvl, volume_24h, None, filters) {
+        return Err(reason);
     }
-    Some(InventoryPool {
+    Ok(InventoryPool {
         key,
         mint_x,
         mint_y,
@@ -1129,25 +1492,80 @@ pub fn pool_scan_filters_from_env() -> PoolScanFilters {
 /// disables both the floor and this rejection.) Absent volume/fee fields
 /// never reject: they are not depth signals, and some venue payloads omit
 /// them for pools whose TVL is reported normally.
+/// First-reject attribution for the shared economic floors, in the exact
+/// check order `pool_passes_filters` has always applied. The discovery
+/// funnel counts each row once, under its first rejecting reason.
+fn filter_reject_reason(
+    tvl_usd: Option<u128>,
+    volume_24h_usd: Option<u128>,
+    fee_bps: Option<u128>,
+    filters: &PoolScanFilters,
+) -> Option<&'static str> {
+    if tvl_usd.is_none() && filters.min_tvl_usd > 0 {
+        return Some("tvl_missing");
+    }
+    if tvl_usd.is_some_and(|tvl| tvl < filters.min_tvl_usd) {
+        return Some("tvl_below_floor");
+    }
+    if volume_24h_usd.is_some_and(|volume| volume < filters.min_volume_24h_usd) {
+        return Some("volume_below_floor");
+    }
+    if fee_bps.is_some_and(|fee| fee > filters.max_pool_fee_bps) {
+        return Some("fee_above_cap");
+    }
+    None
+}
+
+#[cfg(test)]
 fn pool_passes_filters(
     tvl_usd: Option<u128>,
     volume_24h_usd: Option<u128>,
     fee_bps: Option<u128>,
     filters: &PoolScanFilters,
 ) -> bool {
-    if tvl_usd.is_none() && filters.min_tvl_usd > 0 {
-        return false;
+    filter_reject_reason(tvl_usd, volume_24h_usd, fee_bps, filters).is_none()
+}
+
+/// Per-source fetch funnel (Data-API inventory path). Invariant:
+/// `rows_fetched == parsed + sum(rejected) + dedupe_dropped`, where
+/// `parsed` counts pools pushed to the shared output (pre final dedupe)
+/// and rejection attribution is first-reject in parser check order.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct SourceFunnel {
+    pages_fetched: usize,
+    rows_fetched: usize,
+    parsed: usize,
+    rejected: HashMap<&'static str, usize>,
+    dedupe_dropped: usize,
+    error: Option<String>,
+}
+
+impl SourceFunnel {
+    fn reject(&mut self, reason: &'static str) {
+        *self.rejected.entry(reason).or_default() += 1;
     }
-    if tvl_usd.is_some_and(|tvl| tvl < filters.min_tvl_usd) {
-        return false;
+
+    #[cfg(test)]
+    fn invariant_holds(&self) -> bool {
+        let rejected_total: usize = self.rejected.values().sum();
+        self.rows_fetched
+            == self
+                .parsed
+                .saturating_add(rejected_total)
+                .saturating_add(self.dedupe_dropped)
     }
-    if volume_24h_usd.is_some_and(|volume| volume < filters.min_volume_24h_usd) {
-        return false;
+
+    fn to_json(&self) -> Value {
+        json!({
+            "pages_fetched": self.pages_fetched,
+            "rows_fetched": self.rows_fetched,
+            "parsed": self.parsed,
+            "rejected": self.rejected,
+            "rejected_total": self.rejected.values().sum::<usize>(),
+            "dedupe_dropped": self.dedupe_dropped,
+            "error": self.error,
+        })
     }
-    if fee_bps.is_some_and(|fee| fee > filters.max_pool_fee_bps) {
-        return false;
-    }
-    true
 }
 
 /// Discovery-only ordering metadata (never a profit/sizing input): the pool's
@@ -1230,6 +1648,8 @@ fn fetch_damm_v1_pages(
     pages: u32,
     filters: &PoolScanFilters,
     out: &mut Vec<InventoryPool>,
+    pacer: &mut DataApiPacer,
+    funnel: &mut SourceFunnel,
 ) -> ArbResult<()> {
     // DAMM v1 search API: 0-indexed pages, fixed size 200, TVL descending.
     let mut seen: HashSet<Pubkey> = out.iter().map(|pool| pool.key).collect();
@@ -1237,7 +1657,8 @@ fn fetch_damm_v1_pages(
         let url = format!(
             "https://damm-api.meteora.ag/pools/search?page={page}&size=200&sort_key=tvl&order_by=desc"
         );
-        let body = get_json(agent, &url)?;
+        let body = get_json(agent, &url, pacer)?;
+        funnel.pages_fetched = funnel.pages_fetched.saturating_add(1);
         let rows = body["data"]
             .as_array()
             .or_else(|| body["pools"].as_array())
@@ -1248,14 +1669,21 @@ fn fetch_damm_v1_pages(
                 reason: format!("DAMM-V1 page {page} did not contain a pools array"),
             }));
         };
+        funnel.rows_fetched = funnel.rows_fetched.saturating_add(rows.len());
         if rows.is_empty() {
             return Ok(());
         }
         for row in rows {
-            if let Some(pool) = pool_from_damm_v1(row, filters) {
-                if seen.insert(pool.key) {
-                    out.push(pool);
+            match pool_from_damm_v1_counted_result(row, filters) {
+                Ok(pool) => {
+                    if seen.insert(pool.key) {
+                        funnel.parsed = funnel.parsed.saturating_add(1);
+                        out.push(pool);
+                    } else {
+                        funnel.dedupe_dropped = funnel.dedupe_dropped.saturating_add(1);
+                    }
                 }
+                Err(reason) => funnel.reject(reason),
             }
         }
         if rows.len() < 200 {
@@ -1270,24 +1698,35 @@ fn fetch_damm_v1_pages(
     }))
 }
 
-fn pool_from_damm_v1(row: &Value, filters: &PoolScanFilters) -> Option<InventoryPool> {
+#[cfg(test)]
+fn pool_from_damm_v1_counted(row: &Value, filters: &PoolScanFilters) -> Option<InventoryPool> {
+    pool_from_damm_v1_counted_result(row, filters).ok()
+}
+
+fn pool_from_damm_v1_counted_result(
+    row: &Value,
+    filters: &PoolScanFilters,
+) -> Result<InventoryPool, &'static str> {
     // ConstantProduct DAMM v1 only: stable-curve pools are rejected by the
     // adapter at exact-quote time, so they never enter the inventory.
     if row["pool_type"]
         .as_str()
         .is_some_and(|kind| kind.eq_ignore_ascii_case("stable"))
     {
-        return None;
+        return Err("stable_curve");
     }
-    let key = Pubkey::from_str(row["pool_address"].as_str()?).ok()?;
-    let mints = row["pool_token_mints"].as_array()?;
+    let key = Pubkey::from_str(row["pool_address"].as_str().ok_or("missing_fields")?)
+        .map_err(|_| "missing_fields")?;
+    let mints = row["pool_token_mints"].as_array().ok_or("missing_fields")?;
     if mints.len() < 2 {
-        return None;
+        return Err("missing_fields");
     }
-    let mint_x = Pubkey::from_str(mints[0].as_str()?).ok()?;
-    let mint_y = Pubkey::from_str(mints[1].as_str()?).ok()?;
+    let mint_x = Pubkey::from_str(mints[0].as_str().ok_or("missing_fields")?)
+        .map_err(|_| "missing_fields")?;
+    let mint_y = Pubkey::from_str(mints[1].as_str().ok_or("missing_fields")?)
+        .map_err(|_| "missing_fields")?;
     if mint_x == mint_y {
-        return None;
+        return Err("identical_mints");
     }
     let tvl = json_decimal_scaled(&row["pool_tvl"], 0);
     let volume = optional_decimal_scaled(&row["trading_volume"], 0);
@@ -1296,10 +1735,13 @@ fn pool_from_damm_v1(row: &Value, filters: &PoolScanFilters) -> Option<Inventory
     let fee_within_cap = optional_decimal_scaled(&row["total_fee_pct"], 4)
         .map(|pct_scaled| pct_scaled <= filters.max_pool_fee_bps.saturating_mul(100))
         .unwrap_or(true);
-    if !fee_within_cap || !pool_passes_filters(tvl, volume, None, filters) {
-        return None;
+    if !fee_within_cap {
+        return Err("fee_above_cap");
     }
-    Some(InventoryPool {
+    if let Some(reason) = filter_reject_reason(tvl, volume, None, filters) {
+        return Err(reason);
+    }
+    Ok(InventoryPool {
         key,
         mint_x,
         mint_y,
@@ -1313,6 +1755,8 @@ fn fetch_raydium_all_pages(
     pages: u32,
     filters: &PoolScanFilters,
     out: &mut Vec<InventoryPool>,
+    pacer: &mut DataApiPacer,
+    funnel: &mut SourceFunnel,
 ) -> ArbResult<()> {
     // `poolType=all` under both sort orders, deduplicated by pool id: the
     // liquidity sort surfaces deep majors, the volume sort surfaces active
@@ -1326,7 +1770,8 @@ fn fetch_raydium_all_pages(
             );
             // Pagination failures and a configured page cap reached before the
             // upstream terminal marker are fatal; never export truncated coverage.
-            let body = get_json(agent, &url)?;
+            let body = get_json(agent, &url, pacer)?;
+            funnel.pages_fetched = funnel.pages_fetched.saturating_add(1);
             let rows = body["data"]["data"].as_array().ok_or_else(|| {
                 ArbError::Config(ConfigError::InvalidValue {
                     field: "DISCOVERY_INVENTORY_FILE",
@@ -1335,15 +1780,22 @@ fn fetch_raydium_all_pages(
                     ),
                 })
             })?;
+            funnel.rows_fetched = funnel.rows_fetched.saturating_add(rows.len());
             if rows.is_empty() {
                 reached_terminal_page = true;
                 break;
             }
             for row in rows {
-                if let Some(pool) = pool_from_raydium(row, filters) {
-                    if seen.insert(pool.key) {
-                        out.push(pool);
+                match pool_from_raydium_counted_result(row, filters) {
+                    Ok(pool) => {
+                        if seen.insert(pool.key) {
+                            funnel.parsed = funnel.parsed.saturating_add(1);
+                            out.push(pool);
+                        } else {
+                            funnel.dedupe_dropped = funnel.dedupe_dropped.saturating_add(1);
+                        }
                     }
+                    Err(reason) => funnel.reject(reason),
                 }
             }
             if body["data"]["hasNextPage"].as_bool() == Some(false) || rows.len() < 100 {
@@ -1363,13 +1815,25 @@ fn fetch_raydium_all_pages(
     Ok(())
 }
 
-fn pool_from_raydium(row: &Value, filters: &PoolScanFilters) -> Option<InventoryPool> {
-    let key = Pubkey::from_str(row["id"].as_str()?).ok()?;
-    let program = Pubkey::from_str(row["programId"].as_str()?).ok()?;
-    let mint_x = Pubkey::from_str(row["mintA"]["address"].as_str()?).ok()?;
-    let mint_y = Pubkey::from_str(row["mintB"]["address"].as_str()?).ok()?;
+#[cfg(test)]
+fn pool_from_raydium_counted(row: &Value, filters: &PoolScanFilters) -> Option<InventoryPool> {
+    pool_from_raydium_counted_result(row, filters).ok()
+}
+
+fn pool_from_raydium_counted_result(
+    row: &Value,
+    filters: &PoolScanFilters,
+) -> Result<InventoryPool, &'static str> {
+    let key = Pubkey::from_str(row["id"].as_str().ok_or("missing_fields")?)
+        .map_err(|_| "missing_fields")?;
+    let program = Pubkey::from_str(row["programId"].as_str().ok_or("missing_fields")?)
+        .map_err(|_| "missing_fields")?;
+    let mint_x = Pubkey::from_str(row["mintA"]["address"].as_str().ok_or("missing_fields")?)
+        .map_err(|_| "missing_fields")?;
+    let mint_y = Pubkey::from_str(row["mintB"]["address"].as_str().ok_or("missing_fields")?)
+        .map_err(|_| "missing_fields")?;
     if mint_x == mint_y {
-        return None;
+        return Err("identical_mints");
     }
     let dex = if program == RaydiumClmmAdapter::DEFAULT_PROGRAM_ID {
         "Raydium-CLMM"
@@ -1380,7 +1844,7 @@ fn pool_from_raydium(row: &Value, filters: &PoolScanFilters) -> Option<Inventory
     } else if program == StableAdapter::DEFAULT_PROGRAM_ID {
         "Raydium-Stable"
     } else {
-        return None;
+        return Err("unsupported_program");
     };
     // AMM v4 / Stable adapters quote classic SPL mints only (fail-closed at
     // exact-quote time on Token-2022 owners), so Token-2022-mint pools on
@@ -1397,15 +1861,15 @@ fn pool_from_raydium(row: &Value, filters: &PoolScanFilters) -> Option<Inventory
             .and_then(|raw| Pubkey::from_str(raw).ok())
             == Some(token_2022);
         if mint_a_is_2022 || mint_b_is_2022 {
-            return None;
+            return Err("token2022_mint_classic_only");
         }
     }
     let tvl = json_decimal_scaled(&row["tvl"], 0);
     let volume_24h = optional_decimal_scaled(&row["day"]["volume"], 0);
-    if !pool_passes_filters(tvl, volume_24h, raydium_fee_bps(row), filters) {
-        return None;
+    if let Some(reason) = filter_reject_reason(tvl, volume_24h, raydium_fee_bps(row), filters) {
+        return Err(reason);
     }
-    Some(InventoryPool {
+    Ok(InventoryPool {
         key,
         mint_x,
         mint_y,
@@ -1414,10 +1878,14 @@ fn pool_from_raydium(row: &Value, filters: &PoolScanFilters) -> Option<Inventory
     })
 }
 
-fn fetch_kamino_reserves(agent: &ureq::Agent) -> ArbResult<Vec<InventoryReserve>> {
+fn fetch_kamino_reserves(
+    agent: &ureq::Agent,
+    pacer: &mut DataApiPacer,
+) -> ArbResult<Vec<InventoryReserve>> {
     let markets = get_json(
         agent,
         "https://api.kamino.finance/v2/kamino-market?env=mainnet-beta",
+        pacer,
     )?;
     let rows = markets
         .as_array()
@@ -1443,7 +1911,7 @@ fn fetch_kamino_reserves(agent: &ureq::Agent) -> ArbResult<Vec<InventoryReserve>
         // Do not silently skip a market: fetch_and_write labels the inventory
         // complete, so every market discovered above must be represented or
         // the whole refresh fails and the previous inventory is retained.
-        let body = get_json(agent, &url).map_err(|error| {
+        let body = get_json(agent, &url, pacer).map_err(|error| {
             ArbError::Config(ConfigError::InvalidValue {
                 field: "DISCOVERY_INVENTORY_FILE",
                 reason: format!("failed to fetch Kamino reserves for market {market_id}: {error}"),
@@ -1589,8 +2057,16 @@ mod tests {
             "hasNextPage": false,
         });
         let mut out = Vec::new();
-        let terminal = process_meteora_page(&body, "Meteora-DLMM", 1, 100, &no_filters(), &mut out)
-            .expect("terminal page parses");
+        let terminal = process_meteora_page_counted(
+            &body,
+            "Meteora-DLMM",
+            1,
+            100,
+            &no_filters(),
+            &mut out,
+            &mut SourceFunnel::default(),
+        )
+        .expect("terminal page parses");
         assert!(terminal, "hasNextPage=false must mark the page terminal");
         assert_eq!(
             out.len(),
@@ -1608,8 +2084,16 @@ mod tests {
             "hasNextPage": true,
         });
         let mut out = Vec::new();
-        let terminal = process_meteora_page(&body, "Meteora-DLMM", 2, 100, &no_filters(), &mut out)
-            .expect("short page parses");
+        let terminal = process_meteora_page_counted(
+            &body,
+            "Meteora-DLMM",
+            2,
+            100,
+            &no_filters(),
+            &mut out,
+            &mut SourceFunnel::default(),
+        )
+        .expect("short page parses");
         assert!(
             terminal,
             "a short page is terminal even with hasNextPage=true"
@@ -1626,8 +2110,16 @@ mod tests {
             .collect();
         let body = json!({"data": rows, "hasNextPage": true});
         let mut out = Vec::new();
-        let terminal = process_meteora_page(&body, "Meteora-DLMM", 1, 3, &no_filters(), &mut out)
-            .expect("full page parses");
+        let terminal = process_meteora_page_counted(
+            &body,
+            "Meteora-DLMM",
+            1,
+            3,
+            &no_filters(),
+            &mut out,
+            &mut SourceFunnel::default(),
+        )
+        .expect("full page parses");
         assert!(
             !terminal,
             "a full page with hasNextPage=true is not terminal"
@@ -1639,8 +2131,16 @@ mod tests {
     fn meteora_empty_page_is_terminal_without_rows() {
         let body = json!({"data": [], "hasNextPage": true});
         let mut out = Vec::new();
-        let terminal = process_meteora_page(&body, "Meteora-DLMM", 3, 100, &no_filters(), &mut out)
-            .expect("empty page parses");
+        let terminal = process_meteora_page_counted(
+            &body,
+            "Meteora-DLMM",
+            3,
+            100,
+            &no_filters(),
+            &mut out,
+            &mut SourceFunnel::default(),
+        )
+        .expect("empty page parses");
         assert!(terminal, "an empty page is terminal");
         assert!(out.is_empty());
     }
@@ -1661,11 +2161,27 @@ mod tests {
             "hasNextPage": false,
         });
         let mut out = Vec::new();
-        let terminal1 = process_meteora_page(&page1, "Meteora-DLMM", 1, 3, &no_filters(), &mut out)
-            .expect("page 1 parses");
+        let terminal1 = process_meteora_page_counted(
+            &page1,
+            "Meteora-DLMM",
+            1,
+            3,
+            &no_filters(),
+            &mut out,
+            &mut SourceFunnel::default(),
+        )
+        .expect("page 1 parses");
         assert!(!terminal1);
-        let terminal2 = process_meteora_page(&page2, "Meteora-DLMM", 2, 3, &no_filters(), &mut out)
-            .expect("page 2 parses");
+        let terminal2 = process_meteora_page_counted(
+            &page2,
+            "Meteora-DLMM",
+            2,
+            3,
+            &no_filters(),
+            &mut out,
+            &mut SourceFunnel::default(),
+        )
+        .expect("page 2 parses");
         assert!(terminal2);
         assert_eq!(
             out.len(),
@@ -1678,9 +2194,16 @@ mod tests {
     fn meteora_page_without_data_array_is_an_error() {
         let body = json!({"hasNextPage": false});
         let mut out = Vec::new();
-        assert!(
-            process_meteora_page(&body, "Meteora-DLMM", 1, 100, &no_filters(), &mut out).is_err()
-        );
+        assert!(process_meteora_page_counted(
+            &body,
+            "Meteora-DLMM",
+            1,
+            100,
+            &no_filters(),
+            &mut out,
+            &mut SourceFunnel::default()
+        )
+        .is_err());
     }
 
     #[test]
@@ -1744,7 +2267,7 @@ mod tests {
                 "day": {"volume": "10000"},
             })
         };
-        let amm_v4 = pool_from_raydium(
+        let amm_v4 = pool_from_raydium_counted(
             &mk(
                 &AmmV4Adapter::DEFAULT_PROGRAM_ID.to_string(),
                 "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
@@ -1754,7 +2277,7 @@ mod tests {
         .expect("classic AMMv4 pool accepted");
         assert_eq!(amm_v4.dex, "Raydium-AMMv4");
         assert_eq!(amm_v4.rank, 10_000, "rank = tvl (depth only, no volume)");
-        let stable = pool_from_raydium(
+        let stable = pool_from_raydium_counted(
             &mk(
                 &StableAdapter::DEFAULT_PROGRAM_ID.to_string(),
                 "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
@@ -1764,7 +2287,7 @@ mod tests {
         .expect("classic Stable pool accepted");
         assert_eq!(stable.dex, "Raydium-Stable");
         assert!(
-            pool_from_raydium(
+            pool_from_raydium_counted(
                 &mk(
                     &AmmV4Adapter::DEFAULT_PROGRAM_ID.to_string(),
                     "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
@@ -1775,7 +2298,7 @@ mod tests {
             "Token-2022 mint on classic-only AMMv4 must be skipped"
         );
         assert!(
-            pool_from_raydium(
+            pool_from_raydium_counted(
                 &mk(
                     &RaydiumClmmAdapter::DEFAULT_PROGRAM_ID.to_string(),
                     "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
@@ -1800,19 +2323,19 @@ mod tests {
             "feeRate": 2500,
         });
         assert!(
-            pool_from_raydium(&row, &filters).is_none(),
+            pool_from_raydium_counted(&row, &filters).is_none(),
             "2500 bps fee exceeds the 250 bps cap"
         );
         let mut cheap = row.clone();
         cheap["feeRate"] = json!(0.0025);
         assert!(
-            pool_from_raydium(&cheap, &filters).is_some(),
+            pool_from_raydium_counted(&cheap, &filters).is_some(),
             "0.0025 fraction == 25 bps passes the cap"
         );
         let mut low_tvl = cheap.clone();
         low_tvl["tvl"] = json!("100");
         assert!(
-            pool_from_raydium(&low_tvl, &filters).is_none(),
+            pool_from_raydium_counted(&low_tvl, &filters).is_none(),
             "tvl below the $50,000 deep-pool floor is filtered"
         );
     }
@@ -1828,16 +2351,16 @@ mod tests {
             "total_fee_pct": 0.25,
             "pool_type": "constantProduct",
         });
-        let pool = pool_from_damm_v1(&row, &filters).expect("CP DAMM-V1 pool accepted");
+        let pool = pool_from_damm_v1_counted(&row, &filters).expect("CP DAMM-V1 pool accepted");
         assert_eq!(pool.dex, "DAMM-V1");
         assert_eq!(pool.rank, 60_000, "rank = tvl (depth only, no volume)");
         let mut stable = row.clone();
         stable["pool_type"] = json!("Stable");
-        assert!(pool_from_damm_v1(&stable, &filters).is_none());
+        assert!(pool_from_damm_v1_counted(&stable, &filters).is_none());
         let mut pricey = row;
         pricey["total_fee_pct"] = json!(3.0);
         assert!(
-            pool_from_damm_v1(&pricey, &filters).is_none(),
+            pool_from_damm_v1_counted(&pricey, &filters).is_none(),
             "3.0% == 300 bps exceeds the 250 bps cap"
         );
     }
@@ -2388,5 +2911,207 @@ mod tests {
             .iter()
             .filter(|l| l.loan_mint == usdc)
             .all(|l| l.flash_reserve == main_liquid_key));
+    }
+
+    #[test]
+    fn rate_bucket_enforces_ten_rps_and_refills() {
+        let start = std::time::Instant::now();
+        let mut bucket = RateBucket::new(10, start);
+        for _ in 0..10 {
+            assert!(bucket.try_acquire(start).is_ok());
+        }
+        // 11th request at the same instant must wait ~100ms for a token.
+        let wait = bucket.try_acquire(start).expect_err("bucket must be empty");
+        assert!(wait >= Duration::from_millis(50) && wait <= Duration::from_millis(150));
+        // After 250ms, at least two fresh tokens are available.
+        let later = start + Duration::from_millis(250);
+        assert!(bucket.try_acquire(later).is_ok());
+        assert!(bucket.try_acquire(later).is_ok());
+    }
+
+    #[test]
+    fn circuit_breaker_opens_after_threshold_and_half_opens_after_cooldown() {
+        let start = std::time::Instant::now();
+        let mut breaker = HostBreaker {
+            state: BreakerState::Closed,
+            consecutive_failures: 0,
+        };
+        for _ in 0..BREAKER_FAILURE_THRESHOLD {
+            assert!(breaker.allow(start));
+            breaker.record_failure(start);
+        }
+        assert!(!breaker.allow(start), "breaker must open at threshold");
+        let after_cooldown = start + BREAKER_COOLDOWN + Duration::from_millis(1);
+        assert!(breaker.allow(after_cooldown), "half-open probe allowed");
+        breaker.record_success();
+        assert_eq!(breaker.consecutive_failures, 0);
+        assert!(breaker.allow(after_cooldown));
+    }
+
+    #[test]
+    fn pacer_cache_honors_ttl_and_disabled_mode() {
+        let start = std::time::Instant::now();
+        let mut pacer = DataApiPacer {
+            bucket: RateBucket::new(10, start),
+            breakers: HashMap::new(),
+            cache: HashMap::new(),
+            cache_ttl: Duration::from_secs(300),
+        };
+        let url = "https://damm-v2.datapi.meteora.ag/pools?page=1&page_size=100";
+        assert!(pacer.cache_get(url, start).is_none());
+        pacer.cache_put(url, json!({"data": []}), start);
+        assert!(pacer
+            .cache_get(url, start + Duration::from_secs(299))
+            .is_some());
+        assert!(pacer
+            .cache_get(url, start + Duration::from_secs(301))
+            .is_none());
+        // TTL 0 disables the cache entirely.
+        assert_eq!(page_cache_ttl_from_value(Some("0")), Duration::ZERO);
+        assert_eq!(
+            page_cache_ttl_from_value(Some("bogus")),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            page_cache_ttl_from_value(Some("99999")),
+            Duration::from_secs(3_600)
+        );
+    }
+
+    #[test]
+    fn pacer_limits_only_meteora_hosts() {
+        assert!(DataApiPacer::rate_limited(
+            "https://damm-v2.datapi.meteora.ag/pools"
+        ));
+        assert!(DataApiPacer::rate_limited(
+            "https://dlmm.datapi.meteora.ag/pools"
+        ));
+        assert!(!DataApiPacer::rate_limited(
+            "https://api-v3.raydium.io/pools/info/list"
+        ));
+        assert!(!DataApiPacer::rate_limited(
+            "https://api.kamino.finance/v2/kamino-market"
+        ));
+        assert_eq!(
+            DataApiPacer::host_of("https://user:pass@damm-v2.datapi.meteora.ag:8443/pools"),
+            "damm-v2.datapi.meteora.ag"
+        );
+    }
+
+    #[test]
+    fn retry_classification_and_backoff_bounds() {
+        assert!(retryable_status(429));
+        assert!(retryable_status(500));
+        assert!(retryable_status(503));
+        assert!(!retryable_status(404));
+        assert!(!retryable_status(400));
+        // Retry-After is honored but capped at 60s.
+        assert_eq!(
+            retry_backoff(0, "https://x.example/p", Some(Duration::from_secs(5))),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            retry_backoff(0, "https://x.example/p", Some(Duration::from_secs(600))),
+            Duration::from_secs(60)
+        );
+        // Exponential base with deterministic jitter in [0,250ms).
+        let first = retry_backoff(1, "https://x.example/p", None);
+        let repeat = retry_backoff(1, "https://x.example/p", None);
+        assert_eq!(first, repeat, "jitter must be deterministic");
+        assert!(first >= Duration::from_millis(500) && first < Duration::from_millis(750));
+        let later = retry_backoff(4, "https://x.example/p", None);
+        assert!(later >= Duration::from_millis(4_000) && later < Duration::from_millis(4_250));
+    }
+
+    #[test]
+    fn dedupe_inventory_pools_keeps_first_per_key_and_dex() {
+        let key = Pubkey::new_from_array([7; 32]);
+        let other = Pubkey::new_from_array([8; 32]);
+        let pools = vec![
+            pool(key, other, key, "DAMM-V2"),
+            pool(key, other, key, "DAMM-V2"),
+            pool(key, other, key, "Meteora-DLMM"),
+            pool(other, key, key, "DAMM-V2"),
+        ];
+        let (deduped, dropped) = dedupe_inventory_pools(pools);
+        assert_eq!(deduped.len(), 3);
+        assert_eq!(dropped, 1);
+        assert_eq!(deduped[0].dex, "DAMM-V2");
+        assert_eq!(deduped[1].dex, "Meteora-DLMM");
+    }
+
+    #[test]
+    fn filter_reject_reason_attributes_first_reject_in_order() {
+        let filters = PoolScanFilters::default();
+        // TVL missing beats everything.
+        assert_eq!(
+            filter_reject_reason(None, Some(0), Some(9_999), &filters),
+            Some("tvl_missing")
+        );
+        assert_eq!(
+            filter_reject_reason(Some(1), Some(0), Some(9_999), &filters),
+            Some("tvl_below_floor")
+        );
+        assert_eq!(
+            filter_reject_reason(Some(50_000), Some(0), Some(9_999), &filters),
+            Some("volume_below_floor")
+        );
+        assert_eq!(
+            filter_reject_reason(Some(50_000), Some(5_000), Some(251), &filters),
+            Some("fee_above_cap")
+        );
+        assert_eq!(
+            filter_reject_reason(Some(50_000), Some(5_000), Some(250), &filters),
+            None
+        );
+        // Floors disabled (0): missing TVL passes.
+        let open = PoolScanFilters {
+            min_tvl_usd: 0,
+            min_volume_24h_usd: 0,
+            max_pool_fee_bps: u128::MAX,
+        };
+        assert_eq!(filter_reject_reason(None, None, None, &open), None);
+    }
+
+    #[test]
+    fn meteora_page_funnel_invariant_holds() {
+        // One row per rejection class + one kept row; funnel invariant
+        // rows == parsed + rejected + dedupe must hold exactly.
+        let key = Pubkey::new_from_array([9; 32]);
+        let mint_x = Pubkey::new_from_array([10; 32]);
+        let mint_y = Pubkey::new_from_array([11; 32]);
+        let kept = json!({
+            "address": key.to_string(),
+            "token_x": {"address": mint_x.to_string()},
+            "token_y": {"address": mint_y.to_string()},
+            "tvl": "100000",
+            "volume": {"24h": "10000"},
+        });
+        let blacklisted = json!({
+            "address": Pubkey::new_unique().to_string(),
+            "is_blacklisted": true,
+        });
+        let body = json!({
+            "data": [kept, blacklisted],
+            "hasNextPage": false,
+        });
+        let mut out = Vec::new();
+        let mut funnel = SourceFunnel::default();
+        let terminal = process_meteora_page_counted(
+            &body,
+            "Meteora-DLMM",
+            1,
+            100,
+            &PoolScanFilters::default(),
+            &mut out,
+            &mut funnel,
+        )
+        .expect("page must process");
+        assert!(terminal);
+        assert_eq!(funnel.rows_fetched, 2);
+        assert_eq!(funnel.parsed, 1);
+        assert_eq!(funnel.rejected.get("blacklisted"), Some(&1));
+        assert!(funnel.invariant_holds());
+        assert_eq!(out.len(), 1);
     }
 }

@@ -1,0 +1,1340 @@
+{
+ "generated_from": "analyze_offline.py (offline, existing files only)",
+ "normalization": "WSOL So111...12 canonical SOL/WSOL; pair key sorted mints",
+ "dataset_inventory_count": 73,
+ "summaries": [
+  {
+   "file": "artifacts/shadow-2hop-targeted-20261229.jsonl",
+   "bytes": 3430787,
+   "mtime_utc": "2026-12-29T12:14:09.079666+00:00",
+   "json_records": 2531,
+   "events": {
+    "scanner_started": 1,
+    "route_reevaluated": 2500,
+    "scanner_heartbeat": 30
+   },
+   "first_ts_ns": 1798545548923054300,
+   "last_ts_ns": 1798546449082288000,
+   "started_inventory_coverage": {
+    "active_loan_mints": 187,
+    "active_reserve_accounts": 187,
+    "candidate_universe_scope": "explicitly_selected_pools_and_reserves_only",
+    "complete": false,
+    "exact_quote_live_state_revalidation": true,
+    "full_live_program_discovery_performed": false,
+    "inventory_refresh_enabled": false,
+    "pool_count": 9305,
+    "reserve_count": 306,
+    "source": "targeted-local-inventory"
+   },
+   "started_candidate_routes": 1315,
+   "started_pending": 1315,
+   "last_event": "scanner_heartbeat",
+   "last_rejection_counters": {
+    "discovery_funnel_pools.dormant_pool_count": 40500,
+    "discovery_funnel_pools.entry_dedupe_dropped": 0,
+    "discovery_funnel_pools.entry_selection_cap_dropped": 0,
+    "discovery_funnel_pools.entry_selection_dedupe_dropped": 0,
+    "discovery_funnel_pools.unknown_vault_pool_count": 0
+   }
+  },
+  {
+   "file": "artifacts/mainnet-shadow-postfix-20261227.json",
+   "bytes": 1363492,
+   "mtime_utc": "2026-12-27T02:08:36.320466+00:00",
+   "discovered_pool_count": 10655,
+   "discovered_by_dex": {
+    "DAMM-V2": 3000,
+    "Meteora-DLMM": 4999,
+    "Raydium-CLMM": 2000,
+    "Raydium-CPMM": 656
+   },
+   "monitored_pool_count": 10655,
+   "candidate_route_count_field": 100,
+   "candidate_routes_len": 100,
+   "exact_evaluated_route_count": 12,
+   "exact_quote_evaluations_len": 100,
+   "fully_costed_candidate_count": 0,
+   "positive_candidate_count": 0,
+   "positive_route_measurements_len": 0,
+   "positive_candidate_measurements_len": 0,
+   "final_unique_route_status_counts": {
+    "awaiting_exact_quote": 88,
+    "no_positive_size_after_modeled_costs": 12
+   },
+   "final_unique_route_rejection_reason_counts": {
+    "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 12
+   },
+   "discovery_funnel": {
+    "awaiting_exact_quote": 88,
+    "cost_complete": 0,
+    "deferred": 0,
+    "discovered": 100,
+    "evaluated": 12,
+    "hydrated": null,
+    "in_flight": 88,
+    "no_positive_size_after_modeled_costs": 12,
+    "positive": 0,
+    "positive_below_minimum_net_profit_floor": 0,
+    "positive_estimate_costs_incomplete": 0,
+    "positive_requires_simulation": 0,
+    "positive_simulation_failed": 0,
+    "positive_simulation_passed": 0,
+    "price_impact_rejected": 0,
+    "price_impact_unknown": 0,
+    "queued": 0,
+    "quote_rejected": 0,
+    "quoted": 12,
+    "rejected": 12,
+    "schedulable": 100
+   },
+   "inventory_coverage": {
+    "active_loan_mints": 242,
+    "active_reserve_accounts": 242,
+    "candidate_universe_scope": "explicitly_selected_pools_and_reserves_only",
+    "complete": false,
+    "exact_quote_live_state_revalidation": true,
+    "full_live_program_discovery_performed": false,
+    "inventory_refresh_enabled": false,
+    "pool_count": 10655,
+    "reserve_count": 306,
+    "source": "targeted-local-inventory"
+   },
+   "mint_pairs_with_multiple_pools": 785,
+   "max_route_hops": 3,
+   "cluster": "mainnet-beta",
+   "initial_candidate_materialization_elapsed_us": 6552,
+   "inventory_discovery_elapsed_us": 6196605,
+   "quote_results_accepted_by_newer_snapshot_slot": 12,
+   "route_build_elapsed_us": 3163600,
+   "scanner_elapsed_us": 890217306,
+   "websocket_watch_elapsed_us": 780003504,
+   "ws_head_slot": 486421949,
+   "ws_last_observed_slot": 486421949,
+   "ws_latest_pool_account_update_slot": 486421944,
+   "ws_slot_notifications": 4205,
+   "ws_watch_seconds": 180,
+   "candidate_route_dex_legs": {
+    "Meteora-DLMM": 130,
+    "DAMM-V2": 6,
+    "Raydium-CLMM": 62,
+    "Raydium-CPMM": 2
+   },
+   "candidate_route_hops": {
+    "2": 58,
+    "3": 42
+   },
+   "candidate_unique_pools_in_routes": 83,
+   "route_slot_min": 486421089,
+   "route_slot_max": 486424603,
+   "exact_eval_status_reason_top": {
+    "awaiting_exact_quote/candidate_is_queued_for_the_unified_route_evaluation_queue": 88,
+    "no_positive_size_after_modeled_costs/no_evaluated_loan_size_has_positive_profit_after_modeled_cos": 12
+   },
+   "exact_eval_numeric_keys": {
+    "after_modeled_costs_edge_bps": 12,
+    "all_quote_accounts_same_slot": 12,
+    "analytical_curve_segments": 12,
+    "base_fee_lamports": 12,
+    "best_evaluated_loan_amount_raw": 12,
+    "configured_max_notional_raw_cap": 12,
+    "continuous_model_maximum_proven_within_certified_feasible_domain": 12,
+    "costs_complete": 12,
+    "effective_flash_loan_fee_sf": 12,
+    "effective_max_borrow_amount_raw": 12,
+    "evaluation_latency_ms": 12,
+    "exact_quote_attempted": 12,
+    "exact_selected_route_quotes": 12,
+    "flash_loan_fee_raw": 12,
+    "flash_loan_fee_sf": 12,
+    "flash_reserve_available_raw": 12,
+    "global_integer_domain_maximum_proven": 12,
+    "gross_edge_bps": 12,
+    "intermediate_mint_decimals": 12,
+    "jito_tip_lamports": 12,
+    "leg_a_amount_out_raw": 12,
+    "leg_a_creator_fee_raw": 12,
+    "leg_a_fee_raw": 12,
+    "leg_a_input_transfer_fee_raw": 12,
+    "leg_a_output_transfer_fee_raw": 12,
+    "leg_a_protocol_fee_raw": 12,
+    "leg_b_amount_out_raw": 12,
+    "leg_b_creator_fee_raw": 12,
+    "leg_b_fee_raw": 12,
+    "leg_b_input_transfer_fee_raw": 12
+   }
+  },
+  {
+   "file": "artifacts/local-shadow-watch-full-20261223.json",
+   "bytes": 2343023,
+   "mtime_utc": "2026-12-23T22:02:42.410261+00:00",
+   "discovered_pool_count": 10655,
+   "discovered_by_dex": {
+    "DAMM-V2": 3000,
+    "Meteora-DLMM": 4999,
+    "Raydium-CLMM": 2000,
+    "Raydium-CPMM": 656
+   },
+   "monitored_pool_count": 10655,
+   "candidate_route_count_field": 250,
+   "candidate_routes_len": 200,
+   "exact_evaluated_route_count": 22,
+   "exact_quote_evaluations_len": 250,
+   "fully_costed_candidate_count": 0,
+   "positive_candidate_count": 0,
+   "positive_route_measurements_len": 0,
+   "positive_candidate_measurements_len": 0,
+   "final_unique_route_status_counts": {
+    "awaiting_exact_quote": 220,
+    "marginal_spread_rejected": 8,
+    "no_positive_size_after_modeled_costs": 13,
+    "quote_rejected": 9
+   },
+   "final_unique_route_rejection_reason_counts": {
+    "Kamino WSOL valuation failed for loan mint A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS (Kamino lamport valuation failed (WSOL reserve d4A2prbA2whesmvHaL88BH6Ewn5N4bTSU2Ze8P6Bc4Q, loan reserve": 1,
+    "Kamino WSOL valuation failed for loan mint cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij (Kamino lamport valuation failed (WSOL reserve d4A2prbA2whesmvHaL88BH6Ewn5N4bTSU2Ze8P6Bc4Q, loan reserve ": 1,
+    "fee_free_marginal_prices_do_not_cover_the_flash_loan_fee": 8,
+    "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 13,
+    "optimizer: no feasible multi-hop loan amount in [2, 1800111430900]: evaluated 0, infeasible 1, impact_rejected 0, impact_unknown 0; first failure: amount 2: protocol: mint 2b1kV6DkPAnxd5ixfnxC": 1,
+    "optimizer: no feasible multi-hop loan amount in [2, 564192655612]: evaluated 0, infeasible 1, impact_rejected 0, impact_unknown 0; first failure: amount 2: protocol: mint XsCPL9dNWBMvFtTmwcCA5": 1,
+    "optimizer: no feasible multi-hop loan amount in [2, 564192655612]: evaluated 0, infeasible 1, impact_rejected 0, impact_unknown 0; first failure: amount 2: risk rejection: pool inactive or inc": 1,
+    "optimizer: no feasible multi-hop loan amount in [2, 56712437226]: evaluated 0, infeasible 1, impact_rejected 0, impact_unknown 0; first failure: amount 2: protocol: mint XsbEhLAtcf6HdfpFZ5xEMd": 1,
+    "optimizer: no feasible multi-hop loan amount in [2, 8923568663701]: evaluated 189, infeasible 1536, impact_rejected 189, impact_unknown 0; first failure: amount 2: routing: hop 0 pool DTiBAEcw": 1,
+    "snapshot: snapshot stale: age 1 slots": 1,
+    "state: state marked uncertain after provider gap; rebuild required": 1
+   },
+   "discovery_funnel": {
+    "awaiting_exact_quote": 220,
+    "cost_complete": 0,
+    "deferred": 0,
+    "discovered": 250,
+    "evaluated": 30,
+    "hydrated": null,
+    "in_flight": 12,
+    "no_positive_size_after_modeled_costs": 13,
+    "positive": 0,
+    "positive_below_minimum_net_profit_floor": 0,
+    "positive_estimate_costs_incomplete": 0,
+    "positive_requires_simulation": 0,
+    "positive_simulation_failed": 0,
+    "positive_simulation_passed": 0,
+    "price_impact_rejected": 0,
+    "price_impact_unknown": 0,
+    "queued": 208,
+    "quote_rejected": 9,
+    "quoted": 21,
+    "rejected": 22,
+    "schedulable": 250
+   },
+   "inventory_coverage": {
+    "active_loan_mints": 240,
+    "active_reserve_accounts": 240,
+    "candidate_universe_scope": "explicitly_selected_pools_and_reserves_only",
+    "complete": false,
+    "exact_quote_live_state_revalidation": true,
+    "full_live_program_discovery_performed": false,
+    "inventory_refresh_enabled": false,
+    "pool_count": 10655,
+    "reserve_count": 306,
+    "source": "targeted-local-inventory"
+   },
+   "mint_pairs_with_multiple_pools": 785,
+   "max_route_hops": 3,
+   "cluster": "mainnet-beta",
+   "initial_candidate_materialization_elapsed_us": 5652,
+   "inventory_discovery_elapsed_us": 7586998,
+   "quote_results_accepted_by_newer_snapshot_slot": 5,
+   "route_build_elapsed_us": 686289,
+   "scanner_elapsed_us": 163461436,
+   "websocket_watch_elapsed_us": 119886442,
+   "ws_head_slot": 485157604,
+   "ws_last_observed_slot": 485157604,
+   "ws_latest_pool_account_update_slot": 485157603,
+   "ws_slot_notifications": 567,
+   "ws_watch_seconds": 30,
+   "candidate_route_dex_legs": {
+    "Meteora-DLMM": 223,
+    "DAMM-V2": 5,
+    "Raydium-CLMM": 170,
+    "Raydium-CPMM": 2
+   },
+   "candidate_route_hops": {
+    "2": 137,
+    "3": 63
+   },
+   "candidate_unique_pools_in_routes": 99,
+   "route_slot_min": 485157361,
+   "route_slot_max": 485158016,
+   "exact_eval_status_reason_top": {
+    "awaiting_exact_quote/candidate_is_queued_for_the_unified_route_evaluation_queue": 218,
+    "no_positive_size_after_modeled_costs/no_evaluated_loan_size_has_positive_profit_after_modeled_cos": 13,
+    "marginal_spread_rejected/fee_free_marginal_prices_do_not_cover_the_flash_loan_fee": 8,
+    "awaiting_exact_quote/websocket_account_update": 2,
+    "quote_rejected/optimizer: no feasible multi-hop loan amount in [2, 56419265": 2,
+    "quote_rejected/optimizer: no feasible multi-hop loan amount in [2, 56712437": 1,
+    "quote_rejected/optimizer: no feasible multi-hop loan amount in [2, 89235686": 1,
+    "quote_rejected/optimizer: no feasible multi-hop loan amount in [2, 18001114": 1,
+    "quote_rejected/Kamino WSOL valuation failed for loan mint cbbtcf3aa214zXHbi": 1,
+    "quote_rejected/snapshot: snapshot stale: age 1 slots": 1
+   },
+   "exact_eval_numeric_keys": {
+    "all_quote_accounts_same_slot": 21,
+    "effective_flash_loan_fee_sf": 21,
+    "exact_quote_attempted": 21,
+    "flash_loan_fee_sf": 21,
+    "flash_reserve_available_raw": 21,
+    "marginal_spread_evaluated_before_sizing": 21,
+    "minimum_flash_loan_fee_sf": 21,
+    "optimizer_elapsed_ns": 21,
+    "optimizer_exact_amount_evaluations": 21,
+    "profitable_loan_amount_available": 21,
+    "quote_slot": 21,
+    "reserve_flash_loan_fee_sf": 21,
+    "route_hop_count": 21,
+    "after_modeled_costs_edge_bps": 13,
+    "analytical_curve_segments": 13,
+    "best_evaluated_loan_amount_raw": 13,
+    "configured_max_notional_raw_cap": 13,
+    "continuous_model_maximum_proven_within_certified_feasible_domain": 13,
+    "costs_complete": 13,
+    "effective_max_borrow_amount_raw": 13,
+    "exact_selected_route_quotes": 13,
+    "flash_loan_fee_raw": 13,
+    "global_integer_domain_maximum_proven": 13,
+    "gross_edge_bps": 13,
+    "intermediate_mint_decimals": 13,
+    "jito_tip_lamports": 13,
+    "leg_a_amount_out_raw": 13,
+    "leg_a_creator_fee_raw": 13,
+    "leg_a_fee_raw": 13,
+    "leg_a_input_transfer_fee_raw": 13
+   }
+  },
+  {
+   "file": "artifacts/local-shadow-watch-smoke-20261223.json",
+   "bytes": 10793,
+   "mtime_utc": "2026-12-23T21:49:03.905793+00:00",
+   "discovered_pool_count": 240,
+   "discovered_by_dex": {
+    "DAMM-V2": 80,
+    "Meteora-DLMM": 80,
+    "Raydium-CLMM": 71,
+    "Raydium-CPMM": 9
+   },
+   "monitored_pool_count": 240,
+   "candidate_route_count_field": 0,
+   "candidate_routes_len": 0,
+   "exact_evaluated_route_count": 0,
+   "exact_quote_evaluations_len": 0,
+   "fully_costed_candidate_count": 0,
+   "positive_candidate_count": 0,
+   "positive_route_measurements_len": 0,
+   "positive_candidate_measurements_len": 0,
+   "final_unique_route_status_counts": {},
+   "final_unique_route_rejection_reason_counts": {},
+   "discovery_funnel": {
+    "awaiting_exact_quote": 0,
+    "cost_complete": 0,
+    "deferred": 0,
+    "discovered": 0,
+    "evaluated": 0,
+    "hydrated": null,
+    "in_flight": 0,
+    "no_positive_size_after_modeled_costs": 0,
+    "positive": 0,
+    "positive_below_minimum_net_profit_floor": 0,
+    "positive_estimate_costs_incomplete": 0,
+    "positive_requires_simulation": 0,
+    "positive_simulation_failed": 0,
+    "positive_simulation_passed": 0,
+    "price_impact_rejected": 0,
+    "price_impact_unknown": 0,
+    "queued": 0,
+    "quote_rejected": 0,
+    "quoted": 0,
+    "rejected": 0,
+    "schedulable": 0
+   },
+   "inventory_coverage": {
+    "active_loan_mints": 240,
+    "active_reserve_accounts": 240,
+    "candidate_universe_scope": "explicitly_selected_pools_and_reserves_only",
+    "complete": false,
+    "exact_quote_live_state_revalidation": true,
+    "full_live_program_discovery_performed": false,
+    "inventory_refresh_enabled": false,
+    "pool_count": 240,
+    "reserve_count": 306,
+    "source": "targeted-local-inventory"
+   },
+   "mint_pairs_with_multiple_pools": 0,
+   "max_route_hops": 3,
+   "cluster": "mainnet-beta",
+   "initial_candidate_materialization_elapsed_us": 74,
+   "inventory_discovery_elapsed_us": 1631322,
+   "quote_results_accepted_by_newer_snapshot_slot": 0,
+   "route_build_elapsed_us": 3139,
+   "scanner_elapsed_us": 33662520,
+   "websocket_watch_elapsed_us": 15009557,
+   "ws_head_slot": 485154254,
+   "ws_last_observed_slot": 485154254,
+   "ws_latest_pool_account_update_slot": 485154236,
+   "ws_slot_notifications": 204,
+   "ws_watch_seconds": 15,
+   "candidate_route_dex_legs": {},
+   "candidate_route_hops": {},
+   "candidate_unique_pools_in_routes": 0,
+   "route_slot_min": null,
+   "route_slot_max": null,
+   "exact_eval_status_reason_top": {},
+   "exact_eval_numeric_keys": {}
+  },
+  {
+   "file": "artifacts/dlmm-2pool-scan2-20261223.json",
+   "bytes": 6999715,
+   "mtime_utc": "2026-12-23T16:41:10.096728+00:00",
+   "discovered_pool_count": 10655,
+   "discovered_by_dex": {
+    "DAMM-V2": 3000,
+    "Meteora-DLMM": 4999,
+    "Raydium-CLMM": 2000,
+    "Raydium-CPMM": 656
+   },
+   "monitored_pool_count": 10655,
+   "candidate_route_count_field": 1414,
+   "candidate_routes_len": 200,
+   "exact_evaluated_route_count": 1414,
+   "exact_quote_evaluations_len": 1414,
+   "fully_costed_candidate_count": 0,
+   "positive_candidate_count": 0,
+   "positive_route_measurements_len": 0,
+   "positive_candidate_measurements_len": 0,
+   "final_unique_route_status_counts": {
+    "quote_rejected": 1414
+   },
+   "final_unique_route_rejection_reason_counts": {
+    "live account state is uncertain (WebSocket provider ws:mainnet.helius-rpc.com disconnected: slotSubscribe stream ended); RPC recovery is required before quoting": 1414
+   },
+   "discovery_funnel": {
+    "awaiting_exact_quote": 0,
+    "cost_complete": 0,
+    "deferred": 0,
+    "discovered": 1414,
+    "evaluated": 1414,
+    "hydrated": null,
+    "in_flight": 0,
+    "no_positive_size_after_modeled_costs": 0,
+    "positive": 0,
+    "positive_below_minimum_net_profit_floor": 0,
+    "positive_estimate_costs_incomplete": 0,
+    "positive_requires_simulation": 0,
+    "positive_simulation_failed": 0,
+    "positive_simulation_passed": 0,
+    "price_impact_rejected": 0,
+    "price_impact_unknown": 0,
+    "queued": 0,
+    "quote_rejected": 1414,
+    "quoted": 0,
+    "rejected": 1414,
+    "schedulable": 1414
+   },
+   "inventory_coverage": {
+    "active_loan_mints": 240,
+    "active_reserve_accounts": 240,
+    "candidate_universe_scope": "explicitly_selected_pools_and_reserves_only",
+    "complete": false,
+    "exact_quote_live_state_revalidation": true,
+    "full_live_program_discovery_performed": false,
+    "inventory_refresh_enabled": false,
+    "pool_count": 10655,
+    "reserve_count": 306,
+    "source": "targeted-local-inventory"
+   },
+   "mint_pairs_with_multiple_pools": 785,
+   "max_route_hops": 2,
+   "cluster": "mainnet-beta",
+   "initial_candidate_materialization_elapsed_us": 5214,
+   "inventory_discovery_elapsed_us": 11701467,
+   "quote_results_accepted_by_newer_snapshot_slot": 1,
+   "route_build_elapsed_us": 61678,
+   "scanner_elapsed_us": 485577669,
+   "websocket_watch_elapsed_us": 420005825,
+   "ws_head_slot": 485068156,
+   "ws_last_observed_slot": 485068156,
+   "ws_slot_notifications": 5513,
+   "ws_watch_seconds": 420,
+   "candidate_route_dex_legs": {
+    "DAMM-V2": 66,
+    "Meteora-DLMM": 151,
+    "Raydium-CLMM": 140,
+    "Raydium-CPMM": 43
+   },
+   "candidate_route_hops": {
+    "2": 200
+   },
+   "candidate_unique_pools_in_routes": 52,
+   "route_slot_min": null,
+   "route_slot_max": null,
+   "exact_eval_status_reason_top": {
+    "quote_rejected/live account state is uncertain (WebSocket provider ws:mainn": 1414
+   },
+   "exact_eval_numeric_keys": {}
+  },
+  {
+   "file": "artifacts/meteora-2pool-scan-20261223.json",
+   "bytes": 3772807,
+   "mtime_utc": "2026-12-23T14:49:38.486499+00:00",
+   "discovered_pool_count": 10655,
+   "discovered_by_dex": {
+    "DAMM-V2": 3000,
+    "Meteora-DLMM": 4999,
+    "Raydium-CLMM": 2000,
+    "Raydium-CPMM": 656
+   },
+   "monitored_pool_count": 10655,
+   "candidate_route_count_field": 1478,
+   "candidate_routes_len": 200,
+   "exact_evaluated_route_count": 10,
+   "exact_quote_evaluations_len": 1478,
+   "fully_costed_candidate_count": 0,
+   "positive_candidate_count": 0,
+   "positive_route_measurements_len": 0,
+   "positive_candidate_measurements_len": 0,
+   "final_unique_route_status_counts": {
+    "awaiting_exact_quote": 1454,
+    "marginal_spread_rejected": 14,
+    "no_positive_size_after_modeled_costs": 4,
+    "quote_rejected": 6
+   },
+   "final_unique_route_rejection_reason_counts": {
+    "fee_free_marginal_prices_do_not_cover_the_flash_loan_fee": 14,
+    "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 4,
+    "optimizer: no feasible multi-hop loan amount in [2, 141304704747046]: evaluated 1, infeasible 1536, impact_rejected 1, impact_unknown 0; first failure: amount 2: routing: hop 1 pool 6a7EnjAoiR": 1,
+    "optimizer: no feasible multi-hop loan amount in [2, 17617674980]: evaluated 0, infeasible 1, impact_rejected 0, impact_unknown 0; first failure: amount 2: risk rejection: pool inactive or inco": 1,
+    "optimizer: no feasible multi-hop loan amount in [2, 262061793970262]: evaluated 347, infeasible 1536, impact_rejected 347, impact_unknown 0; first failure: amount 2: protocol: pool state: pool": 1,
+    "optimizer: no feasible multi-hop loan amount in [2, 5548565945828]: evaluated 0, infeasible 1, impact_rejected 0, impact_unknown 0; first failure: amount 2: risk rejection: pool inactive or in": 1,
+    "snapshot: snapshot stale: age 26 slots": 1,
+    "snapshot: snapshot stale: age 8 slots": 1
+   },
+   "discovery_funnel": {
+    "awaiting_exact_quote": 1454,
+    "cost_complete": 0,
+    "deferred": 0,
+    "discovered": 1478,
+    "evaluated": 24,
+    "hydrated": null,
+    "in_flight": 12,
+    "no_positive_size_after_modeled_costs": 4,
+    "positive": 0,
+    "positive_below_minimum_net_profit_floor": 0,
+    "positive_estimate_costs_incomplete": 0,
+    "positive_requires_simulation": 0,
+    "positive_simulation_failed": 0,
+    "positive_simulation_passed": 0,
+    "price_impact_rejected": 0,
+    "price_impact_unknown": 0,
+    "queued": 1442,
+    "quote_rejected": 6,
+    "quoted": 18,
+    "rejected": 10,
+    "schedulable": 1478
+   },
+   "inventory_coverage": {
+    "active_loan_mints": 240,
+    "active_reserve_accounts": 240,
+    "candidate_universe_scope": "explicitly_selected_pools_and_reserves_only",
+    "complete": false,
+    "exact_quote_live_state_revalidation": true,
+    "full_live_program_discovery_performed": false,
+    "inventory_refresh_enabled": false,
+    "pool_count": 10655,
+    "reserve_count": 306,
+    "source": "targeted-local-inventory"
+   },
+   "mint_pairs_with_multiple_pools": 785,
+   "max_route_hops": 2,
+   "cluster": "mainnet-beta",
+   "initial_candidate_materialization_elapsed_us": 4318,
+   "inventory_discovery_elapsed_us": 1280921,
+   "quote_results_accepted_by_newer_snapshot_slot": 5,
+   "route_build_elapsed_us": 58969,
+   "scanner_elapsed_us": 385224772,
+   "websocket_watch_elapsed_us": 329723040,
+   "ws_head_slot": 485037484,
+   "ws_last_observed_slot": 485037484,
+   "ws_latest_pool_account_update_slot": 485037484,
+   "ws_slot_notifications": 5990,
+   "ws_watch_seconds": 240,
+   "candidate_route_dex_legs": {
+    "DAMM-V2": 67,
+    "Meteora-DLMM": 150,
+    "Raydium-CLMM": 138,
+    "Raydium-CPMM": 45
+   },
+   "candidate_route_hops": {
+    "2": 200
+   },
+   "candidate_unique_pools_in_routes": 57,
+   "route_slot_min": 485036869,
+   "route_slot_max": 485037620,
+   "exact_eval_status_reason_top": {
+    "awaiting_exact_quote/candidate_is_queued_for_the_unified_route_evaluation_queue": 1447,
+    "marginal_spread_rejected/fee_free_marginal_prices_do_not_cover_the_flash_loan_fee": 14,
+    "awaiting_exact_quote/websocket_account_update": 7,
+    "no_positive_size_after_modeled_costs/no_evaluated_loan_size_has_positive_profit_after_modeled_cos": 4,
+    "quote_rejected/optimizer: no feasible multi-hop loan amount in [2, 14130470": 1,
+    "quote_rejected/snapshot: snapshot stale: age 26 slots": 1,
+    "quote_rejected/optimizer: no feasible multi-hop loan amount in [2, 26206179": 1,
+    "quote_rejected/snapshot: snapshot stale: age 8 slots": 1,
+    "quote_rejected/optimizer: no feasible multi-hop loan amount in [2, 55485659": 1,
+    "quote_rejected/optimizer: no feasible multi-hop loan amount in [2, 17617674": 1
+   },
+   "exact_eval_numeric_keys": {
+    "effective_flash_loan_fee_sf": 18,
+    "exact_quote_attempted": 18,
+    "flash_loan_fee_sf": 18,
+    "flash_reserve_available_raw": 18,
+    "marginal_spread_evaluated_before_sizing": 18,
+    "minimum_flash_loan_fee_sf": 18,
+    "optimizer_elapsed_ns": 18,
+    "optimizer_exact_amount_evaluations": 18,
+    "profitable_loan_amount_available": 18,
+    "quote_slot": 18,
+    "reserve_flash_loan_fee_sf": 18,
+    "route_hop_count": 18,
+    "external_costs_evaluated": 14,
+    "optimizer_attempted": 14,
+    "after_modeled_costs_edge_bps": 4,
+    "all_quote_accounts_same_slot": 4,
+    "analytical_curve_segments": 4,
+    "best_evaluated_loan_amount_raw": 4,
+    "configured_max_notional_raw_cap": 4,
+    "continuous_model_maximum_proven_within_certified_feasible_domain": 4,
+    "costs_complete": 4,
+    "effective_max_borrow_amount_raw": 4,
+    "exact_selected_route_quotes": 4,
+    "flash_loan_fee_raw": 4,
+    "global_integer_domain_maximum_proven": 4,
+    "gross_edge_bps": 4,
+    "intermediate_mint_decimals": 4,
+    "jito_tip_lamports": 4,
+    "leg_a_amount_out_raw": 4,
+    "leg_a_creator_fee_raw": 4
+   }
+  },
+  {
+   "file": "artifacts/mainnet-targeted-pair-report-postpatch-20261217.json",
+   "bytes": 683416,
+   "mtime_utc": "2026-12-22T08:27:59.852213+00:00",
+   "discovered_pool_count": 2,
+   "discovered_by_dex": {
+    "Meteora-DLMM": 1,
+    "Raydium-CLMM": 1
+   },
+   "monitored_pool_count": 2,
+   "candidate_route_count_field": 50,
+   "candidate_routes_len": 50,
+   "exact_evaluated_route_count": 0,
+   "exact_quote_evaluations_len": 50,
+   "fully_costed_candidate_count": 0,
+   "positive_candidate_count": 0,
+   "positive_route_measurements_len": 0,
+   "positive_candidate_measurements_len": 0,
+   "final_unique_route_status_counts": {
+    "awaiting_exact_quote": 10,
+    "marginal_spread_rejected": 40
+   },
+   "final_unique_route_rejection_reason_counts": {
+    "fee_free_marginal_prices_do_not_cover_the_flash_loan_fee": 40
+   },
+   "discovery_funnel": null,
+   "inventory_coverage": {
+    "active_loan_mints": 128,
+    "active_reserve_accounts": 241,
+    "candidate_universe_scope": "explicitly_selected_pools_and_reserves_only",
+    "complete": false,
+    "exact_quote_live_state_revalidation": true,
+    "full_live_program_discovery_performed": false,
+    "inventory_refresh_enabled": false,
+    "pool_count": 2,
+    "reserve_count": 299,
+    "source": "targeted-local-inventory"
+   },
+   "mint_pairs_with_multiple_pools": 1,
+   "max_route_hops": 4,
+   "cluster": "mainnet-beta",
+   "initial_candidate_materialization_elapsed_us": 1203,
+   "inventory_discovery_elapsed_us": 1334390,
+   "route_build_elapsed_us": 2167,
+   "scanner_elapsed_us": 33570553,
+   "websocket_watch_elapsed_us": 30003164,
+   "ws_head_slot": 482602754,
+   "ws_last_observed_slot": 482602754,
+   "ws_latest_pool_account_update_slot": 482602752,
+   "ws_slot_notifications": 144,
+   "ws_watch_seconds": 30,
+   "candidate_route_dex_legs": {
+    "Raydium-CLMM": 50,
+    "Meteora-DLMM": 50
+   },
+   "candidate_route_hops": {
+    "2": 50
+   },
+   "candidate_unique_pools_in_routes": 2,
+   "route_slot_min": 482602752,
+   "route_slot_max": 482602752,
+   "exact_eval_status_reason_top": {
+    "marginal_spread_rejected/fee_free_marginal_prices_do_not_cover_the_flash_loan_fee": 40,
+    "awaiting_exact_quote/candidate_is_queued_for_the_unified_route_evaluation_queue": 10
+   },
+   "exact_eval_numeric_keys": {
+    "effective_flash_loan_fee_sf": 40,
+    "exact_quote_attempted": 40,
+    "external_costs_evaluated": 40,
+    "flash_loan_fee_sf": 40,
+    "flash_reserve_available_raw": 40,
+    "marginal_spread_evaluated_before_sizing": 40,
+    "minimum_flash_loan_fee_sf": 40,
+    "optimizer_attempted": 40,
+    "optimizer_elapsed_ns": 40,
+    "optimizer_exact_amount_evaluations": 40,
+    "profitable_loan_amount_available": 40,
+    "quote_slot": 40,
+    "reserve_flash_loan_fee_sf": 40,
+    "route_hop_count": 40
+   }
+  },
+  {
+   "file": "artifacts/mainnet-targeted-pair-report-20261217.json",
+   "bytes": 67097,
+   "mtime_utc": "2026-12-22T08:27:59.841813+00:00",
+   "discovered_pool_count": 2,
+   "discovered_by_dex": {
+    "Meteora-DLMM": 1,
+    "Raydium-CLMM": 1
+   },
+   "monitored_pool_count": 2,
+   "candidate_route_count_field": 2,
+   "candidate_routes_len": 2,
+   "exact_evaluated_route_count": 2,
+   "exact_quote_evaluations_len": 2,
+   "fully_costed_candidate_count": 0,
+   "positive_candidate_count": 0,
+   "positive_route_measurements_len": 0,
+   "positive_candidate_measurements_len": 0,
+   "final_unique_route_status_counts": {
+    "no_positive_size_after_modeled_costs": 2
+   },
+   "final_unique_route_rejection_reason_counts": {},
+   "discovery_funnel": null,
+   "inventory_coverage": null,
+   "mint_pairs_with_multiple_pools": 1,
+   "max_route_hops": 4,
+   "cluster": "mainnet-beta",
+   "initial_candidate_materialization_elapsed_us": 313,
+   "inventory_discovery_elapsed_us": 1737497,
+   "route_build_elapsed_us": 5810,
+   "scanner_elapsed_us": 18805090,
+   "websocket_watch_elapsed_us": 15045320,
+   "ws_head_slot": 482555558,
+   "ws_last_observed_slot": 482555558,
+   "ws_latest_pool_account_update_slot": 482555544,
+   "ws_slot_notifications": 72,
+   "ws_watch_seconds": 15,
+   "candidate_route_dex_legs": {
+    "Raydium-CLMM": 2,
+    "Meteora-DLMM": 2
+   },
+   "candidate_route_hops": {
+    "2": 2
+   },
+   "candidate_unique_pools_in_routes": 2,
+   "route_slot_min": 482555544,
+   "route_slot_max": 482555546,
+   "exact_eval_status_reason_top": {
+    "no_positive_size_after_modeled_costs/None": 2
+   },
+   "exact_eval_numeric_keys": {
+    "after_modeled_costs_edge_bps": 2,
+    "all_quote_accounts_same_slot": 2,
+    "analytical_curve_segments": 2,
+    "best_evaluated_loan_amount_raw": 2,
+    "continuous_model_maximum_proven_within_certified_feasible_domain": 2,
+    "costs_complete": 2,
+    "exact_selected_route_quotes": 2,
+    "flash_loan_fee_raw": 2,
+    "flash_loan_fee_sf": 2,
+    "flash_reserve_available_raw": 2,
+    "global_integer_domain_maximum_proven": 2,
+    "gross_edge_bps": 2,
+    "intermediate_mint_decimals": 2,
+    "jito_tip_lamports": 2,
+    "leg_a_amount_out_raw": 2,
+    "leg_a_creator_fee_raw": 2,
+    "leg_a_fee_raw": 2,
+    "leg_a_input_transfer_fee_raw": 2,
+    "leg_a_output_transfer_fee_raw": 2,
+    "leg_a_protocol_fee_raw": 2,
+    "leg_b_amount_out_raw": 2,
+    "leg_b_creator_fee_raw": 2,
+    "leg_b_fee_raw": 2,
+    "leg_b_input_transfer_fee_raw": 2,
+    "leg_b_output_transfer_fee_raw": 2,
+    "leg_b_protocol_fee_raw": 2,
+    "loan_mint_decimals": 2,
+    "max_price_impact_bps": 2,
+    "max_price_impact_limit_bps": 2,
+    "multi_hop_total_legs": 2
+   }
+  },
+  {
+   "file": "artifacts/mainnet-targeted-pair-report-freshness30s-20261217.json",
+   "bytes": 73337,
+   "mtime_utc": "2026-12-22T08:27:59.845143+00:00",
+   "discovered_pool_count": 2,
+   "discovered_by_dex": {
+    "Meteora-DLMM": 1,
+    "Raydium-CLMM": 1
+   },
+   "monitored_pool_count": 2,
+   "candidate_route_count_field": 2,
+   "candidate_routes_len": 2,
+   "exact_evaluated_route_count": 2,
+   "exact_quote_evaluations_len": 2,
+   "fully_costed_candidate_count": 0,
+   "positive_candidate_count": 0,
+   "positive_route_measurements_len": 0,
+   "positive_candidate_measurements_len": 0,
+   "final_unique_route_status_counts": {
+    "no_positive_size_after_modeled_costs": 2
+   },
+   "final_unique_route_rejection_reason_counts": {
+    "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 2
+   },
+   "discovery_funnel": null,
+   "inventory_coverage": null,
+   "mint_pairs_with_multiple_pools": 1,
+   "max_route_hops": 4,
+   "cluster": "mainnet-beta",
+   "initial_candidate_materialization_elapsed_us": 175,
+   "inventory_discovery_elapsed_us": 2042314,
+   "route_build_elapsed_us": 999,
+   "scanner_elapsed_us": 15499857,
+   "websocket_watch_elapsed_us": 12013274,
+   "ws_head_slot": 482557224,
+   "ws_last_observed_slot": 482557224,
+   "ws_latest_pool_account_update_slot": 482557223,
+   "ws_slot_notifications": 57,
+   "ws_watch_seconds": 12,
+   "candidate_route_dex_legs": {
+    "Raydium-CLMM": 2,
+    "Meteora-DLMM": 2
+   },
+   "candidate_route_hops": {
+    "2": 2
+   },
+   "candidate_unique_pools_in_routes": 2,
+   "route_slot_min": 482557215,
+   "route_slot_max": 482557223,
+   "exact_eval_status_reason_top": {
+    "no_positive_size_after_modeled_costs/no_evaluated_loan_size_has_positive_profit_after_modeled_cos": 2
+   },
+   "exact_eval_numeric_keys": {
+    "after_modeled_costs_edge_bps": 2,
+    "all_quote_accounts_same_slot": 2,
+    "analytical_curve_segments": 2,
+    "best_evaluated_loan_amount_raw": 2,
+    "continuous_model_maximum_proven_within_certified_feasible_domain": 2,
+    "costs_complete": 2,
+    "exact_selected_route_quotes": 2,
+    "flash_loan_fee_raw": 2,
+    "flash_loan_fee_sf": 2,
+    "flash_reserve_available_raw": 2,
+    "global_integer_domain_maximum_proven": 2,
+    "gross_edge_bps": 2,
+    "intermediate_mint_decimals": 2,
+    "jito_tip_lamports": 2,
+    "leg_a_amount_out_raw": 2,
+    "leg_a_creator_fee_raw": 2,
+    "leg_a_fee_raw": 2,
+    "leg_a_input_transfer_fee_raw": 2,
+    "leg_a_output_transfer_fee_raw": 2,
+    "leg_a_protocol_fee_raw": 2,
+    "leg_b_amount_out_raw": 2,
+    "leg_b_creator_fee_raw": 2,
+    "leg_b_fee_raw": 2,
+    "leg_b_input_transfer_fee_raw": 2,
+    "leg_b_output_transfer_fee_raw": 2,
+    "leg_b_protocol_fee_raw": 2,
+    "loan_mint_decimals": 2,
+    "max_price_impact_bps": 2,
+    "max_price_impact_limit_bps": 2,
+    "multi_hop_total_legs": 2
+   }
+  },
+  {
+   "file": "artifacts/mainnet-targeted-pair-report-diagnostics-20261217.json",
+   "bytes": 73150,
+   "mtime_utc": "2026-12-22T08:27:59.843467+00:00",
+   "discovered_pool_count": 2,
+   "discovered_by_dex": {
+    "Meteora-DLMM": 1,
+    "Raydium-CLMM": 1
+   },
+   "monitored_pool_count": 2,
+   "candidate_route_count_field": 2,
+   "candidate_routes_len": 2,
+   "exact_evaluated_route_count": 2,
+   "exact_quote_evaluations_len": 2,
+   "fully_costed_candidate_count": 0,
+   "positive_candidate_count": 0,
+   "positive_route_measurements_len": 0,
+   "positive_candidate_measurements_len": 0,
+   "final_unique_route_status_counts": {
+    "no_positive_size_after_modeled_costs": 2
+   },
+   "final_unique_route_rejection_reason_counts": {
+    "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 2
+   },
+   "discovery_funnel": null,
+   "inventory_coverage": null,
+   "mint_pairs_with_multiple_pools": 1,
+   "max_route_hops": 4,
+   "cluster": "mainnet-beta",
+   "initial_candidate_materialization_elapsed_us": 48,
+   "inventory_discovery_elapsed_us": 1344205,
+   "route_build_elapsed_us": 521,
+   "scanner_elapsed_us": 17859606,
+   "websocket_watch_elapsed_us": 15001666,
+   "ws_head_slot": 482556833,
+   "ws_last_observed_slot": 482556833,
+   "ws_latest_pool_account_update_slot": 482556812,
+   "ws_slot_notifications": 72,
+   "ws_watch_seconds": 15,
+   "candidate_route_dex_legs": {
+    "Raydium-CLMM": 2,
+    "Meteora-DLMM": 2
+   },
+   "candidate_route_hops": {
+    "2": 2
+   },
+   "candidate_unique_pools_in_routes": 2,
+   "route_slot_min": 482556812,
+   "route_slot_max": 482556816,
+   "exact_eval_status_reason_top": {
+    "no_positive_size_after_modeled_costs/no_evaluated_loan_size_has_positive_profit_after_modeled_cos": 2
+   },
+   "exact_eval_numeric_keys": {
+    "after_modeled_costs_edge_bps": 2,
+    "all_quote_accounts_same_slot": 2,
+    "analytical_curve_segments": 2,
+    "best_evaluated_loan_amount_raw": 2,
+    "continuous_model_maximum_proven_within_certified_feasible_domain": 2,
+    "costs_complete": 2,
+    "exact_selected_route_quotes": 2,
+    "flash_loan_fee_raw": 2,
+    "flash_loan_fee_sf": 2,
+    "flash_reserve_available_raw": 2,
+    "global_integer_domain_maximum_proven": 2,
+    "gross_edge_bps": 2,
+    "intermediate_mint_decimals": 2,
+    "jito_tip_lamports": 2,
+    "leg_a_amount_out_raw": 2,
+    "leg_a_creator_fee_raw": 2,
+    "leg_a_fee_raw": 2,
+    "leg_a_input_transfer_fee_raw": 2,
+    "leg_a_output_transfer_fee_raw": 2,
+    "leg_a_protocol_fee_raw": 2,
+    "leg_b_amount_out_raw": 2,
+    "leg_b_creator_fee_raw": 2,
+    "leg_b_fee_raw": 2,
+    "leg_b_input_transfer_fee_raw": 2,
+    "leg_b_output_transfer_fee_raw": 2,
+    "leg_b_protocol_fee_raw": 2,
+    "loan_mint_decimals": 2,
+    "max_price_impact_bps": 2,
+    "max_price_impact_limit_bps": 2,
+    "multi_hop_total_legs": 2
+   }
+  },
+  {
+   "file": "artifacts/mainnet-targeted-pair-inventory-20261217.json",
+   "bytes": 32907,
+   "mtime_utc": "2026-12-22T08:27:59.839143+00:00",
+   "inventory_pools": 2,
+   "inventory_reserves": 299,
+   "inventory_pool_keys": [
+    "GJA5EuRNESccQ86yTzBNKNz2JxMZhW6Z6xbmQyk7mLjQ",
+    "3ucNos4NbumPLZNWztqGHNFFgkHeRMBQAVemeeomsUxv"
+   ]
+  }
+ ],
+ "positive_measurements": [],
+ "rejection_agg": {
+  "discovery_funnel_pools.dormant_pool_count": 40500,
+  "live account state is uncertain (WebSocket provider ws:mainnet.helius-rpc.com disconnected: slotSubscribe stream ended); RPC recovery is required before quoting": 1414,
+  "fee_free_marginal_prices_do_not_cover_the_flash_loan_fee": 62,
+  "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 33,
+  "Kamino WSOL valuation failed for loan mint A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS (Kamino lamport valuation failed (WSOL reserve d4A2prbA2whesmvHaL88BH6Ewn5N4bTSU2Ze8P6Bc4Q, loan reserve": 1,
+  "Kamino WSOL valuation failed for loan mint cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij (Kamino lamport valuation failed (WSOL reserve d4A2prbA2whesmvHaL88BH6Ewn5N4bTSU2Ze8P6Bc4Q, loan reserve ": 1,
+  "optimizer: no feasible multi-hop loan amount in [2, 1800111430900]: evaluated 0, infeasible 1, impact_rejected 0, impact_unknown 0; first failure: amount 2: protocol: mint 2b1kV6DkPAnxd5ixfnxC": 1,
+  "optimizer: no feasible multi-hop loan amount in [2, 564192655612]: evaluated 0, infeasible 1, impact_rejected 0, impact_unknown 0; first failure: amount 2: protocol: mint XsCPL9dNWBMvFtTmwcCA5": 1,
+  "optimizer: no feasible multi-hop loan amount in [2, 564192655612]: evaluated 0, infeasible 1, impact_rejected 0, impact_unknown 0; first failure: amount 2: risk rejection: pool inactive or inc": 1,
+  "optimizer: no feasible multi-hop loan amount in [2, 56712437226]: evaluated 0, infeasible 1, impact_rejected 0, impact_unknown 0; first failure: amount 2: protocol: mint XsbEhLAtcf6HdfpFZ5xEMd": 1,
+  "optimizer: no feasible multi-hop loan amount in [2, 8923568663701]: evaluated 189, infeasible 1536, impact_rejected 189, impact_unknown 0; first failure: amount 2: routing: hop 0 pool DTiBAEcw": 1,
+  "snapshot: snapshot stale: age 1 slots": 1,
+  "state: state marked uncertain after provider gap; rebuild required": 1,
+  "optimizer: no feasible multi-hop loan amount in [2, 141304704747046]: evaluated 1, infeasible 1536, impact_rejected 1, impact_unknown 0; first failure: amount 2: routing: hop 1 pool 6a7EnjAoiR": 1,
+  "optimizer: no feasible multi-hop loan amount in [2, 17617674980]: evaluated 0, infeasible 1, impact_rejected 0, impact_unknown 0; first failure: amount 2: risk rejection: pool inactive or inco": 1,
+  "optimizer: no feasible multi-hop loan amount in [2, 262061793970262]: evaluated 347, infeasible 1536, impact_rejected 347, impact_unknown 0; first failure: amount 2: protocol: pool state: pool": 1,
+  "optimizer: no feasible multi-hop loan amount in [2, 5548565945828]: evaluated 0, infeasible 1, impact_rejected 0, impact_unknown 0; first failure: amount 2: risk rejection: pool inactive or in": 1,
+  "snapshot: snapshot stale: age 26 slots": 1,
+  "snapshot: snapshot stale: age 8 slots": 1,
+  "discovery_funnel_pools.entry_dedupe_dropped": 0,
+  "discovery_funnel_pools.entry_selection_cap_dropped": 0,
+  "discovery_funnel_pools.entry_selection_dedupe_dropped": 0,
+  "discovery_funnel_pools.unknown_vault_pool_count": 0
+ },
+ "rejection_by_file": {
+  "artifacts/shadow-2hop-targeted-20261229.jsonl": {
+   "discovery_funnel_pools.dormant_pool_count": 40500,
+   "discovery_funnel_pools.entry_dedupe_dropped": 0,
+   "discovery_funnel_pools.entry_selection_cap_dropped": 0,
+   "discovery_funnel_pools.entry_selection_dedupe_dropped": 0,
+   "discovery_funnel_pools.unknown_vault_pool_count": 0
+  },
+  "artifacts/mainnet-shadow-postfix-20261227.json": {
+   "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 12
+  },
+  "artifacts/local-shadow-watch-full-20261223.json": {
+   "Kamino WSOL valuation failed for loan mint A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS (Kamino lamport valuation failed (WSOL reserve d4A2prbA2whesmvHaL88BH6Ewn5N4bTSU2Ze8P6Bc4Q, loan reserve": 1,
+   "Kamino WSOL valuation failed for loan mint cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij (Kamino lamport valuation failed (WSOL reserve d4A2prbA2whesmvHaL88BH6Ewn5N4bTSU2Ze8P6Bc4Q, loan reserve ": 1,
+   "fee_free_marginal_prices_do_not_cover_the_flash_loan_fee": 8,
+   "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 13,
+   "optimizer: no feasible multi-hop loan amount in [2, 1800111430900]: evaluated 0, infeasible 1, impact_rejected 0, impact_unknown 0; first failure: amount 2: protocol: mint 2b1kV6DkPAnxd5ixfnxC": 1,
+   "optimizer: no feasible multi-hop loan amount in [2, 564192655612]: evaluated 0, infeasible 1, impact_rejected 0, impact_unknown 0; first failure: amount 2: protocol: mint XsCPL9dNWBMvFtTmwcCA5": 1,
+   "optimizer: no feasible multi-hop loan amount in [2, 564192655612]: evaluated 0, infeasible 1, impact_rejected 0, impact_unknown 0; first failure: amount 2: risk rejection: pool inactive or inc": 1,
+   "optimizer: no feasible multi-hop loan amount in [2, 56712437226]: evaluated 0, infeasible 1, impact_rejected 0, impact_unknown 0; first failure: amount 2: protocol: mint XsbEhLAtcf6HdfpFZ5xEMd": 1,
+   "optimizer: no feasible multi-hop loan amount in [2, 8923568663701]: evaluated 189, infeasible 1536, impact_rejected 189, impact_unknown 0; first failure: amount 2: routing: hop 0 pool DTiBAEcw": 1,
+   "snapshot: snapshot stale: age 1 slots": 1,
+   "state: state marked uncertain after provider gap; rebuild required": 1
+  },
+  "artifacts/local-shadow-watch-smoke-20261223.json": {},
+  "artifacts/dlmm-2pool-scan2-20261223.json": {
+   "live account state is uncertain (WebSocket provider ws:mainnet.helius-rpc.com disconnected: slotSubscribe stream ended); RPC recovery is required before quoting": 1414
+  },
+  "artifacts/meteora-2pool-scan-20261223.json": {
+   "fee_free_marginal_prices_do_not_cover_the_flash_loan_fee": 14,
+   "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 4,
+   "optimizer: no feasible multi-hop loan amount in [2, 141304704747046]: evaluated 1, infeasible 1536, impact_rejected 1, impact_unknown 0; first failure: amount 2: routing: hop 1 pool 6a7EnjAoiR": 1,
+   "optimizer: no feasible multi-hop loan amount in [2, 17617674980]: evaluated 0, infeasible 1, impact_rejected 0, impact_unknown 0; first failure: amount 2: risk rejection: pool inactive or inco": 1,
+   "optimizer: no feasible multi-hop loan amount in [2, 262061793970262]: evaluated 347, infeasible 1536, impact_rejected 347, impact_unknown 0; first failure: amount 2: protocol: pool state: pool": 1,
+   "optimizer: no feasible multi-hop loan amount in [2, 5548565945828]: evaluated 0, infeasible 1, impact_rejected 0, impact_unknown 0; first failure: amount 2: risk rejection: pool inactive or in": 1,
+   "snapshot: snapshot stale: age 26 slots": 1,
+   "snapshot: snapshot stale: age 8 slots": 1
+  },
+  "artifacts/mainnet-targeted-pair-report-postpatch-20261217.json": {
+   "fee_free_marginal_prices_do_not_cover_the_flash_loan_fee": 40
+  },
+  "artifacts/mainnet-targeted-pair-report-20261217.json": {},
+  "artifacts/mainnet-targeted-pair-report-freshness30s-20261217.json": {
+   "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 2
+  },
+  "artifacts/mainnet-targeted-pair-report-diagnostics-20261217.json": {
+   "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 2
+  }
+ },
+ "enumerated_pool_union": {
+  "count": 145,
+  "multi_dex_address_count": 0,
+  "pools_in_multiple_files": 101,
+  "by_dex_legs": {
+   "DAMM-V2": 17,
+   "Meteora-DLMM": 86,
+   "Raydium-CLMM": 39,
+   "Raydium-CPMM": 3
+  },
+  "sample_pools": [
+   {
+    "pool": "4kdxjt8pKEW4qV4ji4HANixwswDJw3Egn8L4x2BEWQqT",
+    "dexes": [
+     "Meteora-DLMM"
+    ],
+    "files": [
+     "artifacts/dlmm-2pool-scan2-20261223.json",
+     "artifacts/local-shadow-watch-full-20261223.json",
+     "artifacts/mainnet-shadow-postfix-20261227.json",
+     "artifacts/meteora-2pool-scan-20261223.json"
+    ]
+   },
+   {
+    "pool": "EgwPpoNB4ZAnTUDPPLKpiuUUwWoLReFyrh9L22FoAmqg",
+    "dexes": [
+     "DAMM-V2"
+    ],
+    "files": [
+     "artifacts/dlmm-2pool-scan2-20261223.json",
+     "artifacts/local-shadow-watch-full-20261223.json",
+     "artifacts/mainnet-shadow-postfix-20261227.json",
+     "artifacts/meteora-2pool-scan-20261223.json"
+    ]
+   },
+   {
+    "pool": "5khV9XKkMHD9Qzmg1Gz9Cy4qSkk9zhNnxUXGcSNQGars",
+    "dexes": [
+     "Meteora-DLMM"
+    ],
+    "files": [
+     "artifacts/local-shadow-watch-full-20261223.json",
+     "artifacts/mainnet-shadow-postfix-20261227.json"
+    ]
+   },
+   {
+    "pool": "GhpA1b8DLFBxJUkkPJ8izDNwD4PaBErFdZ56zGj5KpdL",
+    "dexes": [
+     "DAMM-V2"
+    ],
+    "files": [
+     "artifacts/local-shadow-watch-full-20261223.json",
+     "artifacts/mainnet-shadow-postfix-20261227.json"
+    ]
+   },
+   {
+    "pool": "Fst56e9WtMH8ZDZpj5boWqrHrHZuJ2gmknNtsBSB39tK",
+    "dexes": [
+     "Meteora-DLMM"
+    ],
+    "files": [
+     "artifacts/local-shadow-watch-full-20261223.json",
+     "artifacts/mainnet-shadow-postfix-20261227.json"
+    ]
+   },
+   {
+    "pool": "6WTbShSrtQfqNipe8xYUKbdNk31jVXwhaEeQWkMn8mtR",
+    "dexes": [
+     "Meteora-DLMM"
+    ],
+    "files": [
+     "artifacts/local-shadow-watch-full-20261223.json",
+     "artifacts/mainnet-shadow-postfix-20261227.json"
+    ]
+   },
+   {
+    "pool": "5cvcHrD2uh2CXhmZnMHsTVWJW1qtyikVaN3MCJNaCKMh",
+    "dexes": [
+     "Meteora-DLMM"
+    ],
+    "files": [
+     "artifacts/local-shadow-watch-full-20261223.json",
+     "artifacts/mainnet-shadow-postfix-20261227.json"
+    ]
+   },
+   {
+    "pool": "bNcdL9Hy85c9qb4hRavAUFtJUiyRPh3u96jerFqZQq6",
+    "dexes": [
+     "Meteora-DLMM"
+    ],
+    "files": [
+     "artifacts/local-shadow-watch-full-20261223.json",
+     "artifacts/mainnet-shadow-postfix-20261227.json"
+    ]
+   },
+   {
+    "pool": "6cDtJkcJKFEsGDhptmgvy3XtbwyRqnW3GoGcmnwVzJ7U",
+    "dexes": [
+     "Meteora-DLMM"
+    ],
+    "files": [
+     "artifacts/local-shadow-watch-full-20261223.json",
+     "artifacts/mainnet-shadow-postfix-20261227.json"
+    ]
+   },
+   {
+    "pool": "7j4Bq7SkbKEDJ9LjoDVFLbjpDaDxQNZKs8x2CvgcZRAY",
+    "dexes": [
+     "Raydium-CLMM"
+    ],
+    "files": [
+     "artifacts/local-shadow-watch-full-20261223.json",
+     "artifacts/mainnet-shadow-postfix-20261227.json"
+    ]
+   },
+   {
+    "pool": "BoeMUkCLHchTD31HdXsbDExuZZfcUppSLpYtV3LZTH6U",
+    "dexes": [
+     "Meteora-DLMM"
+    ],
+    "files": [
+     "artifacts/dlmm-2pool-scan2-20261223.json",
+     "artifacts/local-shadow-watch-full-20261223.json",
+     "artifacts/mainnet-shadow-postfix-20261227.json",
+     "artifacts/meteora-2pool-scan-20261223.json"
+    ]
+   },
+   {
+    "pool": "2uoKbPEidR7KAMYtY4x7xdkHXWqYib5k4CutJauSL3Mc",
+    "dexes": [
+     "Raydium-CLMM"
+    ],
+    "files": [
+     "artifacts/dlmm-2pool-scan2-20261223.json",
+     "artifacts/local-shadow-watch-full-20261223.json",
+     "artifacts/mainnet-shadow-postfix-20261227.json",
+     "artifacts/meteora-2pool-scan-20261223.json"
+    ]
+   },
+   {
+    "pool": "9ToMYnmEeYKc1AWYAFo8yjPKM1bt3vPhgw1U6qh9RxBd",
+    "dexes": [
+     "Meteora-DLMM"
+    ],
+    "files": [
+     "artifacts/local-shadow-watch-full-20261223.json",
+     "artifacts/mainnet-shadow-postfix-20261227.json",
+     "artifacts/meteora-2pool-scan-20261223.json"
+    ]
+   },
+   {
+    "pool": "FrMLgdeZrFp6mG4DZsvcVDpbyFMaBcsWRQ9WNk7pbM5e",
+    "dexes": [
+     "Raydium-CPMM"
+    ],
+    "files": [
+     "artifacts/local-shadow-watch-full-20261223.json",
+     "artifacts/mainnet-shadow-postfix-20261227.json",
+     "artifacts/meteora-2pool-scan-20261223.json"
+    ]
+   },
+   {
+    "pool": "BsLNu9445dLmLELRrdfKpgWLqgUpB28W65jejLDtvsyc",
+    "dexes": [
+     "DAMM-V2"
+    ],
+    "files": [
+     "artifacts/local-shadow-watch-full-20261223.json",
+     "artifacts/mainnet-shadow-postfix-20261227.json"
+    ]
+   },
+   {
+    "pool": "9m6cYJ8dd26Smzh35qDvFjkyqvMWYw1CwG5R5F7xWg9Q",
+    "dexes": [
+     "Raydium-CLMM"
+    ],
+    "files": [
+     "artifacts/dlmm-2pool-scan2-20261223.json",
+     "artifacts/local-shadow-watch-full-20261223.json",
+     "artifacts/mainnet-shadow-postfix-20261227.json",
+     "artifacts/meteora-2pool-scan-20261223.json"
+    ]
+   },
+   {
+    "pool": "C8BUgLyzT1ayVVbho1cjXRu5Dyrxd7SRZdrWjXUSQHzh",
+    "dexes": [
+     "DAMM-V2"
+    ],
+    "files": [
+     "artifacts/dlmm-2pool-scan2-20261223.json",
+     "artifacts/local-shadow-watch-full-20261223.json",
+     "artifacts/mainnet-shadow-postfix-20261227.json",
+     "artifacts/meteora-2pool-scan-20261223.json"
+    ]
+   },
+   {
+    "pool": "3ucNos4NbumPLZNWztqGHNFFgkHeRMBQAVemeeomsUxv",
+    "dexes": [
+     "Raydium-CLMM"
+    ],
+    "files": [
+     "artifacts/dlmm-2pool-scan2-20261223.json",
+     "artifacts/local-shadow-watch-full-20261223.json",
+     "artifacts/mainnet-shadow-postfix-20261227.json",
+     "artifacts/mainnet-targeted-pair-inventory-20261217.json",
+     "artifacts/mainnet-targeted-pair-report-20261217.json",
+     "artifacts/mainnet-targeted-pair-report-diagnostics-20261217.json",
+     "artifacts/mainnet-targeted-pair-report-freshness30s-20261217.json",
+     "artifacts/mainnet-targeted-pair-report-postpatch-20261217.json",
+     "artifacts/meteora-2pool-scan-20261223.json"
+    ]
+   },
+   {
+    "pool": "5rCf1DM8LjKTw4YqhnoLcngyZYeNnQqztScTogYHAS6",
+    "dexes": [
+     "Meteora-DLMM"
+    ],
+    "files": [
+     "artifacts/dlmm-2pool-scan2-20261223.json",
+     "artifacts/local-shadow-watch-full-20261223.json",
+     "artifacts/mainnet-shadow-postfix-20261227.json",
+     "artifacts/meteora-2pool-scan-20261223.json"
+    ]
+   },
+   {
+    "pool": "E1m2emUUjz3AQEVKfwzohFqyxyJeXDG2ybimsuhNQnmx",
+    "dexes": [
+     "Raydium-CLMM"
+    ],
+    "files": [
+     "artifacts/local-shadow-watch-full-20261223.json",
+     "artifacts/mainnet-shadow-postfix-20261227.json"
+    ]
+   }
+  ]
+ },
+ "inventory_file_pair_counts": {
+  "USDC|SOL/WSOL": 2
+ },
+ "log_mining": {
+  "artifacts/shadow-2hop-targeted-20261229.stderr.log": {
+   "counts": {
+    "quarantine_code": 13,
+    "insufficient_bin_array_coverage": 13,
+    "all_providers_cooling_down": 0,
+    "no_fresh_coherent_snapshot": 0,
+    "quote_rejected_token": 0,
+    "pool_snapshot_drift": 2,
+    "ws_subscribe_timeout": 2,
+    "no_positive_after_costs": 0,
+    "stale_token": 3
+   },
+   "quarantined_pools": [
+    "2Wq4KDaAvqsmeLZWFfS76KCD9RBumg5scfijgX7nzvDm",
+    "46TbNEAShtPu9wEhcGcQ1wNveMG7vJNZAYgJxrQWtH34",
+    "4WAdL3yNyTxbYkL8UgkfNKiAQrQC6hcrHZPUomkCehxE",
+    "6TFBdtCo8vBt73tnCo4qKgyqWgeqqRoU8AjxUM9R8fBF",
+    "6jpe4LVKZLdUmbWLUBePL9sU9vwQHEfcWBtRdFir9ntZ",
+    "9aA2xZPSTvNq5HAfwWhMPCYXystQEbHx6zyUwDKkJpdB",
+    "AXXZcJCGLQ5fNDFwdqj7u4NcDumv2bSqjfv8cmvFbqSD",
+    "B8gaXBnU1SSLisCFJvDUq1eN7YfMAx8quwtvzCwntwjB",
+    "BPawrvpBzfNBc64epJUUPpAznfEBX5Pm7LMLdSFbEuUN",
+    "BtiZZkoRMF5Ep4AreZqfbsWCUNAWTDgCUie4CW2N26YU",
+    "Dn5jC2nSF4tkzcZwH44taBRrxbvUKPpgbQ2tSghSCJEm",
+    "FcXwEoNGD4wLReAWCDD79iFrvi3suX7XT7qsmDpQ8SKb",
+    "UMzyM4u68Rks1jKN6XNnEJuqTWHmtycQ4He9RYn66wZ"
+   ],
+   "key_lines": [
+    "Kamino flash-loanable reserves discovered: reserves=187, unique_mints=106",
+    "route pool universe: kept 9305, dropped 0; base-currency filter dropped 0; per-DEX limit 0 (0=unlimited)",
+    "Inventory file: DLMM=4757, DAMM-V2=2946, CLMM=1007, CPMM=595, Pump=0, DAMM-V1=0, DLMM-Pro=0, AMMv4=0, Stable=0",
+    "Spot pre-screener: unique_pools_considered=1729, hydrated_pools=1715, routes_total=2064, pass=1288, reject=749, unknown=27, elapsed_us=4327389",
+    "Route candidates: discovered=2064, scheduled=1315, base_currency=loan_mint, pools=9305, max_hops=2, route_budget=6000, per_reserve_cycle_budget=4096, limit_reached=false",
+    "WebSocket coverage degraded: confirmed_shards=0/2, confirmed_accounts=0; RPC exact quotes remain enabled for 1315 queued routes",
+    "watch cutoff: queued final HTTP-only route pass: routes=1315, stale_queued=1315, preserved=0, marked=1315, coalesced=0, watermark_slot=487387255"
+   ]
+  },
+  "artifacts/mainnet-shadow-postfix-20261227.log": {
+   "counts": {
+    "quarantine_code": 0,
+    "insufficient_bin_array_coverage": 0,
+    "all_providers_cooling_down": 0,
+    "no_fresh_coherent_snapshot": 0,
+    "quote_rejected_token": 0,
+    "pool_snapshot_drift": 0,
+    "ws_subscribe_timeout": 0,
+    "no_positive_after_costs": 0,
+    "stale_token": 0
+   },
+   "quarantined_pools": [],
+   "key_lines": []
+  }
+ }
+}

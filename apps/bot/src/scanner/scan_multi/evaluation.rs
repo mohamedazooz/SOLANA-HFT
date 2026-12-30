@@ -582,6 +582,8 @@ fn marginal_spread_rejected_report(
         "gross_profit_raw": null,
         "net_profit_raw": null,
         "profit_after_modeled_costs_raw": null,
+        "ata_rent_deducted_from_route_profit": false,
+        "priority_fee_basis": null,
         "best_evaluated_loan_amount_raw": null,
         "selected_candidate_loan_amount_raw": null,
         "profitable_loan_amount_available": false,
@@ -591,6 +593,12 @@ fn marginal_spread_rejected_report(
         "minimum_flash_loan_fee_sf": context.minimum_flash_loan_fee_sf,
         "effective_flash_loan_fee_sf": context.effective_flash_loan_fee_sf,
         "flash_reserve_available_raw": context.reserve_available,
+        // Pre-quote marginal reject: the fee-free marginal upper bound
+        // already fails to cover the flash-loan fee (see the simulation
+        // reason below), which entails UNPROFITABLE_AFTER_FLASH_FEE
+        // without any exact quote being attempted.
+        "profitability_classification": "UNPROFITABLE_AFTER_FLASH_FEE",
+        "fee_snapshot": null,
         "network_fee_lamports": null,
         "priority_fee_lamports": null,
         "jito_tip_lamports": null,
@@ -1098,6 +1106,30 @@ fn evaluate_candidate_inner(
     };
     let bounded_optimizer_pipeline_elapsed_us = bounded.elapsed_ns / 1_000;
     let costs_complete = cost_quote.costs_complete;
+    // Final per-evaluation fee snapshot: tip convergence may have repriced
+    // the tip from the selected quote (with route re-verification inside
+    // convergence), so rebuild the snapshot from the plan's committed fee
+    // ledger instead of mutating the optimizer's snapshot.
+    let final_tip_lamports = bounded
+        .plan
+        .fee_ledger
+        .entries()
+        .iter()
+        .filter(|entry| entry.component == arb_types::FeeComponent::JitoTipLamports)
+        .map(|entry| u64::try_from(entry.raw).unwrap_or(u64::MAX))
+        .sum();
+    let final_fee_snapshot = if final_tip_lamports == cost_quote.fee_snapshot.jito_tip_lamports {
+        cost_quote.fee_snapshot.clone()
+    } else {
+        cost_quote
+            .fee_snapshot
+            .with_jito_tip(final_tip_lamports, "jito-dynamic-tip-convergence")
+    };
+    // ATA rent is never deducted from route profit: missing ATAs are wallet
+    // inventory state handled at execution (`arb_tx::AtaInventory`), not a
+    // trading expense. Selection, ranking and the profit floor below use
+    // `plan.net_profit_raw` (flash fee, DEX fees, base/priority/tip only)
+    // unchanged by any ATA creation requirement.
     let route_execution_price_x64 = bounded.plan.route_execution_price_x64();
     let route_spot_price_x64 = bounded.plan.route_spot_price_x64();
     let route_price_impact_bps = bounded.plan.route_price_impact_bps();
@@ -1472,10 +1504,82 @@ fn evaluate_candidate_inner(
         "raw_integer_domain_exhaustively_proven": false
     });
 
+    let fee_snapshot_json = serde_json::json!({
+        "base_fee_lamports": final_fee_snapshot.base_fee_lamports,
+        "priority_fee_lamports": final_fee_snapshot.priority_fee_lamports,
+        "jito_tip_lamports": final_fee_snapshot.jito_tip_lamports,
+        "total_lamports": final_fee_snapshot.total_lamports().ok(),
+        "transaction_version": final_fee_snapshot.transaction_version.label(),
+        "signature_count": final_fee_snapshot.signature_count,
+        "compute_unit_limit": final_fee_snapshot.compute_unit_limit,
+        "priority_fee_source": final_fee_snapshot.priority_fee_source,
+        "jito_tip_source": final_fee_snapshot.jito_tip_source,
+        "observation_timestamp_ms": final_fee_snapshot.observation_timestamp_ms,
+        "bundle_enabled": final_fee_snapshot.bundle_enabled,
+        "fallback_flags": {
+            "priority_fallback": final_fee_snapshot.fallback_flags.priority_fallback,
+            "priority_stale": final_fee_snapshot.fallback_flags.priority_stale,
+            "tip_stale_or_unavailable": final_fee_snapshot.fallback_flags.tip_stale_or_unavailable,
+            "base_fee_defaulted": final_fee_snapshot.fallback_flags.base_fee_defaulted,
+        }
+    });
+    // Unified profitability classification (see
+    // `arb_strategy::classify_profitability`). This point is only reached
+    // with a slot-coherent snapshot (`view.coherent(0)?` gates quoting
+    // above; stale candidates error out before evaluation), a non-empty
+    // bounded route, and a completed exact-quote plan — structural
+    // inputs reflect exactly that. The standalone scanner owns no wallet
+    // ATA inventory, so funding is unknown (never assumed insufficient);
+    // the bot executor's inventory gate owns that decision. ATA rent is
+    // never part of any stage value.
+    let jito_tip_loan_raw = arb_strategy::convert_costs_conservative(
+        final_tip_lamports,
+        &candidate.loan_mint,
+        cost_quote.costs.raw_per_lamport,
+    )
+    .map(|v| i128::try_from(v).unwrap_or(0))
+    // Only reachable for non-WSOL loans without a valuation ratio; the
+    // after-network stage then equals net (documented approximation,
+    // affects only the funnel label, never any amount).
+    .unwrap_or(0);
+    let after_network_fees_raw = plan
+        .net_profit_raw
+        .checked_add(jito_tip_loan_raw)
+        .unwrap_or(plan.net_profit_raw);
+    let profitability_classification =
+        arb_strategy::classify_profitability(&arb_strategy::ProfitabilityInputs {
+            route_valid: true,
+            market_fresh: true,
+            exact_quote_ok: plan.gross_edge_raw().is_some(),
+            liquidity_ok: !matches!(
+                price_impact_guard,
+                Err(RiskRejection::PriceImpactLimit { .. })
+            ),
+            borrow_liquidity_ok: bounded.plan.loan_amount > 0,
+            wallet_funding_known_insufficient: false,
+            optimizer_verified: !bounded.evaluation_budget_exhausted,
+            simulation_verified: status == "positive_candidate_simulation_passed",
+            gross_edge_raw: plan.gross_edge_raw().unwrap_or(plan.gross_profit_raw),
+            after_flash_fee_raw: plan.gross_profit_raw,
+            after_network_fees_raw,
+            net_profit_raw: plan.net_profit_raw,
+            min_required_net_raw: min_required_profit_raw,
+        });
     let fee_and_optimizer_diagnostics = serde_json::json!({
+        "profitability_classification": profitability_classification.as_str(),
+        "profitability_stage_gross_edge_raw": plan
+            .gross_edge_raw()
+            .unwrap_or(plan.gross_profit_raw)
+            .to_string(),
+        "profitability_stage_after_flash_fee_raw": plan.gross_profit_raw.to_string(),
+        "profitability_stage_after_network_fees_raw": after_network_fees_raw.to_string(),
+        "fee_snapshot": fee_snapshot_json.clone(),
         "priority_fee_source": cost_quote.priority_fee_source,
         "priority_fee_sample_count": cost_quote.priority_fee_sample_count,
         "priority_fee_percentile_bps": cost_quote.priority_fee_percentile_bps,
+        "priority_fee_basis": cost_quote.priority_fee_basis,
+        "ata_rent_deducted_from_route_profit": false,
+        "trading_net_profit_lamports": bounded.plan.net_profit_lamports(cost_quote.costs.raw_per_lamport).map(|v| v.to_string()),
         "jito_tip_source": cost_quote.jito_tip_source,
         "jito_tip_profit_bps": cost_quote.jito_tip_profit_bps,
         "jito_tip_repriced_from_selected_quote": true,
@@ -1662,7 +1766,27 @@ fn evaluate_candidate_inner(
     put!("route_hop_count", selected_route_hop_count);
     put!("route_dexes", selected_route_dexes);
     put!("route_hops", selected_route_steps.clone());
+    let hop0_first_step_depth_raw = selected_route_pool_depths
+        .first()
+        .and_then(|entry| entry.get("first_step_depth_raw"))
+        .and_then(Value::as_u64);
+    // Diagnostic only: a thin first active bin can only cap L* on a
+    // single-bin-ladder (DLMM) hop. Depth on concentrated-liquidity /
+    // constant-product hops is not an active-bin constraint, so do not
+    // attribute the shortfall to a thin bin there.
+    let hop0_mechanism_is_single_bin_ladder = selected_route_pool_depths
+        .first()
+        .and_then(|entry| entry.get("mechanism"))
+        .and_then(Value::as_str)
+        == Some("SingleBinLadder");
+    let thin_active_bin_capped = hop0_mechanism_is_single_bin_ladder
+        && plan.gross_profit_raw > 0
+        && plan.net_profit_raw <= 0
+        && hop0_first_step_depth_raw
+            .is_some_and(|depth| depth <= plan.loan_amount.saturating_mul(2));
     put!("route_pool_depths", selected_route_pool_depths);
+    put!("hop0_first_step_depth_raw", hop0_first_step_depth_raw);
+    put!("thin_active_bin_capped", thin_active_bin_capped);
     put!(
         "route_executable_by_current_composer",
         (2..=arb_strategy::graph::MAX_ROUTE_HOPS).contains(&selected_route_hop_count)
@@ -1672,6 +1796,10 @@ fn evaluate_candidate_inner(
         "composer_and_engine_support_2_to_6_hop_execution_live_multi_hop_stage_evaluates_3_to_6"
     );
     put!("quote_slot", view.clock.slot.0);
+    put!(
+        "profitability_classification",
+        profitability_classification.as_str()
+    );
     put!("all_quote_accounts_same_slot", true);
     put!("snapshot_account_count", view.len());
     put!("loan_mint_decimals", loan_mint_decimals);
@@ -1863,10 +1991,18 @@ fn evaluate_candidate_inner(
             "after_dex_fees_flash_fee_and modeled lamport costs; incomplete and not verified net profit"
         }
     );
+    put!("fee_snapshot", fee_snapshot_json);
     put!("network_fee_lamports", costs.network_fee_lamports);
     put!("base_fee_lamports", costs.network_fee_lamports);
     put!("priority_fee_lamports", costs.priority_fee_lamports);
+    put!("priority_fee_basis", cost_quote.priority_fee_basis);
     put!("jito_tip_lamports", costs.tip_lamports);
+    put!("ata_rent_deducted_from_route_profit", false);
+    put!(
+        "trading_net_profit_lamports",
+        plan.net_profit_lamports(cost_quote.costs.raw_per_lamport)
+            .map(|v| v.to_string())
+    );
     put!("loan_amount_raw", plan.loan_amount.to_string());
     put!(
         "loan_amount_ui",
@@ -2131,57 +2267,88 @@ fn route_event_slot(slot: u64, evaluation: &Value) -> Option<u64> {
         .filter(|observed| *observed > 0)
 }
 
+pub(super) fn route_event_value(
+    event: &str,
+    route_index: usize,
+    slot: u64,
+    evaluation: &Value,
+) -> Value {
+    serde_json::json!({
+        "event": event,
+        "timestamp_unix_ns": now_unix_ns(),
+        "route_index": route_index,
+        "slot": route_event_slot(slot, evaluation),
+        "status": evaluation.get("status").cloned().unwrap_or(Value::Null),
+        "profitability_classification": evaluation
+            .get("profitability_classification")
+            .cloned()
+            .unwrap_or(Value::Null),
+        "loan_mint": evaluation.get("loan_mint").cloned().unwrap_or(Value::Null),
+        "flash_reserve": evaluation.get("flash_reserve").cloned().unwrap_or(Value::Null),
+        "intermediate_mint": evaluation
+            .get("intermediate_mint")
+            .cloned()
+            .unwrap_or(Value::Null),
+        "route_dexes": evaluation.get("route_dexes").cloned().unwrap_or(Value::Null),
+        "route_hops": evaluation.get("route_hops").cloned().unwrap_or(Value::Null),
+        "quote_slot": evaluation.get("quote_slot").cloned().unwrap_or(Value::Null),
+        "rejection_reason": evaluation
+            .get("rejection_reason")
+            .or_else(|| evaluation.get("reason"))
+            .and_then(Value::as_str)
+            .map(safe_route_reason),
+        "reason": evaluation
+            .get("reason")
+            .or_else(|| evaluation.get("rejection_reason"))
+            .or_else(|| evaluation.get("simulation").and_then(|simulation| simulation.get("reason")))
+            .and_then(Value::as_str)
+            .map(safe_route_reason),
+        "profit_currency": evaluation.get("profit_currency").cloned().unwrap_or(Value::Null),
+        "profit_currency_decimals": evaluation.get("profit_currency_decimals").cloned().unwrap_or(Value::Null),
+        "best_evaluated_loan_amount_raw": evaluation.get("best_evaluated_loan_amount_raw").cloned().unwrap_or(Value::Null),
+        "gross_profit_raw": evaluation.get("gross_profit_raw").cloned().unwrap_or(Value::Null),
+        "flash_loan_fee_in_loan_mint_raw": evaluation.get("flash_loan_fee_in_loan_mint_raw").cloned().unwrap_or(Value::Null),
+        "fee_snapshot": evaluation.get("fee_snapshot").cloned().unwrap_or(Value::Null),
+        "network_fee_lamports": evaluation.get("network_fee_lamports").cloned().unwrap_or(Value::Null),
+        "priority_fee_lamports": evaluation.get("priority_fee_lamports").cloned().unwrap_or(Value::Null),
+        "jito_tip_lamports": evaluation.get("jito_tip_lamports").cloned().unwrap_or(Value::Null),
+        "priority_fee_basis": evaluation.get("priority_fee_basis").cloned().unwrap_or(Value::Null),
+        "ata_rent_deducted_from_route_profit": evaluation.get("ata_rent_deducted_from_route_profit").cloned().unwrap_or(Value::Null),
+        "trading_net_profit_lamports": evaluation.get("trading_net_profit_lamports").cloned().unwrap_or(Value::Null),
+        "max_price_impact_bps": evaluation.get("max_price_impact_bps").cloned().unwrap_or(Value::Null),
+        "max_price_impact_limit_bps": evaluation.get("max_price_impact_limit_bps").cloned().unwrap_or(Value::Null),
+        "price_impact_guard_error": evaluation.get("price_impact_guard_error").cloned().unwrap_or(Value::Null),
+        "rejection_reasons": evaluation.get("rejection_reasons").cloned().unwrap_or(Value::Null),
+        "net_profit_raw": evaluation.get("net_profit_raw").cloned().unwrap_or(Value::Null),
+        "net_profit_sol": evaluation.get("net_profit_sol").cloned().unwrap_or(Value::Null),
+        "profit_after_modeled_costs_sol": evaluation
+            .get("profit_after_modeled_costs_sol")
+            .cloned()
+            .unwrap_or(Value::Null),
+        "profit_after_modeled_costs_raw": evaluation
+            .get("profit_after_modeled_costs_raw")
+            .cloned()
+            .unwrap_or(Value::Null),
+        "simulation": evaluation.get("simulation").cloned().unwrap_or(Value::Null),
+        "flash_reserve_available_raw": evaluation.get("flash_reserve_available_raw").cloned().unwrap_or(Value::Null),
+        "effective_max_borrow_amount_raw": evaluation.get("effective_max_borrow_amount_raw").cloned().unwrap_or(Value::Null),
+        "reserve_flash_loan_fee_sf": evaluation.get("reserve_flash_loan_fee_sf").cloned().unwrap_or(Value::Null),
+        "effective_flash_loan_fee_sf": evaluation.get("effective_flash_loan_fee_sf").cloned().unwrap_or(Value::Null)
+    })
+}
+
 pub(super) fn log_route_event(event: &str, route_index: usize, slot: u64, evaluation: &Value) {
     println!(
         "{}",
-        serde_json::json!({
-            "event": event,
-            "timestamp_unix_ns": now_unix_ns(),
-            "route_index": route_index,
-            "slot": route_event_slot(slot, evaluation),
-            "status": evaluation.get("status").cloned().unwrap_or(Value::Null),
-            "rejection_reason": evaluation
-                .get("rejection_reason")
-                .or_else(|| evaluation.get("reason"))
-                .and_then(Value::as_str)
-                .map(safe_route_reason),
-            "reason": evaluation
-                .get("reason")
-                .or_else(|| evaluation.get("rejection_reason"))
-                .or_else(|| evaluation.get("simulation").and_then(|simulation| simulation.get("reason")))
-                .and_then(Value::as_str)
-                .map(safe_route_reason),
-            "profit_currency": evaluation.get("profit_currency").cloned().unwrap_or(Value::Null),
-            "profit_currency_decimals": evaluation.get("profit_currency_decimals").cloned().unwrap_or(Value::Null),
-            "best_evaluated_loan_amount_raw": evaluation.get("best_evaluated_loan_amount_raw").cloned().unwrap_or(Value::Null),
-            "gross_profit_raw": evaluation.get("gross_profit_raw").cloned().unwrap_or(Value::Null),
-            "flash_loan_fee_in_loan_mint_raw": evaluation.get("flash_loan_fee_in_loan_mint_raw").cloned().unwrap_or(Value::Null),
-            "network_fee_lamports": evaluation.get("network_fee_lamports").cloned().unwrap_or(Value::Null),
-            "priority_fee_lamports": evaluation.get("priority_fee_lamports").cloned().unwrap_or(Value::Null),
-            "jito_tip_lamports": evaluation.get("jito_tip_lamports").cloned().unwrap_or(Value::Null),
-            "max_price_impact_bps": evaluation.get("max_price_impact_bps").cloned().unwrap_or(Value::Null),
-            "max_price_impact_limit_bps": evaluation.get("max_price_impact_limit_bps").cloned().unwrap_or(Value::Null),
-            "price_impact_guard_error": evaluation.get("price_impact_guard_error").cloned().unwrap_or(Value::Null),
-            "rejection_reasons": evaluation.get("rejection_reasons").cloned().unwrap_or(Value::Null),
-            "net_profit_raw": evaluation.get("net_profit_raw").cloned().unwrap_or(Value::Null),
-            "net_profit_sol": evaluation.get("net_profit_sol").cloned().unwrap_or(Value::Null),
-            "profit_after_modeled_costs_sol": evaluation
-                .get("profit_after_modeled_costs_sol")
-                .cloned()
-                .unwrap_or(Value::Null),
-            "profit_after_modeled_costs_raw": evaluation
-                .get("profit_after_modeled_costs_raw")
-                .cloned()
-                .unwrap_or(Value::Null),
-            "simulation": evaluation.get("simulation").cloned().unwrap_or(Value::Null)
-        })
+        route_event_value(event, route_index, slot, evaluation)
     );
 }
 
 #[cfg(test)]
 mod event_slot_tests {
     use super::{
-        combine_discovered_keys, quote_rejection_reason, route_event_slot, safe_route_reason,
+        combine_discovered_keys, quote_rejection_reason, route_event_slot, route_event_value,
+        safe_route_reason,
     };
     use arb_protocol_interface::DiscoveredKeys;
     use solana_pubkey::Pubkey;
@@ -2205,6 +2372,71 @@ mod event_slot_tests {
     fn missing_slot_is_null_instead_of_a_fake_zero() {
         let evaluation = serde_json::json!({ "status": "quote_rejected" });
         assert_eq!(route_event_slot(0, &evaluation), None);
+    }
+
+    #[test]
+    fn route_event_carries_reserve_and_effective_flash_fee_fields() {
+        let evaluation = serde_json::json!({
+            "status": "no_positive_size_after_modeled_costs",
+            "flash_reserve_available_raw": 1_234_567u64,
+            "effective_max_borrow_amount_raw": 1_000_000u64,
+            "reserve_flash_loan_fee_sf": 0u64,
+            "effective_flash_loan_fee_sf": 11_529_215_046_069u64
+        });
+        let event = route_event_value("route_reevaluated", 3, 480_038_781, &evaluation);
+        assert_eq!(event["flash_reserve_available_raw"], 1_234_567);
+        assert_eq!(event["effective_max_borrow_amount_raw"], 1_000_000);
+        assert_eq!(event["reserve_flash_loan_fee_sf"], 0);
+        assert_eq!(event["effective_flash_loan_fee_sf"], 11_529_215_046_069u64);
+    }
+
+    #[test]
+    fn route_event_carries_full_attribution_and_classification() {
+        // Streamed events must attribute every evaluated route: pools and
+        // DEXs per hop (via route_hops steps), loan/reserve identity, and
+        // the unified profitability classification.
+        let evaluation = serde_json::json!({
+            "status": "no_positive_size_after_modeled_costs",
+            "profitability_classification": "UNPROFITABLE_AFTER_NETWORK_FEES",
+            "loan_mint": "So11111111111111111111111111111111111111112",
+            "flash_reserve": "reservePubkey111111111111111111111111111",
+            "intermediate_mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+            "quote_slot": 480_038_900u64,
+            "route_dexes": ["Meteora-DLMM", "Raydium-CLMM"],
+            "route_hops": [
+                {"hop_index": 0, "pool": "poolA11111111111111111111111111111111111", "dex": "Meteora-DLMM"},
+                {"hop_index": 1, "pool": "poolB22222222222222222222222222222222222", "dex": "Raydium-CLMM"}
+            ]
+        });
+        let event = route_event_value("route_reevaluated", 7, 480_038_900, &evaluation);
+        assert_eq!(
+            event["profitability_classification"],
+            "UNPROFITABLE_AFTER_NETWORK_FEES"
+        );
+        assert_eq!(
+            event["loan_mint"],
+            "So11111111111111111111111111111111111111112"
+        );
+        assert_eq!(event["route_dexes"][1], "Raydium-CLMM");
+        assert_eq!(
+            event["route_hops"][0]["pool"],
+            "poolA11111111111111111111111111111111111"
+        );
+        assert_eq!(
+            event["route_hops"][1]["pool"],
+            "poolB22222222222222222222222222222222222"
+        );
+        assert_eq!(event["quote_slot"], 480_038_900u64);
+        // Absent attribution stays explicit null, never fabricated.
+        let bare = route_event_value(
+            "route_reevaluated",
+            8,
+            0,
+            &serde_json::json!({"status": "quote_rejected"}),
+        );
+        assert!(bare["profitability_classification"].is_null());
+        assert!(bare["route_hops"].is_null());
+        assert!(bare["route_dexes"].is_null());
     }
 
     #[test]
@@ -2326,6 +2558,8 @@ mod evaluation_helper_tests {
             priority_fee_source: "test".to_string(),
             priority_fee_sample_count: 1,
             priority_fee_percentile_bps: 7_500,
+            priority_fee_basis: "flat_fallback",
+            fee_snapshot: super::pricing::test_fee_snapshot(1_000, 0),
             jito_tip_source: "jito-dynamic-profit-share",
             jito_tip_profit_bps: Some(5_000),
             max_tip_lamports,

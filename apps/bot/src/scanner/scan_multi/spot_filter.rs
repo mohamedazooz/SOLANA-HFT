@@ -884,11 +884,14 @@ fn compute_entry_from_view(
         "DAMM-V2" => {
             if let Some(snap) = view.get(pool_key) {
                 if let Ok(state) = arb_damm_v2::decode_pool(&snap.data) {
-                    // Only apply DAMM v2's fee if the pool has no active fee decay
-                    // scheduler and no dynamic fee, guaranteeing a sound lower-bound fee.
+                    // Only apply DAMM v2's fee if it is a sound lower bound:
+                    // no dynamic fee, and either no active fee decay
+                    // scheduler or the deprecated RateLimiter mode (which
+                    // charges the cliff flat since cp-amm 0.2.6).
                     if !state.fees.dynamic.initialized
-                        && (state.fees.number_of_period == 0 || state.fees.reduction_factor == 0)
-                        && state.fees.base_fee_mode != 2
+                        && (state.fees.base_fee_mode == 2
+                            || state.fees.number_of_period == 0
+                            || state.fees.reduction_factor == 0)
                     {
                         let current_point = match state.activation_type {
                             0 => view.clock.slot.0,

@@ -33,11 +33,46 @@ pub(super) struct ExternalCostQuote {
     pub priority_fee_source: String,
     pub priority_fee_sample_count: usize,
     pub priority_fee_percentile_bps: u16,
+    /// Which quantity the charged priority fee represents: the configured
+    /// flat V1 fallback, a market sample converted to a V1 lamport total,
+    /// or an explicit fixed override. Estimated (sample) and fallback
+    /// charges are never conflated in reports.
+    pub priority_fee_basis: &'static str,
+    /// Immutable per-evaluation fee snapshot backing `costs` (same object
+    /// family the optimizer reprices from and composition validates).
+    pub fee_snapshot: arb_strategy::FeeSnapshot,
+    // ATA rent is deliberately absent: account creation is wallet inventory
+    // state (`arb_tx::AtaInventory`, bot `AtaInventoryManager`), never a
+    // per-route trading cost. Missing ATAs are created at execution from
+    // the inventory, funded from wallet SOL, and tracked as locked rent —
+    // route profitability deducts none of it.
     pub jito_tip_source: &'static str,
     pub jito_tip_profit_bps: Option<u16>,
     pub max_tip_lamports: u64,
     pub min_jito_tip_lamports: u64,
     pub valuation_fallback_reason: Option<&'static str>,
+}
+
+/// Test-only snapshot builder for `ExternalCostQuote` literals.
+#[cfg(test)]
+pub(super) fn test_fee_snapshot(
+    priority_fee_lamports: u64,
+    jito_tip_lamports: u64,
+) -> arb_strategy::FeeSnapshot {
+    arb_strategy::FeeSnapshot::v1(arb_strategy::V1FeeSnapshotParams {
+        lamports_per_signature: 5_000,
+        billed_signature_count: 1,
+        priority_fee_lamports,
+        jito_tip_lamports,
+        bundle_enabled: true,
+        compute_unit_limit: Some(1_400_000),
+        priority_fee_source: "test".to_string(),
+        jito_tip_source: "test".to_string(),
+        observation_timestamp_ms: 0,
+        fallback_flags: arb_strategy::FeeFallbackFlags::default(),
+        base_fee_defaulted: false,
+    })
+    .expect("test fee snapshot must build")
 }
 
 impl ExternalCostQuote {
@@ -49,6 +84,12 @@ impl ExternalCostQuote {
         if !self.priority_fee_configured {
             reasons.push("priority_fee_not_explicitly_configured");
         }
+        if !priority_fee_sample_source_is_fresh(
+            self.priority_fee_sample_count,
+            &self.priority_fee_source,
+        ) {
+            reasons.push("priority_fee_market_sample_missing_or_stale");
+        }
         if !self.tip_configured {
             reasons.push("jito_tip_not_explicitly_configured");
         }
@@ -57,6 +98,13 @@ impl ExternalCostQuote {
         }
         reasons
     }
+}
+
+/// A fallback amount is useful for conservative ranking, but it is not a
+/// fresh market observation. Only a non-empty, non-stale provider sample
+/// makes priority-fee inputs complete enough to qualify a route for execution.
+fn priority_fee_sample_source_is_fresh(sample_count: usize, source: &str) -> bool {
+    sample_count > 0 && !source.contains("stale") && !source.starts_with("configured-cap")
 }
 
 /// Return the same effective profit floor used by the live engine. The
@@ -115,18 +163,52 @@ fn effective_max_notional_raw(
     })
 }
 
-/// Scanner borrow ceiling: intentionally UNLIMITED. Arbitrary strategic
-/// borrow caps (MAX_NOTIONAL_RAW / MAX_NOTIONAL_LAMPORTS env or config) were
-/// removed at the operator's direction. The effective maximum loan is
-/// bounded downstream only by real constraints: live reserve liquidity,
-/// pool depth / bin & tick ranges, token-account limits, CU budget, and
-/// loaded-accounts data in the Transaction V1 envelope. The dynamic borrow
-/// optimizer still evaluates net profit at every candidate size and picks
-/// the argmax; it never defaults to the largest available loan.
-pub(super) fn configured_max_notional_raw(
-    _raw_per_lamport: Option<(u64, u64)>,
+/// Optional first-trade/shadow ceiling. The general strategy remains
+/// unlimited by default (the operator previously removed strategic caps),
+/// but an explicit SCAN_MAX_NOTIONAL_* value lets Mainnet shadow sizing match
+/// the live engine's separately configured MAX_NOTIONAL_* risk ceiling.
+fn parse_scan_notional_cap(value: Option<&str>, name: &str) -> Result<u64, Box<dyn Error>> {
+    match value.map(str::trim) {
+        None | Some("") => Ok(arb_config::UNLIMITED_CAP),
+        Some(value) if value.eq_ignore_ascii_case("UNLIMITED") => Ok(arb_config::UNLIMITED_CAP),
+        Some(value) => {
+            let parsed = value.parse::<u64>().map_err(|error| {
+                format!("{name} must be a positive integer or UNLIMITED: {error}")
+            })?;
+            if parsed == 0 {
+                return Err(format!("{name} must be > 0 or UNLIMITED").into());
+            }
+            Ok(parsed)
+        }
+    }
+}
+
+fn scan_notional_cap_raw(
+    raw_cap: Option<&str>,
+    lamports_cap: Option<&str>,
+    raw_per_lamport: Option<(u64, u64)>,
 ) -> Result<u64, Box<dyn Error>> {
-    Ok(arb_config::UNLIMITED_CAP)
+    let raw_cap = parse_scan_notional_cap(raw_cap, "SCAN_MAX_NOTIONAL_RAW")?;
+    let lamports_cap = parse_scan_notional_cap(lamports_cap, "SCAN_MAX_NOTIONAL_LAMPORTS")?;
+    if raw_cap == arb_config::UNLIMITED_CAP && lamports_cap == arb_config::UNLIMITED_CAP {
+        return Ok(arb_config::UNLIMITED_CAP);
+    }
+    arb_config::cap_notional_raw(raw_cap, lamports_cap, raw_per_lamport).ok_or_else(|| {
+        "finite SCAN_MAX_NOTIONAL_LAMPORTS requires a fresh, non-zero loan-mint valuation".into()
+    })
+}
+
+/// Scanner borrow ceiling: unlimited unless the operator explicitly enables
+/// the scanner-only first-trade cap. A finite WSOL-equivalent ceiling fails
+/// closed when the current loan-mint valuation is unavailable.
+pub(super) fn configured_max_notional_raw(
+    raw_per_lamport: Option<(u64, u64)>,
+) -> Result<u64, Box<dyn Error>> {
+    scan_notional_cap_raw(
+        std::env::var("SCAN_MAX_NOTIONAL_RAW").ok().as_deref(),
+        std::env::var("SCAN_MAX_NOTIONAL_LAMPORTS").ok().as_deref(),
+        raw_per_lamport,
+    )
 }
 fn env_bool(name: &str, default: bool) -> Result<bool, Box<dyn Error>> {
     match std::env::var(name) {
@@ -387,6 +469,37 @@ struct PriorityFeeQuote {
     sample_count: usize,
     percentile_bps: u16,
     configured: bool,
+    basis: &'static str,
+    cu_limit: u32,
+}
+
+/// Conservative V1 priority-fee charge from per-CU market samples.
+///
+/// A V1 `priorityFee` is an absolute lamport **total** (SIMD-0385), while
+/// `getRecentPrioritizationFees`/Helius estimate report a rate in
+/// micro-lamports per CU for every version. The prescribed conversion to
+/// the total for our transaction is `ceil(rate × CU_limit / 1_000_000)`.
+/// The charge is `max(flat_fallback, converted)` capped at the operator
+/// maximum: it never understates the flat configured fallback, tracks a
+/// hot market upward, and never exceeds the cap. With no samples the flat
+/// fallback applies. Percentile is nearest-rank like the executor's
+/// landed-total estimator (`ceil(bps × n / 10_000)`).
+fn sample_converted_priority_fee(
+    samples: &[u64],
+    percentile_bps: u16,
+    cu_limit: u64,
+    flat_cap: u64,
+    max_cap: u64,
+) -> (u64, &'static str) {
+    // Single shared implementation in arb-strategy: the scanner and any
+    // other estimator must convert per-CU samples to V1 totals identically.
+    arb_strategy::v1_total_from_cu_price_samples(
+        samples,
+        percentile_bps,
+        cu_limit,
+        flat_cap,
+        max_cap,
+    )
 }
 
 fn cache_priority_fee_samples(
@@ -465,11 +578,17 @@ pub(super) fn select_helius_priority_fee_level(
     levels: &Value,
     percentile_bps: u16,
 ) -> Option<(&'static str, u64)> {
-    let key = if percentile_bps <= 2_500 {
+    // Helius exposes discrete levels (low=25th, medium=50th, high=75th,
+    // veryHigh=95th). Round upward to the next supported percentile so a
+    // requested P90 never silently receives the P75 `high` quote. Never
+    // select `unsafeMax` for automated trading.
+    let key = if percentile_bps == 0 {
+        "min"
+    } else if percentile_bps <= 2_500 {
         "low"
     } else if percentile_bps <= 5_000 {
         "medium"
-    } else if percentile_bps <= 9_000 {
+    } else if percentile_bps <= 7_500 {
         "high"
     } else {
         "veryHigh"
@@ -478,17 +597,44 @@ pub(super) fn select_helius_priority_fee_level(
     parse_priority_fee_level_ceil_u64(raw).map(|value| (key, value))
 }
 
-fn resolve_helius_priority_fee_url(rpc_urls: &[String]) -> Option<String> {
-    if let Ok(explicit) = std::env::var("HELIUS_PRIORITY_FEE_API_URL") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
+fn rpc_url_host(url: &str) -> Option<&str> {
+    let authority = url.split_once("://")?.1;
+    let host = authority.split(['/', '?', '#']).next()?.trim();
+    (!host.is_empty()).then_some(host)
+}
+
+fn resolve_helius_priority_fee_url_from(
+    explicit: Option<&str>,
+    rpc_urls: &[String],
+) -> Option<String> {
+    if let Some(explicit) = explicit.map(str::trim).filter(|value| !value.is_empty()) {
+        // A full URL is authoritative. If the operator supplied only a host
+        // (common in .env files), reuse the matching authenticated Helius RPC
+        // URL so its query-string API key is preserved instead of POSTing to
+        // a bare hostname or silently falling back to generic RPC sampling.
+        if explicit.contains("://") {
+            return Some(explicit.to_string());
         }
+        let explicit_host = explicit.split(['/', '?', '#']).next()?.trim();
+        if let Some(matching_rpc) = rpc_urls.iter().find(|candidate| {
+            rpc_url_host(candidate).is_some_and(|host| host.eq_ignore_ascii_case(explicit_host))
+        }) {
+            return Some(matching_rpc.clone());
+        }
+        return Some(format!("https://{explicit}"));
     }
     rpc_urls
         .iter()
-        .find(|u| u.to_ascii_lowercase().contains("helius-rpc.com"))
+        .find(|url| {
+            rpc_url_host(url)
+                .is_some_and(|host| host.to_ascii_lowercase().contains("helius-rpc.com"))
+        })
         .cloned()
+}
+
+fn resolve_helius_priority_fee_url(rpc_urls: &[String]) -> Option<String> {
+    let explicit = std::env::var("HELIUS_PRIORITY_FEE_API_URL").ok();
+    resolve_helius_priority_fee_url_from(explicit.as_deref(), rpc_urls)
 }
 
 fn helius_priority_fee_estimate(
@@ -720,17 +866,17 @@ fn recent_priority_fee_samples_with_inflight_inner(
     (Vec::new(), source.to_string())
 }
 
-/// Non-blocking priority-fee sample source for the flat V1 fallback.
-/// The charged amount never depends on these samples (see
-/// [`priority_fee_quote`]), so `external_costs` must not block on
-/// `getPriorityFeeEstimate`/`getRecentPrioritizationFees`: serve the cached
-/// samples for this exact writable-account set when present and refresh in
-/// a background thread otherwise. The single-flight permit is acquired
-/// atomically at this call site (same lock/cap as the synchronous fetch)
-/// before spawning, and the owned guard is moved into the thread and held
+/// Non-blocking, route-scoped priority-fee sample source.
+/// `external_costs` never blocks on `getPriorityFeeEstimate` or
+/// `getRecentPrioritizationFees`: it serves only samples keyed by this
+/// route's normalized writable pool-account set. A cold route uses the
+/// configured conservative fallback for the current evaluation while a
+/// bounded background refresh warms that route-specific cache; subsequent
+/// evaluations convert the cached market sample into a V1 lamport total.
+/// No readonly sysvar or unrelated global account set is used as a proxy.
+/// The single-flight permit is acquired atomically before spawning and held
 /// for the whole refresh, closing the check-then-spawn race. Empty/oversized
-/// account sets keep the synchronous configured-cap guard, which performs
-/// no RPC.
+/// account sets fail closed to the configured fallback without an RPC.
 fn cached_or_background_priority_fee_samples(
     rpc_urls: &[String],
     writable_accounts: &[Pubkey],
@@ -759,15 +905,20 @@ fn cached_or_background_priority_fee_samples(
                 // Held for the whole refresh; dropping the guard (normal
                 // return, or the closure being dropped on spawn failure)
                 // clears the in-flight key. The sample result is
-                // intentionally unused beyond the cache side effects inside
-                // the fetch: the charged flat fallback never depends on it.
+                // intentionally unused here: the fetch updates the cache,
+                // and the next route evaluation consumes the fresh sample.
                 let _permit = permit;
-                let (_samples, _source) = recent_priority_fee_samples_with_permit_held(
+                let (samples, source) = recent_priority_fee_samples_with_permit_held(
                     &urls,
                     &refresh_accounts,
                     percentile_bps,
                     refresh,
                     &_permit.lock,
+                );
+                eprintln!(
+                    "priority fee refresh completed: writable_accounts={} sample_count={} source={source}",
+                    refresh_accounts.len(),
+                    samples.len()
                 );
             });
         if let Err(error) = spawn_result {
@@ -780,11 +931,11 @@ fn cached_or_background_priority_fee_samples(
     match stale {
         Some(samples) => (
             samples,
-            "v1-flat-fallback-stale-cache-background-refresh".to_string(),
+            "rpc-route-writable-stale-cache-background-refresh".to_string(),
         ),
         None => (
             Vec::new(),
-            "v1-flat-fallback-no-cache-background-refresh".to_string(),
+            "rpc-route-writable-no-cache-background-refresh".to_string(),
         ),
     }
 }
@@ -799,15 +950,19 @@ fn priority_fee_quote(
     if cu_limit == 0 {
         return Err("COMPUTE_UNIT_LIMIT must be greater than zero".into());
     }
-    // V1-ONLY: getRecentPrioritizationFees samples are a per-CU market
-    // signal only. They are never multiplied by a CU limit to form the
-    // V1 fee (that formula is Legacy/V0). The scanner (no landed-V1
-    // observation store) applies the flat configured V1 fallback,
-    // capped by MAX_PRIORITY_FEE_LAMPORTS.
+    // V1 priority fee is an absolute lamport total (SIMD-0385). Market
+    // samples are per-CU rates; converting `ceil(rate × CU_limit / 1e6)`
+    // gives the total a sender pays for this transaction size at that
+    // market rate. The charge is max(flat fallback, converted) capped —
+    // never below the configured fallback (see
+    // `sample_converted_priority_fee`). The live executor separately
+    // charges a percentile of *landed* V1 totals once observations exist;
+    // that confirmed quantity is not available to this read-only scanner,
+    // so the sample conversion is the conservative estimate and the basis
+    // is reported distinctly from the flat fallback.
     let (v1_fallback, v1_fallback_configured) =
         configured_lamports("V1_PRIORITY_FALLBACK_LAMPORTS", 25_000)?;
     let conservative_cap = v1_fallback.min(cap_lamports);
-    let _ = cu_limit;
 
     // Preserve an explicit fixed scan fee for controlled experiments. Normal
     // operation sets this to zero and uses route-scoped RPC samples below.
@@ -820,6 +975,8 @@ fn priority_fee_quote(
             sample_count: 0,
             percentile_bps: 0,
             configured: fixed_scan_configured && cap_configured,
+            basis: "fixed_override",
+            cu_limit,
         });
     }
 
@@ -850,8 +1007,17 @@ fn priority_fee_quote(
     let sample_count = samples.len();
     let configured = cap_configured && v1_fallback_configured;
     let _ = cu_limit_configured;
-    // Samples inform provenance only; amount is the flat V1 fallback.
-    let (lamports, source) = (conservative_cap, sample_source);
+    let (lamports, basis) = sample_converted_priority_fee(
+        &samples,
+        percentile_bps,
+        u64::from(cu_limit),
+        conservative_cap,
+        cap_lamports,
+    );
+    let source = match basis {
+        "sample_converted" => format!("v1-sample-converted-{sample_source}"),
+        _ => sample_source,
+    };
 
     Ok(PriorityFeeQuote {
         lamports,
@@ -859,6 +1025,8 @@ fn priority_fee_quote(
         sample_count,
         percentile_bps,
         configured,
+        basis,
+        cu_limit,
     })
 }
 
@@ -951,7 +1119,12 @@ pub(super) fn external_costs(
         sample_count: priority_fee_sample_count,
         percentile_bps: priority_fee_percentile_bps,
         configured: priority_fee_configured,
+        basis: priority_fee_basis,
+        cu_limit: priority_fee_cu_limit,
     } = priority_fee_quote(rpc_urls, writable_pool_accounts)?;
+
+    // No ATA rent is assessed here (see `ExternalCostQuote`): `mid_mint` is
+    // still used below only for WSOL valuation routing.
 
     // Match the engine's Jito policy: no Jito tip is modeled when bundle mode
     // is disabled; when enabled, use its profit-share bps and hard cap.
@@ -1001,7 +1174,7 @@ pub(super) fn external_costs(
                     "cross-pool-wsol-anchor-fallback",
                 );
                 match selection {
-                    Some(selection) => {
+                    Some(selection) if selection.verified => {
                         eprintln!(
                             "Kamino WSOL valuation failed for loan mint {}; falling back via {}: {kamino_err}",
                             loop_def.loan_mint, selection.source
@@ -1012,6 +1185,15 @@ pub(super) fn external_costs(
                             "kamino-price-stale-or-unavailable-route-wsol-bridge-used"
                         });
                         (Some(selection.ratio), selection.source)
+                    }
+                    Some(selection) => {
+                        // No independent reference exists to band this
+                        // pool-derived ratio against. Adopting it would make
+                        // unknown fee inputs look cost-complete; fail closed.
+                        return Err(format!(
+                            "Kamino WSOL valuation failed for loan mint {} ({kamino_err}) and the {} bridge ratio could not be verified against any reference (no Kamino ratio and no cross-pool anchor)",
+                            loop_def.loan_mint, selection.source
+                        ).into());
                     }
                     None => {
                         return Err(format!(
@@ -1032,22 +1214,51 @@ pub(super) fn external_costs(
             "route-wsol-bridge-probe",
             "cross-pool-wsol-anchor",
         ) {
-            Some(selection) => (Some(selection.ratio), selection.source),
+            Some(selection) if selection.verified => (Some(selection.ratio), selection.source),
+            // Unverified bridge ratios leave the conversion incomplete so
+            // the route fails closed instead of quoting with unknown costs.
+            Some(_) => (None, "route-wsol-bridge-unverified"),
             None => (None, "route-wsol-bridge-unavailable"),
         }
     } else {
         (None, "wsol-price-reserve-unavailable")
     };
 
-    let costs = ExternalCosts {
-        network_fee_lamports: base_fee_lamports,
+    // Unified immutable fee snapshot for this evaluation: base fee from
+    // the billed signature count (the scanner's payer is the single
+    // required signer; precompile verifications are counted and enforced
+    // at composition time by `arb_tx::validate_fee_snapshot`), the V1
+    // absolute priority total, and the policy tip (zero with bundles
+    // disabled). The same snapshot backs `costs` below.
+    let fee_snapshot = arb_strategy::FeeSnapshot::v1(arb_strategy::V1FeeSnapshotParams {
+        lamports_per_signature: base_fee_lamports,
+        billed_signature_count: 1,
         priority_fee_lamports,
-        tip_lamports,
-        raw_per_lamport,
-    };
+        jito_tip_lamports: tip_lamports,
+        bundle_enabled,
+        compute_unit_limit: Some(priority_fee_cu_limit),
+        priority_fee_source: priority_fee_source.clone(),
+        jito_tip_source: jito_tip_source.to_string(),
+        observation_timestamp_ms: arb_types::now_unix_ns().0 / 1_000_000,
+        fallback_flags: arb_strategy::FeeFallbackFlags {
+            priority_fallback: priority_fee_basis == "flat_fallback",
+            priority_stale: priority_fee_source.contains("stale"),
+            tip_stale_or_unavailable: false,
+            base_fee_defaulted: !base_fee_configured,
+        },
+        base_fee_defaulted: !base_fee_configured,
+    })
+    .map_err(|error| -> Box<dyn Error> { error.to_string().into() })?;
+
+    let costs = fee_snapshot.to_external_costs(raw_per_lamport);
     let conversion_complete = costs.total_lamports()? == 0 || costs.raw_per_lamport.is_some();
-    let costs_complete =
-        base_fee_configured && priority_fee_configured && tip_configured && conversion_complete;
+    let priority_fee_sample_fresh =
+        priority_fee_sample_source_is_fresh(priority_fee_sample_count, &priority_fee_source);
+    let costs_complete = base_fee_configured
+        && priority_fee_configured
+        && priority_fee_sample_fresh
+        && tip_configured
+        && conversion_complete;
     Ok(ExternalCostQuote {
         costs,
         costs_complete,
@@ -1059,6 +1270,8 @@ pub(super) fn external_costs(
         priority_fee_source,
         priority_fee_sample_count,
         priority_fee_percentile_bps,
+        priority_fee_basis,
+        fee_snapshot,
         jito_tip_source,
         jito_tip_profit_bps: dynamic_tip_bps,
         max_tip_lamports,
@@ -1526,8 +1739,12 @@ fn infer_non_wsol_ratio(
     reduce_fraction(conservative.0, conservative.1)
 }
 
-/// Conservative loan-mint raw units per lamport from an exact WSOL quote on
-/// whichever route pool actually trades the loan mint against WSOL.
+/// Conservative loan-mint raw units per lamport from exact WSOL quotes on
+/// route pools that trade the loan mint against WSOL. Every quotable pool
+/// and direction contributes a candidate; the most conservative (largest
+/// loan-raw per lamport, hence the highest modeled lamport costs) wins, so
+/// a single skewed-but-quotable pool can only overstate costs, never
+/// understate them. (Previously the first working pool won.)
 fn quote_wsol_bridge_ratio(
     dex: &dyn DexAdapter,
     view: &SnapshotView,
@@ -1541,6 +1758,15 @@ fn quote_wsol_bridge_ratio(
     pools.push(loop_def.pool_b);
     pools.sort_unstable();
     pools.dedup();
+    let mut best: Option<(u128, u128)> = None;
+    let mut consider = |candidate: (u128, u128)| {
+        if candidate.0 == 0 || candidate.1 == 0 {
+            return;
+        }
+        if best.is_none_or(|current| fraction_greater(candidate, current)) {
+            best = Some(candidate);
+        }
+    };
     for pool in pools {
         let Ok(pair) = dex.pool_mints(&pool, view) else {
             continue;
@@ -1551,27 +1777,21 @@ fn quote_wsol_bridge_ratio(
         if let Ok(direction) = swap_for_input(pair, WSOL_MINT) {
             if let Ok(quote) = dex.quote_exact_in(&pool, view, PROBE_LAMPORTS, direction) {
                 if quote.amount_out > 0 {
-                    return reduce_fraction(
-                        u128::from(quote.amount_out),
-                        u128::from(PROBE_LAMPORTS),
-                    );
+                    consider((u128::from(quote.amount_out), u128::from(PROBE_LAMPORTS)));
                 }
             }
         }
         // The probe snapshot is discovered in the loan-input direction, so the
         // reverse WSOL quote can miss tick arrays. Invert a loan->WSOL quote.
-        let Ok(direction) = swap_for_input(pair, loop_def.loan_mint) else {
-            continue;
-        };
-        let Ok(quote) = dex.quote_exact_in(&pool, view, PROBE_LAMPORTS, direction) else {
-            continue;
-        };
-        if quote.amount_out == 0 {
-            continue;
+        if let Ok(direction) = swap_for_input(pair, loop_def.loan_mint) {
+            if let Ok(quote) = dex.quote_exact_in(&pool, view, PROBE_LAMPORTS, direction) {
+                if quote.amount_out > 0 {
+                    consider((u128::from(PROBE_LAMPORTS), u128::from(quote.amount_out)));
+                }
+            }
         }
-        return reduce_fraction(u128::from(PROBE_LAMPORTS), u128::from(quote.amount_out));
     }
-    None
+    best.and_then(|(num, den)| reduce_fraction(num, den))
 }
 
 /// Cross-pool conservative WSOL-anchor valuation for non-WSOL loan mints:
@@ -1628,6 +1848,11 @@ struct BridgeSelection {
     ratio: (u64, u64),
     source: &'static str,
     from_anchor: bool,
+    /// True only when the candidate was band-checked against an independent
+    /// reference (Kamino pre-uplift ratio, or the cross-pool anchor banding
+    /// an infer/probe candidate). Unverified ratios must fail closed at the
+    /// caller: an unbanded pool-derived valuation is an unknown fee input.
+    verified: bool,
 }
 
 /// Pick the first acceptable bridge valuation (infer, then probe, then
@@ -1635,9 +1860,10 @@ struct BridgeSelection {
 /// `BRIDGE_SANITY_BAND_BPS` against the best available reference: the
 /// pre-uplift Kamino ratio when one was computed, otherwise the anchor
 /// (loaded lazily, only when a bridge candidate needs banding or as the
-/// final fallback). With no reference at all a candidate is adopted
-/// unverified (the previous behavior). The anchor itself is banded
-/// against the Kamino reference when present. `None` means every
+/// final fallback). The anchor itself is banded against the Kamino
+/// reference when present. A candidate adopted with no reference at all is
+/// returned with `verified=false`; callers must fail closed on it (the
+/// previous behavior adopted it as fully costed). `None` means every
 /// candidate was rejected or unavailable — callers fail closed.
 /// `probe`/`anchor` are thunks so the expensive quotes run only when an
 /// earlier candidate was absent or rejected.
@@ -1669,6 +1895,7 @@ where
             ratio: candidate,
             source: infer_source,
             from_anchor: false,
+            verified: reference.is_some(),
         });
     }
     let probe = probe_fn.take().map(|load| load()).unwrap_or(None);
@@ -1683,6 +1910,7 @@ where
             ratio: candidate,
             source: probe_source,
             from_anchor: false,
+            verified: reference.is_some(),
         });
     }
     if anchor_fn.is_some() {
@@ -1698,6 +1926,9 @@ where
         ratio: anchor,
         source: anchor_source,
         from_anchor: true,
+        // The anchor is only verified when banded against Kamino; adopted
+        // without any reference it stays unverified for the caller to reject.
+        verified: kamino_reference.is_some(),
     })
 }
 
@@ -1807,6 +2038,60 @@ mod tests {
         format!("https://{tag}-{}.example/v2/key", unique_provider_suffix())
     }
 
+    #[test]
+    fn helius_priority_fee_level_rounds_up_to_supported_percentile() {
+        let levels = serde_json::json!({
+            "min": 1,
+            "low": 25,
+            "medium": 50,
+            "high": 75,
+            "veryHigh": 95,
+            "unsafeMax": 100,
+        });
+        assert_eq!(
+            select_helius_priority_fee_level(&levels, 0),
+            Some(("min", 1))
+        );
+        assert_eq!(
+            select_helius_priority_fee_level(&levels, 2_500),
+            Some(("low", 25))
+        );
+        assert_eq!(
+            select_helius_priority_fee_level(&levels, 5_000),
+            Some(("medium", 50))
+        );
+        assert_eq!(
+            select_helius_priority_fee_level(&levels, 7_500),
+            Some(("high", 75))
+        );
+        assert_eq!(
+            select_helius_priority_fee_level(&levels, 9_000),
+            Some(("veryHigh", 95))
+        );
+        assert_eq!(
+            select_helius_priority_fee_level(&levels, 10_000),
+            Some(("veryHigh", 95))
+        );
+    }
+    #[test]
+    fn helius_priority_fee_host_reuses_authenticated_rpc_endpoint() {
+        let rpc_urls = vec![
+            "https://mainnet.helius-rpc.com/?api-key=redacted-test-key".to_string(),
+            "https://rpc.solami.dev".to_string(),
+        ];
+        assert_eq!(
+            resolve_helius_priority_fee_url_from(Some("mainnet.helius-rpc.com"), &rpc_urls),
+            Some(rpc_urls[0].clone())
+        );
+        assert_eq!(
+            resolve_helius_priority_fee_url_from(Some("https://fees.example/v1"), &rpc_urls),
+            Some("https://fees.example/v1".to_string())
+        );
+        assert_eq!(
+            resolve_helius_priority_fee_url_from(None, &rpc_urls),
+            Some(rpc_urls[0].clone())
+        );
+    }
     #[test]
     fn parses_and_reduces_configured_loan_mint_ratio() {
         assert_eq!(parse_positive_ratio("150/10").unwrap(), (15, 1));
@@ -1937,6 +2222,10 @@ mod tests {
         .expect("in-band anchor must be adopted");
         assert_eq!(anchored.ratio, (101, 1));
         assert!(anchored.from_anchor);
+        assert!(
+            anchored.verified,
+            "anchor banded against Kamino is verified"
+        );
         assert_eq!(anchored.source, "cross-pool-wsol-anchor-fallback");
     }
 
@@ -1956,6 +2245,7 @@ mod tests {
         .expect("in-band infer must be adopted");
         assert_eq!(inferred.ratio, (102, 1));
         assert!(!inferred.from_anchor);
+        assert!(inferred.verified);
         assert_eq!(inferred.source, "route-wsol-bridge-infer-fallback");
         // Off-band infer falls through to an in-band probe, distinctly
         // labeled.
@@ -1971,6 +2261,7 @@ mod tests {
         .expect("in-band probe must be adopted");
         assert_eq!(probed.ratio, (99, 1));
         assert!(!probed.from_anchor);
+        assert!(probed.verified);
         assert_eq!(probed.source, "route-wsol-bridge-probe-fallback");
         assert_ne!(inferred.source, probed.source);
         // With no Kamino reference, the anchor bands the bridge: an infer
@@ -1987,9 +2278,14 @@ mod tests {
         .expect("anchor must be adopted when bridge is off-band vs anchor");
         assert_eq!(anchored.ratio, (100, 1));
         assert!(anchored.from_anchor);
+        assert!(
+            !anchored.verified,
+            "anchor adopted without any Kamino reference stays unverified for the caller to reject"
+        );
         assert_eq!(anchored.source, "cross-pool-wsol-anchor");
-        // With no reference and no anchor, existing behavior is kept: the
-        // bridge candidate is adopted unverified.
+        // With no reference and no anchor, the candidate is still returned
+        // but marked unverified; callers fail closed on it instead of
+        // treating unknown fee inputs as cost-complete.
         let unverified = select_bridge_fallback_ratio(
             Some((10_000, 1)),
             || Some((1, 1)),
@@ -1999,9 +2295,24 @@ mod tests {
             "route-wsol-bridge-probe",
             "cross-pool-wsol-anchor",
         )
-        .expect("no reference available keeps the previous adoption");
+        .expect("no reference available keeps the candidate but unverified");
         assert_eq!(unverified.ratio, (10_000, 1));
         assert_eq!(unverified.source, "route-wsol-bridge-infer");
+        assert!(!unverified.verified);
+        // Infer banded against the anchor alone (no Kamino) IS verified:
+        // two independent derivations agreeing within the sanity band.
+        let anchor_banded = select_bridge_fallback_ratio(
+            Some((101, 1)),
+            || panic!("probe must not run when infer bands against anchor"),
+            None,
+            || Some((100, 1)),
+            "route-wsol-bridge-infer",
+            "route-wsol-bridge-probe",
+            "cross-pool-wsol-anchor",
+        )
+        .expect("infer within band of anchor must be adopted");
+        assert_eq!(anchor_banded.ratio, (101, 1));
+        assert!(anchor_banded.verified);
     }
 
     #[test]
@@ -2026,6 +2337,34 @@ mod tests {
             "a finite normalized cap fails closed without a trusted valuation"
         );
         assert!(effective_max_notional_raw(1_000_000, 8_000_000_000, Some((1, 0))).is_err());
+    }
+
+    #[test]
+    fn scanner_notional_cap_is_opt_in_and_matches_the_live_mint_valuation() {
+        assert_eq!(
+            scan_notional_cap_raw(None, None, None).expect("default scanner cap"),
+            arb_config::UNLIMITED_CAP
+        );
+        assert_eq!(
+            scan_notional_cap_raw(Some("50000000"), None, None).expect("raw-unit canary cap"),
+            50_000_000
+        );
+        assert_eq!(
+            scan_notional_cap_raw(Some("UNLIMITED"), Some("100000000"), Some((1, 1)))
+                .expect("WSOL lamport cap"),
+            100_000_000
+        );
+        assert_eq!(
+            scan_notional_cap_raw(Some("50000000"), Some("100000000"), Some((1, 1)))
+                .expect("stricter of both caps"),
+            50_000_000
+        );
+        assert!(
+            scan_notional_cap_raw(None, Some("100000000"), None).is_err(),
+            "finite lamport cap must fail closed without a fresh valuation"
+        );
+        assert!(scan_notional_cap_raw(Some("0"), None, None).is_err());
+        assert!(scan_notional_cap_raw(Some("not-a-cap"), None, None).is_err());
     }
 
     #[test]
@@ -2054,6 +2393,67 @@ mod tests {
     }
 
     #[test]
+    fn priority_fee_costs_require_fresh_market_samples() {
+        assert!(!priority_fee_sample_source_is_fresh(
+            0,
+            "rpc-route-writable-no-cache-background-refresh"
+        ));
+        assert!(!priority_fee_sample_source_is_fresh(
+            150,
+            "rpc-route-writable-stale-cache-background-refresh"
+        ));
+        assert!(!priority_fee_sample_source_is_fresh(
+            0,
+            "configured-cap-rpc-rate-limited"
+        ));
+        assert!(priority_fee_sample_source_is_fresh(
+            150,
+            "rpc-route-writable-fresh"
+        ));
+        assert!(priority_fee_sample_source_is_fresh(
+            150,
+            "rpc-route-writable-fresh-cached-fresh"
+        ));
+        assert!(priority_fee_sample_source_is_fresh(
+            1,
+            "helius-priority-fee-api-veryHigh"
+        ));
+    }
+
+    #[test]
+    fn sample_converted_priority_fee_never_understates_flat_fallback() {
+        // No samples -> flat fallback.
+        assert_eq!(
+            sample_converted_priority_fee(&[], 9_000, 400_000, 25_000, 100_000),
+            (25_000, "flat_fallback")
+        );
+        // Cold market: rate 10 µlamports/CU × 400k CU = 4 lamports -> flat wins.
+        assert_eq!(
+            sample_converted_priority_fee(&[10, 12, 11], 9_000, 400_000, 25_000, 100_000),
+            (25_000, "flat_fallback")
+        );
+        // Hot market: p90 rate 500 × 400k / 1e6 = 200 lamports... still below
+        // flat; use rate 100_000 -> 40_000 lamports > flat, under cap.
+        assert_eq!(
+            sample_converted_priority_fee(
+                &[100_000, 90_000, 80_000],
+                9_000,
+                400_000,
+                25_000,
+                100_000
+            ),
+            (40_000, "sample_converted")
+        );
+        // Extreme rate caps at the operator maximum.
+        let (lamports, basis) =
+            sample_converted_priority_fee(&[10_000_000], 9_000, 1_400_000, 25_000, 100_000);
+        assert_eq!((lamports, basis), (100_000, "sample_converted"));
+        // Ceiling conversion: rate 1 × 1 CU -> ceil(1/1e6) = 1 lamport > 0 flat.
+        let (lamports, _) = sample_converted_priority_fee(&[1], 10_000, 1, 0, 100_000);
+        assert_eq!(lamports, 1);
+    }
+
+    #[test]
     fn incomplete_cost_quote_explains_each_unconfigured_input() {
         let quote = ExternalCostQuote {
             costs: ExternalCosts {
@@ -2071,6 +2471,8 @@ mod tests {
             priority_fee_source: "test-fallback".to_string(),
             priority_fee_sample_count: 0,
             priority_fee_percentile_bps: 7_500,
+            priority_fee_basis: "flat_fallback",
+            fee_snapshot: test_fee_snapshot(0, 0),
             jito_tip_source: "jito-tip-policy-missing",
             jito_tip_profit_bps: None,
             max_tip_lamports: 500_000,
@@ -2083,6 +2485,7 @@ mod tests {
             vec![
                 "base_fee_uses_code_default_not_explicit_config",
                 "priority_fee_not_explicitly_configured",
+                "priority_fee_market_sample_missing_or_stale",
                 "jito_tip_not_explicitly_configured",
             ]
         );

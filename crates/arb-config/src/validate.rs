@@ -1,6 +1,6 @@
 use crate::{
-    AppMode, Cluster, Config, ConfigError, SignerBackend, CANARY_MAX_TRADES_PER_MINUTE,
-    MAX_BIN_ARRAYS_PER_SWAP_CEILING,
+    AppMode, Cluster, Config, ConfigError, SignerBackend, WsCommitment,
+    CANARY_MAX_TRADES_PER_MINUTE, MAX_BIN_ARRAYS_PER_SWAP_CEILING,
 };
 use arb_errors::ArbResult;
 use solana_pubkey::Pubkey;
@@ -387,6 +387,27 @@ pub(crate) fn validate_config_with_live_authorization(
         return Err(ConfigError::InvalidValue {
             field: "signer_keypair_env",
             reason: "env backend requires a non-empty variable name".to_string(),
+        }
+        .into());
+    }
+    // Processed WS commitment has reorg exposure; it is a shadow/read-only
+    // latency choice only and must never feed the live (production/canary)
+    // ingestion path. Enforced here so JSON config, env overrides, and
+    // programmatic construction all pass through the same gate.
+    if cfg.runtime.ws_commitment == WsCommitment::Processed && cfg.app_mode.allows_live_submission()
+    {
+        return Err(ConfigError::InvalidValue {
+            field: "runtime.ws_commitment",
+            reason: "WS_COMMITMENT=processed is rejected for production/canary modes; \
+                     use confirmed for live ingestion (processed is shadow/read-only only)"
+                .to_string(),
+        }
+        .into());
+    }
+    if !(1..=64).contains(&cfg.runtime.slot_skew_micro_batch_max) {
+        return Err(ConfigError::InvalidValue {
+            field: "runtime.slot_skew_micro_batch_max",
+            reason: "must be in 1..=64".to_string(),
         }
         .into());
     }

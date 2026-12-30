@@ -297,11 +297,13 @@ use discovery::{
     discover_devnet_inventory, discover_mainnet_inventory, load_inventory, load_targeted_inventory,
     mark_routes_dirty, monitored_pools_per_dex, route_monitor_keys, select_monitored_pools,
     select_route_universe, take_dirty_budget_excluding, take_dirty_budget_preferring_events,
-    validate_cached_devnet_inventory,
+    validate_cached_devnet_inventory, DiscoveryFunnel,
 };
+#[cfg(test)]
+use env::ws_http_fallback_enabled_from_value;
 use env::{
     configured_clmm_tick_arrays, env_urls, env_urls_or_default, execution_quote_depth,
-    latency_percentile_us, load_dotenv, websocket_to_http,
+    latency_percentile_us, load_dotenv, websocket_to_http, ws_http_fallback_enabled,
 };
 use evaluation::{evaluate_candidate, log_route_event};
 use kamino::{

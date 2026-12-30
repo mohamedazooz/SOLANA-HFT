@@ -1,7 +1,7 @@
 //! Regression tests for the DAMM v2 corrections:
 //! - B->A (and A->B) marginal price scaling in `depth_from_state`
 //! - `mechanism()` classification from decoded pool state
-//! - explicit rejection of the unsupported RateLimiter fee mode
+//! - flat-cliff quoting of deprecated RateLimiter pools (cp-amm 0.2.6)
 //!
 //! The pool builder mirrors the on-chain `Pool` wire layout (see
 //! `src/state.rs`); offsets are the documented absolute byte offsets.
@@ -271,19 +271,24 @@ fn mechanism_classifies_from_pool_state() {
 }
 
 #[test]
-fn rate_limiter_pool_is_rejected() {
-    // base_fee_mode == 2 (RateLimiter): quoting must fail, never quote with an
-    // incomplete (flat cliff) fee model.
+fn rate_limiter_pool_quotes_flat_cliff_fee() {
+    // base_fee_mode == 2 (RateLimiter, deprecated and removed in cp-amm
+    // 0.2.6): existing pools charge cliff_fee_numerator flat. The quote
+    // must match an otherwise-identical time-linear pool whose scheduler
+    // is inactive (period_frequency == 0 in this fixture), which also
+    // charges the same flat cliff.
     let (adapter, pool, view) = build(Q64, COLLECT_FEE_MODE_BOTH_TOKEN, 2);
-    let err = adapter
+    let quote = adapter
         .quote_exact_in(&pool, &view, 100_000, SwapForY(true))
-        .expect_err("rate limiter must be rejected");
-    let msg = err.to_string().to_lowercase();
-    assert!(
-        msg.contains("ratelimiter")
-            || msg.contains("rate limiter")
-            || msg.contains("not supported"),
-        "unexpected error: {err}"
+        .expect("rate limiter pool must quote flat cliff post-0.2.6");
+    assert!(quote.amount_out > 0 && quote.amount_out < 100_000);
+    let (flat_adapter, flat_pool, flat_view) = build(Q64, COLLECT_FEE_MODE_BOTH_TOKEN, 0);
+    let flat_quote = flat_adapter
+        .quote_exact_in(&flat_pool, &flat_view, 100_000, SwapForY(true))
+        .expect("flat time-linear pool must quote");
+    assert_eq!(
+        quote.amount_out, flat_quote.amount_out,
+        "RateLimiter flat-cliff quote must equal the flat time-linear quote"
     );
 }
 

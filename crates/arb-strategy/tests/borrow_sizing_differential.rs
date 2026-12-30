@@ -3087,7 +3087,7 @@ fn oracle_1000_multiprotocol_dlmm_dammv2_clmm_cpmm_vs_brute_force() {
 fn comparison_golden_section_adaptive_boundary_and_exhaustive() {
     use arb_strategy::segments::{
         collect_breakpoints_into, interval_interior_samples, refine_open_interval,
-        search_breakpoints_with_completeness, Objective, SegmentHop,
+        refine_open_interval_golden, search_breakpoints_with_completeness, Objective, SegmentHop,
     };
 
     let mid = Pubkey::new_unique();
@@ -3193,14 +3193,32 @@ fn comparison_golden_section_adaptive_boundary_and_exhaustive() {
         let ex_plan = evaluate_loop(&loop_def, &flash, &dex, &view, ex_a, &costs).unwrap();
         let ex_us = t_ex.elapsed().as_micros();
 
-        // 2) Pure Golden Section Search over [1, hi]
+        // 2) Pure Ternary Search over [1, hi] (via segments::refine_open_interval)
+        let mut ts_lat = Vec::with_capacity(50);
+        let mut ts_best = (0u64, i128::MIN, 0i128, 0usize);
+        for _ in 0..50 {
+            let t0 = Instant::now();
+            let (opt, steps) = refine_open_interval(1, hi, |amt| {
+                let p = evaluate_loop(&loop_def, &flash, &dex, &view, amt, &costs).ok()?;
+                Some(Objective {
+                    key: (p.net_profit_raw, p.gross_profit_raw, 0),
+                    profitable: p.net_profit_raw > 0,
+                })
+            });
+            ts_lat.push(t0.elapsed().as_micros());
+            if let Some((a, _)) = opt {
+                let p = evaluate_loop(&loop_def, &flash, &dex, &view, a, &costs).unwrap();
+                ts_best = (a, p.net_profit_raw, p.gross_profit_raw, steps);
+            }
+        }
+        ts_lat.sort_unstable();
+
+        // 2b) Pure Integer Golden Section Search over [1, hi] (via segments::refine_open_interval_golden)
         let mut gs_lat = Vec::with_capacity(50);
         let mut gs_best = (0u64, i128::MIN, 0i128, 0usize);
         for _ in 0..50 {
             let t0 = Instant::now();
-            let mut evals = 0usize;
-            let (opt, steps) = refine_open_interval(1, hi, |amt| {
-                evals += 1;
+            let (opt, steps) = refine_open_interval_golden(1, hi, 24, |amt| {
                 let p = evaluate_loop(&loop_def, &flash, &dex, &view, amt, &costs).ok()?;
                 Some(Objective {
                     key: (p.net_profit_raw, p.gross_profit_raw, 0),
@@ -3295,6 +3313,10 @@ fn comparison_golden_section_adaptive_boundary_and_exhaustive() {
         eprintln!(
             "ALGO_CMP[{name}] Exhaustive: borrow={ex_a} gross={} net={ex_net} evals={ex_evals} time_us={ex_us}",
             ex_plan.gross_profit_raw
+        );
+        eprintln!(
+            "ALGO_CMP[{name}] TernarySearch: borrow={} gross={} net={} evals={} missed={} P50_us={} P95_us={} P99_us={}",
+            ts_best.0, ts_best.2, ts_best.1, ts_best.3, (ex_net > 0 && ts_best.1 <= 0), ts_lat[25], ts_lat[47], ts_lat[49]
         );
         eprintln!(
             "ALGO_CMP[{name}] GoldenSection: borrow={} gross={} net={} evals={} missed={} P50_us={} P95_us={} P99_us={}",

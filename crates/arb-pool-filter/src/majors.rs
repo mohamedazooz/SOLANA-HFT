@@ -99,11 +99,28 @@ pub const FARTCOIN: MajorMint = mint!(
 );
 /// Pudgy Penguins.
 pub const PENGU: MajorMint = mint!("PENGU", "2zMMhcVQEXDtdE6vsFS7S7D5oUodfJHE8vd1gnBouauv", 6);
+/// Zcash (Solana issuance; classic SPL token program).
+/// Verified live 2026-12-29 via on-chain MPL metadata (name "Zcash",
+/// symbol "ZEC") for a mint paired with SOL/USDC/USDT in the discovery
+/// inventory.
+pub const ZEC: MajorMint = mint!("ZEC", "A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS", 8);
+/// Anthropic tokenized-equity xStock-style issuance (Token-2022).
+/// Verified live 2026-12-29 via on-chain MPL metadata (name
+/// "Anthropic - Backpack Securities", symbol "ANT").
+pub const ANT: MajorMint = mint!("ANT", "ANTBTZQ1EUuTxUs3tfeampxdqTWPHmwyJmcWj4xoAyNe", 6);
+/// NVIDIA xStock (Token-2022).
+/// Verified live 2026-12-29 via on-chain MPL metadata (name
+/// "NVIDIA xStock", symbol "NVDAx").
+pub const NVDAX: MajorMint = mint!("NVDAx", "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh", 8);
+/// Pump.fun token PUMP (Token-2022).
+/// Verified live 2026-12-29 via on-chain MPL metadata (name "Pump",
+/// symbol "PUMP").
+pub const PUMP: MajorMint = mint!("PUMP", "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn", 6);
 
 /// All catalogued major mints (deduplicated; order is documentation order).
 pub const MAJOR_MINTS: &[MajorMint] = &[
     WSOL, USDC, USDT, PYUSD, FDUSD, WETH, CBBTC, WBTC, JITOSOL, MSOL, BSOL, STSOL, INF, JUP, RAY,
-    ORCA, PYTH, JTO, DRIFT, MNDE, TNSR, BONK, WIF, POPCAT, FARTCOIN, PENGU,
+    ORCA, PYTH, JTO, DRIFT, MNDE, TNSR, BONK, WIF, POPCAT, FARTCOIN, PENGU, ZEC, ANT, NVDAX, PUMP,
 ];
 
 /// Every major mint address, for allowlist construction.
@@ -196,6 +213,12 @@ pub const MAJOR_PAIRS: &[MajorPair] = &[
     pair!(RAY, USDC),
     pair!(ORCA, USDC),
     pair!(PYTH, USDC),
+    // Priority pairs (operator-specified 2026-12-29; mint addresses
+    // verified live via on-chain metadata — see mint consts above).
+    pair!(WSOL, ZEC),
+    pair!(ANT, USDC),
+    pair!(WSOL, NVDAX),
+    pair!(WSOL, PUMP),
     // SOL vs majors memes
     pair!(WSOL, BONK),
     pair!(WSOL, WIF),
@@ -479,6 +502,32 @@ mod tests {
         // Tight stables flagged.
         let p = major_pair(&USDC.mint, &USDT.mint).expect("USDC/USDT");
         assert!(p.stable_stable);
+    }
+
+    #[test]
+    fn operator_priority_pairs_are_catalogued() {
+        // The eight operator-prioritized pairs (mint-address canonical).
+        // ZEC/ANT/NVDAx/PUMP addresses verified live via on-chain MPL
+        // metadata on 2026-12-29 (see mint const docs).
+        for (a, b, label) in [
+            (WSOL, USDC, "SOL/USDC"),
+            (WSOL, USDT, "SOL/USDT"),
+            (WSOL, JUP, "JUP/SOL"),
+            (WSOL, WBTC, "WBTC/SOL"),
+            (WSOL, ZEC, "ZEC/SOL"),
+            (ANT, USDC, "ANT/USDC"),
+            (WSOL, NVDAX, "NVDAx/SOL"),
+            (WSOL, PUMP, "WSOL/PUMP"),
+        ] {
+            assert!(is_major_pair(&a.mint, &b.mint), "{label} not catalogued");
+            assert!(is_major_mint(&a.mint), "{} mint missing", a.symbol);
+            assert!(is_major_mint(&b.mint), "{} mint missing", b.symbol);
+        }
+        // Decimals locked to the live-verified mint metadata.
+        assert_eq!(ZEC.decimals, 8);
+        assert_eq!(ANT.decimals, 6);
+        assert_eq!(NVDAX.decimals, 8);
+        assert_eq!(PUMP.decimals, 6);
     }
 
     #[test]

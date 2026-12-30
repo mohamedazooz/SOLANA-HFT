@@ -14,6 +14,7 @@ fn fresh_snapshot(now_ms: u64) -> TipFloorSnapshot {
     TipFloorSnapshot {
         p50_lamports: 1_000,
         p75_lamports: 1_444,
+        p90_lamports: 0,
         p95_lamports: 141_736,
         ema_p50_lamports: 1_632,
         fetched_at_ms: now_ms.saturating_sub(500),

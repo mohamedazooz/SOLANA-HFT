@@ -512,6 +512,12 @@ impl Bot {
             deviation_lamports,
             execution_succeeded = reconciled.execution_succeeded,
             "finalized transaction reconciled and recorded in double-entry ledger");
+        if reconciled.execution_succeeded {
+            // Refresh ATA inventory after a successful transaction so newly
+            // created ATAs are known-existing next cycle. Rent movements
+            // stay in their own fields above, never in realized PnL.
+            self.ata_inventory.refresh_after_success();
+        }
         Ok(true)
     }
 

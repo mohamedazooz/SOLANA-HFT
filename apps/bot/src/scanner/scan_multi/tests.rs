@@ -112,7 +112,7 @@ fn keeps_more_than_fifty_pools_on_every_dex() {
         built.rank = u128::from(100 + i);
         pools.push(built);
     }
-    let (kept, _dropped) = select_monitored_pools(pools, &reserves, 200);
+    let (kept, _dropped, _dedupe_dropped) = select_monitored_pools(pools, &reserves, 200);
     let dlmm = kept
         .iter()
         .filter(|pool| pool.dex == "Meteora-DLMM")
@@ -142,7 +142,7 @@ fn zero_per_dex_limit_keeps_full_fallback_pool_universe() {
         ),
     ];
 
-    let (kept, dropped) = select_monitored_pools(pools, &HashMap::new(), 0);
+    let (kept, dropped, _dedupe_dropped) = select_monitored_pools(pools, &HashMap::new(), 0);
 
     assert_eq!(kept.len(), 2, "zero means unlimited, not zero pools");
     assert_eq!(dropped, 0, "fallback pools remain in the graph");
@@ -182,7 +182,7 @@ fn zero_per_dex_limit_keeps_singleton_intermediate_edges_in_the_route_graph() {
         ),
     ];
 
-    let (kept, dropped) = select_monitored_pools(pools, &reserves, 0);
+    let (kept, dropped, _dedupe_dropped) = select_monitored_pools(pools, &reserves, 0);
 
     assert_eq!(kept.len(), 3, "all graph edges must remain available");
     assert_eq!(dropped, 0, "zero is the unlimited universe setting");
@@ -291,6 +291,17 @@ fn websocket_urls_derive_the_http_rpc_transport() {
         Some("http://localhost:8899".to_string())
     );
     assert_eq!(websocket_to_http("https://rpc.example"), None);
+}
+
+#[test]
+fn websocket_http_fallback_requires_explicit_opt_in() {
+    assert!(!ws_http_fallback_enabled_from_value(None));
+    assert!(!ws_http_fallback_enabled_from_value(Some("false")));
+    assert!(!ws_http_fallback_enabled_from_value(Some("0")));
+    assert!(!ws_http_fallback_enabled_from_value(Some("")));
+    assert!(ws_http_fallback_enabled_from_value(Some("true")));
+    assert!(ws_http_fallback_enabled_from_value(Some("1")));
+    assert!(ws_http_fallback_enabled_from_value(Some("YES")));
 }
 
 #[test]
@@ -520,7 +531,7 @@ fn explicit_per_dex_cap_uses_liquidity_rank_without_requiring_duplicate_pairs() 
     let mut pair_leg_2 = pool(Pubkey::new_unique(), sol, token_a, "Raydium-CLMM");
     pair_leg_2.rank = 500;
 
-    let (selected, dropped) = select_monitored_pools(
+    let (selected, dropped, _dedupe_dropped) = select_monitored_pools(
         vec![singleton.clone(), pair_leg_1.clone(), pair_leg_2.clone()],
         &reserves,
         1,
@@ -533,7 +544,7 @@ fn explicit_per_dex_cap_uses_liquidity_rank_without_requiring_duplicate_pairs() 
 }
 
 #[test]
-fn build_global_candidates_deduplicates_multiple_kamino_reserves_per_mint() {
+fn build_global_candidates_keeps_pareto_kamino_reserves_per_mint() {
     let mid = Pubkey::new_unique();
     let mut pool_a = pool(Pubkey::new_unique(), WSOL_MINT, mid, "Raydium-CLMM");
     pool_a.rank = 1_000;
@@ -580,14 +591,13 @@ fn build_global_candidates_deduplicates_multiple_kamino_reserves_per_mint() {
         .iter()
         .map(|c| c.flash_reserve)
         .collect::<HashSet<_>>();
-    // Strict per-mint discovery dedup (best-fee/freshest first, after the
-    // Pareto sort): exactly one WSOL reserve reaches cycle discovery, so
-    // multi-reserve WSOL cannot burn the candidate budget per cycle. The
-    // Pareto frontier itself is covered by its own unit test.
+    // The Pareto frontier reaches cycle discovery: the best-fee reserve
+    // and the higher-liquidity, higher-fee reserve both survive. The lower-
+    // liquidity reserve is dominated and must not consume route budget.
     assert!(seen_reserves.contains(&best_key));
-    assert!(!seen_reserves.contains(&expensive_key));
+    assert!(seen_reserves.contains(&expensive_key));
     assert!(!seen_reserves.contains(&low_liq_key));
-    assert_eq!(seen_reserves.len(), 1);
+    assert_eq!(seen_reserves.len(), 2);
     // Every (reserve, pool-cycle) pair must still be unique.
     let unique_cycles = candidates
         .iter()
@@ -706,6 +716,54 @@ fn global_route_builder_follows_singleton_intermediate_pools_for_non_wsol_loans(
             && candidate.route_hops.len() == 3
             && candidate.route_dexes.len() == 3
     }));
+}
+
+#[test]
+fn global_route_builder_rejects_single_dex_three_hop_cycles() {
+    // Hop-tier selectivity: a 3-hop cycle entirely on one DEX is not
+    // admitted at generation (dominated by the direct two-hop cycle on
+    // the same pair), while two-hop same-DEX cycles still are.
+    let loan_mint = Pubkey::new_unique();
+    let middle_a = Pubkey::new_unique();
+    let middle_b = Pubkey::new_unique();
+    let middle_c = Pubkey::new_unique();
+    let flash_reserve = Pubkey::new_unique();
+    let reserve = LoanReserve {
+        key: flash_reserve,
+        mint: loan_mint,
+        flash_fee_sf: 1,
+        available_liquidity: 10_000_000,
+        price_fresh: true,
+    };
+    let pools = vec![
+        // Same-DEX triangle: loan -> A -> B -> loan (all Meteora-DLMM).
+        pool(Pubkey::new_unique(), loan_mint, middle_a, "Meteora-DLMM"),
+        pool(Pubkey::new_unique(), middle_a, middle_b, "Meteora-DLMM"),
+        pool(Pubkey::new_unique(), middle_b, loan_mint, "Meteora-DLMM"),
+        // Same-DEX two-hop pair: loan <-> C.
+        pool(Pubkey::new_unique(), loan_mint, middle_c, "Meteora-DLMM"),
+        pool(Pubkey::new_unique(), middle_c, loan_mint, "Meteora-DLMM"),
+    ];
+
+    let (candidates, _limit_reached) = build_global_candidates(
+        &pools,
+        &HashMap::from([(flash_reserve, reserve)]),
+        Some(Pubkey::new_unique()),
+        4,
+        16,
+        16,
+    );
+
+    assert!(
+        candidates
+            .iter()
+            .all(|candidate| candidate.route_hops.len() == 2),
+        "single-DEX 3-hop cycle must be filtered at generation: {candidates:?}"
+    );
+    assert!(
+        !candidates.is_empty(),
+        "two-hop same-DEX cycle must still be admitted"
+    );
 }
 
 #[test]
@@ -1700,20 +1758,20 @@ fn dead_pool_blacklist_quarantines_only_offending_pool_and_expires() {
     let now = Instant::now();
     let mut blacklist = HashMap::new();
     blacklist.insert(dead_pool, now + Duration::from_secs(60));
-    assert!(super::run::candidate_has_active_dead_pool(
-        &candidate,
-        &mut blacklist,
-        now
-    ));
+    assert_eq!(
+        super::run::candidate_dead_pool_retry_at(&candidate, &mut blacklist, now),
+        Some(now + Duration::from_secs(60))
+    );
     assert!(blacklist.contains_key(&dead_pool));
     assert!(!blacklist.contains_key(&healthy_pool));
 
     // After TTL expiry, the pool is evicted and eligible again.
-    assert!(!super::run::candidate_has_active_dead_pool(
+    assert!(super::run::candidate_dead_pool_retry_at(
         &candidate,
         &mut blacklist,
         now + Duration::from_secs(61)
-    ));
+    )
+    .is_none());
     assert!(blacklist.is_empty());
 }
 
@@ -1855,8 +1913,12 @@ fn helius_priority_fee_level_parser_uses_integer_ceil_without_floats() {
         Some(("medium", 2554))
     );
     assert_eq!(
-        super::pricing::select_helius_priority_fee_level(&levels, 9_000),
+        super::pricing::select_helius_priority_fee_level(&levels, 7_500),
         Some(("high", 5944))
+    );
+    assert_eq!(
+        super::pricing::select_helius_priority_fee_level(&levels, 9_000),
+        Some(("veryHigh", 1_000_000))
     );
     assert_eq!(
         super::pricing::select_helius_priority_fee_level(&levels, 9_500),

@@ -237,14 +237,11 @@ impl V1PriorityEstimator {
                 }
             }
         }
-        let mut raw: Vec<u64> = pool.iter().map(|obs| obs.priority_fee_lamports).collect();
-        raw.sort_unstable();
-        let n = u128::try_from(raw.len()).unwrap_or(0);
-        let rank = (u128::from(self.config.percentile_bps) * n)
-            .div_ceil(10_000)
-            .max(1);
-        let index = usize::try_from(rank - 1).unwrap_or(0).min(raw.len() - 1);
-        let market = raw[index];
+        let raw: Vec<u64> = pool.iter().map(|obs| obs.priority_fee_lamports).collect();
+        // Shared nearest-rank percentile (arb-strategy) so the landed-total
+        // estimator and the scanner's sample conversion rank identically.
+        let market =
+            arb_strategy::percentile_nearest_rank(&raw, self.config.percentile_bps).unwrap_or(0);
         V1PriorityEstimate {
             market_estimate_lamports: Some(market),
             applied_fee_lamports: self.clamp_fee(market),

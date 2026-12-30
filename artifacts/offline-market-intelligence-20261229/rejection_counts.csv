@@ -1,0 +1,30 @@
+file,reason_or_counter,count
+artifacts/shadow-2hop-targeted-20261229.jsonl,discovery_funnel_pools.dormant_pool_count,40500
+artifacts/shadow-2hop-targeted-20261229.jsonl,discovery_funnel_pools.entry_dedupe_dropped,0
+artifacts/shadow-2hop-targeted-20261229.jsonl,discovery_funnel_pools.entry_selection_cap_dropped,0
+artifacts/shadow-2hop-targeted-20261229.jsonl,discovery_funnel_pools.entry_selection_dedupe_dropped,0
+artifacts/shadow-2hop-targeted-20261229.jsonl,discovery_funnel_pools.unknown_vault_pool_count,0
+artifacts/mainnet-shadow-postfix-20261227.json,no_evaluated_loan_size_has_positive_profit_after_modeled_costs,12
+artifacts/local-shadow-watch-full-20261223.json,no_evaluated_loan_size_has_positive_profit_after_modeled_costs,13
+artifacts/local-shadow-watch-full-20261223.json,fee_free_marginal_prices_do_not_cover_the_flash_loan_fee,8
+artifacts/local-shadow-watch-full-20261223.json,"Kamino WSOL valuation failed for loan mint A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS (Kamino lamport valuation failed (WSOL reserve d4A2prbA2whesmvHaL88BH6Ewn5N4bTSU2Ze8P6Bc4Q, loan reserve",1
+artifacts/local-shadow-watch-full-20261223.json,"Kamino WSOL valuation failed for loan mint cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij (Kamino lamport valuation failed (WSOL reserve d4A2prbA2whesmvHaL88BH6Ewn5N4bTSU2Ze8P6Bc4Q, loan reserve ",1
+artifacts/local-shadow-watch-full-20261223.json,"optimizer: no feasible multi-hop loan amount in [2, 1800111430900]: evaluated 0, infeasible 1, impact_rejected 0, impact_unknown 0; first failure: amount 2: protocol: mint 2b1kV6DkPAnxd5ixfnxC",1
+artifacts/local-shadow-watch-full-20261223.json,"optimizer: no feasible multi-hop loan amount in [2, 564192655612]: evaluated 0, infeasible 1, impact_rejected 0, impact_unknown 0; first failure: amount 2: protocol: mint XsCPL9dNWBMvFtTmwcCA5",1
+artifacts/local-shadow-watch-full-20261223.json,"optimizer: no feasible multi-hop loan amount in [2, 564192655612]: evaluated 0, infeasible 1, impact_rejected 0, impact_unknown 0; first failure: amount 2: risk rejection: pool inactive or inc",1
+artifacts/local-shadow-watch-full-20261223.json,"optimizer: no feasible multi-hop loan amount in [2, 56712437226]: evaluated 0, infeasible 1, impact_rejected 0, impact_unknown 0; first failure: amount 2: protocol: mint XsbEhLAtcf6HdfpFZ5xEMd",1
+artifacts/local-shadow-watch-full-20261223.json,"optimizer: no feasible multi-hop loan amount in [2, 8923568663701]: evaluated 189, infeasible 1536, impact_rejected 189, impact_unknown 0; first failure: amount 2: routing: hop 0 pool DTiBAEcw",1
+artifacts/local-shadow-watch-full-20261223.json,snapshot: snapshot stale: age 1 slots,1
+artifacts/local-shadow-watch-full-20261223.json,state: state marked uncertain after provider gap; rebuild required,1
+artifacts/dlmm-2pool-scan2-20261223.json,live account state is uncertain (WebSocket provider ws:mainnet.helius-rpc.com disconnected: slotSubscribe stream ended); RPC recovery is required before quoting,1414
+artifacts/meteora-2pool-scan-20261223.json,fee_free_marginal_prices_do_not_cover_the_flash_loan_fee,14
+artifacts/meteora-2pool-scan-20261223.json,no_evaluated_loan_size_has_positive_profit_after_modeled_costs,4
+artifacts/meteora-2pool-scan-20261223.json,"optimizer: no feasible multi-hop loan amount in [2, 141304704747046]: evaluated 1, infeasible 1536, impact_rejected 1, impact_unknown 0; first failure: amount 2: routing: hop 1 pool 6a7EnjAoiR",1
+artifacts/meteora-2pool-scan-20261223.json,"optimizer: no feasible multi-hop loan amount in [2, 17617674980]: evaluated 0, infeasible 1, impact_rejected 0, impact_unknown 0; first failure: amount 2: risk rejection: pool inactive or inco",1
+artifacts/meteora-2pool-scan-20261223.json,"optimizer: no feasible multi-hop loan amount in [2, 262061793970262]: evaluated 347, infeasible 1536, impact_rejected 347, impact_unknown 0; first failure: amount 2: protocol: pool state: pool",1
+artifacts/meteora-2pool-scan-20261223.json,"optimizer: no feasible multi-hop loan amount in [2, 5548565945828]: evaluated 0, infeasible 1, impact_rejected 0, impact_unknown 0; first failure: amount 2: risk rejection: pool inactive or in",1
+artifacts/meteora-2pool-scan-20261223.json,snapshot: snapshot stale: age 26 slots,1
+artifacts/meteora-2pool-scan-20261223.json,snapshot: snapshot stale: age 8 slots,1
+artifacts/mainnet-targeted-pair-report-postpatch-20261217.json,fee_free_marginal_prices_do_not_cover_the_flash_loan_fee,40
+artifacts/mainnet-targeted-pair-report-freshness30s-20261217.json,no_evaluated_loan_size_has_positive_profit_after_modeled_costs,2
+artifacts/mainnet-targeted-pair-report-diagnostics-20261217.json,no_evaluated_loan_size_has_positive_profit_after_modeled_costs,2

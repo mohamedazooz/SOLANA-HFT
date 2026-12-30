@@ -1,0 +1,2579 @@
+{
+ "events": {
+  "route_reevaluated": 2500,
+  "scanner_heartbeat": 30,
+  "scanner_started": 1
+ },
+ "status": {
+  "quote_rejected": 2350,
+  "no_positive_size_after_modeled_costs": 149,
+  "marginal_spread_rejected": 1
+ },
+ "reason_prefix": {
+  "no HTTP provider produced a fresh coherent route snapshot: provider #4 route snapshot fetch failed: all configured HTTP ": 1783,
+  "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 149,
+  "optimizer: no feasible\u2026": 136,
+  "no HTTP provider produced a fresh coherent route snapshot: provider #8 route snapshot fetch failed: coherent same-slot r": 34,
+  "no HTTP provider produced a fresh coherent route snapshot: provider #5 route snapshot rejected: snapshot: snapshot stale": 15,
+  "no HTTP provider produced a fresh coherent route snapshot: provider #3 route snapshot fetch failed: coherent same-slot r": 12,
+  "no HTTP provider produced a fresh coherent route snapshot: provider #1 route snapshot rejected: snapshot: snapshot stale": 9,
+  "required quote account missing from coherent snapshot: 3seSj2boVr1L8KDpeD5DNDP9cAi5gxvWbzwabrQtagVj": 6,
+  "no HTTP provider produced a fresh coherent route snapshot: provider #8 route snapshot rejected: snapshot: snapshot stale": 4,
+  "required quote account missing from coherent snapshot: BtLiA934NW4cpG41ETzr1T2SVhKA6W1sun4hL39SiiwZ": 4,
+  "required quote account missing from coherent snapshot: 5gSk2uLnZr7CFDM3WS27JnGmqAAByJuxGs9hdJxcngYR": 4,
+  "required quote account missing from coherent snapshot: D5M1fJtb7JGaM8HQ7jBdihWZWHU6297tRQoyAqzGm4Vu": 3,
+  "required quote account missing from coherent snapshot: EDmeVupKgYNqMwcHrFYZCT8vFMKrYCRsEaP5JkwpNDsp": 3,
+  "required quote account missing from coherent snapshot: EPYPtrhwzM7PFocqHrTiVJBMupxhT8fqZcc4owibZHsd": 3,
+  "required quote account missing from coherent snapshot: 2KUo7p65iXyB3uFXREpoU1TvZcGAYPy1dY9jHdgbQuTr": 3,
+  "no HTTP provider produced a fresh coherent route snapshot: provider #2 route snapshot fetch failed: coherent same-slot r": 3,
+  "no HTTP provider produced a fresh coherent route snapshot: provider #1 route snapshot rejected: state: state marked unce": 3,
+  "required quote account missing from coherent snapshot: hGXgoiqB9fAQi232xL3fboMJ2ri72YVyP7uCCmcYNeY": 3,
+  "required quote account missing from coherent snapshot: PLYvaTr8bPb93jS1t1Zesbgw649iP7TPmGwudpsodSr": 3,
+  "required quote account missing from coherent snapshot: 8V3APvjxfUZ8MmoMocAAKBvruxtePfrRcz8TduSFLWH4": 3,
+  "required quote account missing from coherent snapshot: 9sa2ris1nJ13reEZqYJ8YmDbbyavw3qSUmboJKFdSQQJ": 3,
+  "required quote account missing from coherent snapshot: 3t5ANBxYBDJ66P6k9xyXVC9wqbL5G6vMNzazhAJfjZcN": 3,
+  "required quote account missing from coherent snapshot: C8C7xMvzrPhWmmQ3pYZEJ2MoKQPbhMyfgqnBykCnZvW4": 3,
+  "required quote account missing from coherent snapshot: 47k4xQGKXuV13ZuGjZ4arGgWQv4TzCiLPaAiQvDnet8c": 3,
+  "required quote account missing from coherent snapshot: A22sSG9rNPZ6ZihcJRoKA6F7MmuW5hSJzUQfhLcsTQ9E": 3,
+  "required quote account missing from coherent snapshot: 2B115hJSbvfvpZHeEFu9V2Xa4HykGTrdgDdXekGSCfg8": 3,
+  "required quote account missing from coherent snapshot: 7QvH5HNY7DjkRrFiWihjzHC6cX88QBr8ZuTw9o5JYWFJ": 3,
+  "required quote account missing from coherent snapshot: BtjsdRGCoKj2QzGhG5rC94TuW9MjXHgtsTMfaW1y8WZr": 3,
+  "no HTTP provider produced a fresh coherent route snapshot: provider #3 route snapshot rejected: snapshot: snapshot stale": 2,
+  "required quote account missing from coherent snapshot: 3PXEWFy3Sy3CcXTWm4wPJAE4vT3WAqXhCRf6gYmqxBtS": 2,
+  "required quote account missing from coherent snapshot: F1Udd9oGntmWaK7mjsrLAWP3AS3UnAGAgEuxAbXpkzLQ": 2,
+  "required quote account missing from coherent snapshot: 5ZoYqurs89Y6gEJdkojYDhFwahp5DaUPdsXeF3fXmwNi": 2,
+  "required quote account missing from coherent snapshot: 2Y9DwHBAFgwNXUxk72RV9grABvqk6ghw9pyXAsoKz6XV": 2,
+  "required quote account missing from coherent snapshot: 7fv7X4sNDM1ewnpjZurGAqkP5PmFkhhzJhtgYnFESU2i": 2,
+  "required quote account missing from coherent snapshot: 5vctnZADZk4hCLhRBN3SEW4MHUp6vFy32ewE4JNu2KFM": 2,
+  "required quote account missing from coherent snapshot: DEd1hxQxWPFSDrpmfnzcKnXJV1t4SBBcxAwxYddUgU1i": 2,
+  "required quote account missing from coherent snapshot: HbprTG4x8Bm35uvY5FSPmcUExsTTDpaiNPQWB9KAd2Zv": 2,
+  "required quote account missing from coherent snapshot: 3XopyDWYimrQZZzguZeunLG9upXS8m3hP8q6FZtKNLJC": 2,
+  "required quote account missing from coherent snapshot: DLrUCMuCLayPq9rTUnALow2wL8vfVXd3VCu562an4jEd": 2,
+  "required quote account missing from coherent snapshot: 3Au31yoSetNdB7Bj8iiqTHZTwLpnucaiJnCi5yzo62uH": 2
+ },
+ "top_by_net_after_costs": [
+  {
+   "route_index": 650,
+   "slot": 487387111,
+   "status": "no_positive_size_after_modeled_costs",
+   "reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs",
+   "best_evaluated_loan_amount_raw": 2,
+   "effective_max_borrow_amount_raw": 711447597,
+   "gross_profit_raw": "-1",
+   "profit_after_modeled_costs_raw": "-5",
+   "net_profit_raw": "-5",
+   "profit_currency": "loan_mint",
+   "profit_currency_decimals": 8,
+   "flash_loan_fee_in_loan_mint_raw": "0",
+   "network_fee_lamports": 5000,
+   "priority_fee_lamports": 25000,
+   "jito_tip_lamports": 0,
+   "trading_net_profit_lamports": "-40548",
+   "max_price_impact_bps": 65,
+   "max_price_impact_limit_bps": 10000,
+   "effective_flash_loan_fee_sf": 0
+  },
+  {
+   "route_index": 287,
+   "slot": 487387141,
+   "status": "no_positive_size_after_modeled_costs",
+   "reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs",
+   "best_evaluated_loan_amount_raw": 2,
+   "effective_max_borrow_amount_raw": 711447597,
+   "gross_profit_raw": "-1",
+   "profit_after_modeled_costs_raw": "-5",
+   "net_profit_raw": "-5",
+   "profit_currency": "loan_mint",
+   "profit_currency_decimals": 8,
+   "flash_loan_fee_in_loan_mint_raw": "0",
+   "network_fee_lamports": 5000,
+   "priority_fee_lamports": 25000,
+   "jito_tip_lamports": 0,
+   "trading_net_profit_lamports": "-40552",
+   "max_price_impact_bps": 6,
+   "max_price_impact_limit_bps": 10000,
+   "effective_flash_loan_fee_sf": 0
+  },
+  {
+   "route_index": 760,
+   "slot": 487389966,
+   "status": "no_positive_size_after_modeled_costs",
+   "reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs",
+   "best_evaluated_loan_amount_raw": 2,
+   "effective_max_borrow_amount_raw": 711447597,
+   "gross_profit_raw": "-1",
+   "profit_after_modeled_costs_raw": "-5",
+   "net_profit_raw": "-5",
+   "profit_currency": "loan_mint",
+   "profit_currency_decimals": 8,
+   "flash_loan_fee_in_loan_mint_raw": "0",
+   "network_fee_lamports": 5000,
+   "priority_fee_lamports": 25000,
+   "jito_tip_lamports": 0,
+   "trading_net_profit_lamports": "-40595",
+   "max_price_impact_bps": 153,
+   "max_price_impact_limit_bps": 10000,
+   "effective_flash_loan_fee_sf": 0
+  },
+  {
+   "route_index": 756,
+   "slot": 487389967,
+   "status": "no_positive_size_after_modeled_costs",
+   "reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs",
+   "best_evaluated_loan_amount_raw": 5,
+   "effective_max_borrow_amount_raw": 711447597,
+   "gross_profit_raw": "-1",
+   "profit_after_modeled_costs_raw": "-5",
+   "net_profit_raw": "-5",
+   "profit_currency": "loan_mint",
+   "profit_currency_decimals": 8,
+   "flash_loan_fee_in_loan_mint_raw": "0",
+   "network_fee_lamports": 5000,
+   "priority_fee_lamports": 25000,
+   "jito_tip_lamports": 0,
+   "trading_net_profit_lamports": "-40595",
+   "max_price_impact_bps": 0,
+   "max_price_impact_limit_bps": 10000,
+   "effective_flash_loan_fee_sf": 0
+  },
+  {
+   "route_index": 758,
+   "slot": 487389985,
+   "status": "no_positive_size_after_modeled_costs",
+   "reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs",
+   "best_evaluated_loan_amount_raw": 2,
+   "effective_max_borrow_amount_raw": 711447597,
+   "gross_profit_raw": "-1",
+   "profit_after_modeled_costs_raw": "-5",
+   "net_profit_raw": "-5",
+   "profit_currency": "loan_mint",
+   "profit_currency_decimals": 8,
+   "flash_loan_fee_in_loan_mint_raw": "0",
+   "network_fee_lamports": 5000,
+   "priority_fee_lamports": 25000,
+   "jito_tip_lamports": 0,
+   "trading_net_profit_lamports": "-40596",
+   "max_price_impact_bps": 31,
+   "max_price_impact_limit_bps": 10000,
+   "effective_flash_loan_fee_sf": 0
+  },
+  {
+   "route_index": 734,
+   "slot": 487389928,
+   "status": "no_positive_size_after_modeled_costs",
+   "reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs",
+   "best_evaluated_loan_amount_raw": 2,
+   "effective_max_borrow_amount_raw": 101853147802,
+   "gross_profit_raw": "-1",
+   "profit_after_modeled_costs_raw": "-117",
+   "net_profit_raw": "-117",
+   "profit_currency": "loan_mint",
+   "profit_currency_decimals": 8,
+   "flash_loan_fee_in_loan_mint_raw": "0",
+   "network_fee_lamports": 5000,
+   "priority_fee_lamports": 25000,
+   "jito_tip_lamports": 0,
+   "trading_net_profit_lamports": "-30458",
+   "max_price_impact_bps": 51,
+   "max_price_impact_limit_bps": 10000,
+   "effective_flash_loan_fee_sf": 0
+  },
+  {
+   "route_index": 806,
+   "slot": 487390042,
+   "status": "no_positive_size_after_modeled_costs",
+   "reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs",
+   "best_evaluated_loan_amount_raw": 75,
+   "effective_max_borrow_amount_raw": 101853147802,
+   "gross_profit_raw": "-2",
+   "profit_after_modeled_costs_raw": "-118",
+   "net_profit_raw": "-118",
+   "profit_currency": "loan_mint",
+   "profit_currency_decimals": 8,
+   "flash_loan_fee_in_loan_mint_raw": "0",
+   "network_fee_lamports": 5000,
+   "priority_fee_lamports": 25000,
+   "jito_tip_lamports": 0,
+   "trading_net_profit_lamports": "-30724",
+   "max_price_impact_bps": 120,
+   "max_price_impact_limit_bps": 10000,
+   "effective_flash_loan_fee_sf": 0
+  },
+  {
+   "route_index": 732,
+   "slot": 487389915,
+   "status": "no_positive_size_after_modeled_costs",
+   "reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs",
+   "best_evaluated_loan_amount_raw": 368,
+   "effective_max_borrow_amount_raw": 101853147802,
+   "gross_profit_raw": "-4",
+   "profit_after_modeled_costs_raw": "-120",
+   "net_profit_raw": "-120",
+   "profit_currency": "loan_mint",
+   "profit_currency_decimals": 8,
+   "flash_loan_fee_in_loan_mint_raw": "0",
+   "network_fee_lamports": 5000,
+   "priority_fee_lamports": 25000,
+   "jito_tip_lamports": 0,
+   "trading_net_profit_lamports": "-31239",
+   "max_price_impact_bps": 56,
+   "max_price_impact_limit_bps": 10000,
+   "effective_flash_loan_fee_sf": 0
+  },
+  {
+   "route_index": 728,
+   "slot": 487389922,
+   "status": "no_positive_size_after_modeled_costs",
+   "reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs",
+   "best_evaluated_loan_amount_raw": 1045,
+   "effective_max_borrow_amount_raw": 101853147802,
+   "gross_profit_raw": "-8",
+   "profit_after_modeled_costs_raw": "-124",
+   "net_profit_raw": "-124",
+   "profit_currency": "loan_mint",
+   "profit_currency_decimals": 8,
+   "flash_loan_fee_in_loan_mint_raw": "0",
+   "network_fee_lamports": 5000,
+   "priority_fee_lamports": 25000,
+   "jito_tip_lamports": 0,
+   "trading_net_profit_lamports": "-32280",
+   "max_price_impact_bps": 42,
+   "max_price_impact_limit_bps": 10000,
+   "effective_flash_loan_fee_sf": 0
+  },
+  {
+   "route_index": 730,
+   "slot": 487389928,
+   "status": "no_positive_size_after_modeled_costs",
+   "reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs",
+   "best_evaluated_loan_amount_raw": 1047,
+   "effective_max_borrow_amount_raw": 101853147802,
+   "gross_profit_raw": "-11",
+   "profit_after_modeled_costs_raw": "-127",
+   "net_profit_raw": "-127",
+   "profit_currency": "loan_mint",
+   "profit_currency_decimals": 8,
+   "flash_loan_fee_in_loan_mint_raw": "0",
+   "network_fee_lamports": 5000,
+   "priority_fee_lamports": 25000,
+   "jito_tip_lamports": 0,
+   "trading_net_profit_lamports": "-33061",
+   "max_price_impact_bps": 44,
+   "max_price_impact_limit_bps": 10000,
+   "effective_flash_loan_fee_sf": 0
+  },
+  {
+   "route_index": 927,
+   "slot": 487390172,
+   "status": "no_positive_size_after_modeled_costs",
+   "reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs",
+   "best_evaluated_loan_amount_raw": 2713,
+   "effective_max_borrow_amount_raw": 1209179868130,
+   "gross_profit_raw": "0",
+   "profit_after_modeled_costs_raw": "-1783",
+   "net_profit_raw": "-1783",
+   "profit_currency": "loan_mint",
+   "profit_currency_decimals": 6,
+   "flash_loan_fee_in_loan_mint_raw": "0",
+   "network_fee_lamports": 5000,
+   "priority_fee_lamports": 25000,
+   "jito_tip_lamports": 0,
+   "trading_net_profit_lamports": "-30014",
+   "max_price_impact_bps": 49,
+   "max_price_impact_limit_bps": 10000,
+   "effective_flash_loan_fee_sf": 0
+  },
+  {
+   "route_index": 874,
+   "slot": 487390102,
+   "status": "no_positive_size_after_modeled_costs",
+   "reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs",
+   "best_evaluated_loan_amount_raw": 2,
+   "effective_max_borrow_amount_raw": 1209179868130,
+   "gross_profit_raw": "-1",
+   "profit_after_modeled_costs_raw": "-1784",
+   "net_profit_raw": "-1784",
+   "profit_currency": "loan_mint",
+   "profit_currency_decimals": 6,
+   "flash_loan_fee_in_loan_mint_raw": "0",
+   "network_fee_lamports": 5000,
+   "priority_fee_lamports": 25000,
+   "jito_tip_lamports": 0,
+   "trading_net_profit_lamports": "-30032",
+   "max_price_impact_bps": 2542,
+   "max_price_impact_limit_bps": 10000,
+   "effective_flash_loan_fee_sf": 0
+  },
+  {
+   "route_index": 502,
+   "slot": 487387135,
+   "status": "no_positive_size_after_modeled_costs",
+   "reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs",
+   "best_evaluated_loan_amount_raw": 565,
+   "effective_max_borrow_amount_raw": 1211719513926,
+   "gross_profit_raw": "0",
+   "profit_after_modeled_costs_raw": "-1785",
+   "net_profit_raw": "-1785",
+   "profit_currency": "loan_mint",
+   "profit_currency_decimals": 6,
+   "flash_loan_fee_in_loan_mint_raw": "0",
+   "network_fee_lamports": 5000,
+   "priority_fee_lamports": 25000,
+   "jito_tip_lamports": 0,
+   "trading_net_profit_lamports": "-30008",
+   "max_price_impact_bps": 1,
+   "max_price_impact_limit_bps": 10000,
+   "effective_flash_loan_fee_sf": 0
+  },
+  {
+   "route_index": 851,
+   "slot": 487390075,
+   "status": "no_positive_size_after_modeled_costs",
+   "reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs",
+   "best_evaluated_loan_amount_raw": 4,
+   "effective_max_borrow_amount_raw": 1209179868130,
+   "gross_profit_raw": "-3",
+   "profit_after_modeled_costs_raw": "-1785",
+   "net_profit_raw": "-1785",
+   "profit_currency": "loan_mint",
+   "profit_currency_decimals": 6,
+   "flash_loan_fee_in_loan_mint_raw": "0",
+   "network_fee_lamports": 5000,
+   "priority_fee_lamports": 25000,
+   "jito_tip_lamports": 0,
+   "trading_net_profit_lamports": "-30053",
+   "max_price_impact_bps": 4949,
+   "max_price_impact_limit_bps": 10000,
+   "effective_flash_loan_fee_sf": 0
+  },
+  {
+   "route_index": 117,
+   "slot": 487387062,
+   "status": "no_positive_size_after_modeled_costs",
+   "reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs",
+   "best_evaluated_loan_amount_raw": 934,
+   "effective_max_borrow_amount_raw": 1211719513926,
+   "gross_profit_raw": "-1",
+   "profit_after_modeled_costs_raw": "-1786",
+   "net_profit_raw": "-1786",
+   "profit_currency": "loan_mint",
+   "profit_currency_decimals": 6,
+   "flash_loan_fee_in_loan_mint_raw": "0",
+   "network_fee_lamports": 5000,
+   "priority_fee_lamports": 25000,
+   "jito_tip_lamports": 0,
+   "trading_net_profit_lamports": "-30025",
+   "max_price_impact_bps": 0,
+   "max_price_impact_limit_bps": 10000,
+   "effective_flash_loan_fee_sf": 0
+  }
+ ],
+ "top_by_gross": [
+  {
+   "route_index": 821,
+   "slot": 487390034,
+   "status": "no_positive_size_after_modeled_costs",
+   "reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs",
+   "best_evaluated_loan_amount_raw": 4809,
+   "effective_max_borrow_amount_raw": 9034131425543,
+   "gross_profit_raw": "415",
+   "profit_after_modeled_costs_raw": "-29585",
+   "net_profit_raw": "-29585",
+   "profit_currency": "SOL",
+   "profit_currency_decimals": 9,
+   "flash_loan_fee_in_loan_mint_raw": "0",
+   "network_fee_lamports": 5000,
+   "priority_fee_lamports": 25000,
+   "jito_tip_lamports": 0,
+   "trading_net_profit_lamports": "-29585",
+   "max_price_impact_bps": 750,
+   "max_price_impact_limit_bps": 10000,
+   "effective_flash_loan_fee_sf": 0
+  },
+  {
+   "route_index": 941,
+   "slot": 487390177,
+   "status": "no_positive_size_after_modeled_costs",
+   "reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs",
+   "best_evaluated_loan_amount_raw": 174,
+   "effective_max_borrow_amount_raw": 9034131425543,
+   "gross_profit_raw": "5",
+   "profit_after_modeled_costs_raw": "-29995",
+   "net_profit_raw": "-29995",
+   "profit_currency": "SOL",
+   "profit_currency_decimals": 9,
+   "flash_loan_fee_in_loan_mint_raw": "0",
+   "network_fee_lamports": 5000,
+   "priority_fee_lamports": 25000,
+   "jito_tip_lamports": 0,
+   "trading_net_profit_lamports": "-29995",
+   "max_price_impact_bps": 5,
+   "max_price_impact_limit_bps": 10000,
+   "effective_flash_loan_fee_sf": 0
+  },
+  {
+   "route_index": 114,
+   "slot": 487386982,
+   "status": "no_positive_size_after_modeled_costs",
+   "reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs",
+   "best_evaluated_loan_amount_raw": 374,
+   "effective_max_borrow_amount_raw": 9029640678274,
+   "gross_profit_raw": "2",
+   "profit_after_modeled_costs_raw": "-29998",
+   "net_profit_raw": "-29998",
+   "profit_currency": "SOL",
+   "profit_currency_decimals": 9,
+   "flash_loan_fee_in_loan_mint_raw": "0",
+   "network_fee_lamports": 5000,
+   "priority_fee_lamports": 25000,
+   "jito_tip_lamports": 0,
+   "trading_net_profit_lamports": "-29998",
+   "max_price_impact_bps": 8,
+   "max_price_impact_limit_bps": 10000,
+   "effective_flash_loan_fee_sf": 0
+  },
+  {
+   "route_index": 839,
+   "slot": 487390061,
+   "status": "no_positive_size_after_modeled_costs",
+   "reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs",
+   "best_evaluated_loan_amount_raw": 106,
+   "effective_max_borrow_amount_raw": 9034131425543,
+   "gross_profit_raw": "2",
+   "profit_after_modeled_costs_raw": "-29998",
+   "net_profit_raw": "-29998",
+   "profit_currency": "SOL",
+   "profit_currency_decimals": 9,
+   "flash_loan_fee_in_loan_mint_raw": "0",
+   "network_fee_lamports": 5000,
+   "priority_fee_lamports": 25000,
+   "jito_tip_lamports": 0,
+   "trading_net_profit_lamports": "-29998",
+   "max_price_impact_bps": 13,
+   "max_price_impact_limit_bps": 10000,
+   "effective_flash_loan_fee_sf": 0
+  },
+  {
+   "route_index": 838,
+   "slot": 487390065,
+   "status": "no_positive_size_after_modeled_costs",
+   "reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs",
+   "best_evaluated_loan_amount_raw": 106,
+   "effective_max_borrow_amount_raw": 9034131425543,
+   "gross_profit_raw": "2",
+   "profit_after_modeled_costs_raw": "-29998",
+   "net_profit_raw": "-29998",
+   "profit_currency": "SOL",
+   "profit_currency_decimals": 9,
+   "flash_loan_fee_in_loan_mint_raw": "0",
+   "network_fee_lamports": 5000,
+   "priority_fee_lamports": 25000,
+   "jito_tip_lamports": 0,
+   "trading_net_profit_lamports": "-29998",
+   "max_price_impact_bps": 27,
+   "max_price_impact_limit_bps": 10000,
+   "effective_flash_loan_fee_sf": 0
+  },
+  {
+   "route_index": 837,
+   "slot": 487390086,
+   "status": "no_positive_size_after_modeled_costs",
+   "reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs",
+   "best_evaluated_loan_amount_raw": 106,
+   "effective_max_borrow_amount_raw": 9034131425543,
+   "gross_profit_raw": "2",
+   "profit_after_modeled_costs_raw": "-29998",
+   "net_profit_raw": "-29998",
+   "profit_currency": "SOL",
+   "profit_currency_decimals": 9,
+   "flash_loan_fee_in_loan_mint_raw": "0",
+   "network_fee_lamports": 5000,
+   "priority_fee_lamports": 25000,
+   "jito_tip_lamports": 0,
+   "trading_net_profit_lamports": "-29998",
+   "max_price_impact_bps": 40,
+   "max_price_impact_limit_bps": 10000,
+   "effective_flash_loan_fee_sf": 0
+  },
+  {
+   "route_index": 934,
+   "slot": 487390164,
+   "status": "no_positive_size_after_modeled_costs",
+   "reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs",
+   "best_evaluated_loan_amount_raw": 176,
+   "effective_max_borrow_amount_raw": 9034131425543,
+   "gross_profit_raw": "2",
+   "profit_after_modeled_costs_raw": "-29998",
+   "net_profit_raw": "-29998",
+   "profit_currency": "SOL",
+   "profit_currency_decimals": 9,
+   "flash_loan_fee_in_loan_mint_raw": "0",
+   "network_fee_lamports": 5000,
+   "priority_fee_lamports": 25000,
+   "jito_tip_lamports": 0,
+   "trading_net_profit_lamports": "-29998",
+   "max_price_impact_bps": 41,
+   "max_price_impact_limit_bps": 10000,
+   "effective_flash_loan_fee_sf": 0
+  },
+  {
+   "route_index": 502,
+   "slot": 487387135,
+   "status": "no_positive_size_after_modeled_costs",
+   "reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs",
+   "best_evaluated_loan_amount_raw": 565,
+   "effective_max_borrow_amount_raw": 1211719513926,
+   "gross_profit_raw": "0",
+   "profit_after_modeled_costs_raw": "-1785",
+   "net_profit_raw": "-1785",
+   "profit_currency": "loan_mint",
+   "profit_currency_decimals": 6,
+   "flash_loan_fee_in_loan_mint_raw": "0",
+   "network_fee_lamports": 5000,
+   "priority_fee_lamports": 25000,
+   "jito_tip_lamports": 0,
+   "trading_net_profit_lamports": "-30008",
+   "max_price_impact_bps": 1,
+   "max_price_impact_limit_bps": 10000,
+   "effective_flash_loan_fee_sf": 0
+  },
+  {
+   "route_index": 145,
+   "slot": 487387206,
+   "status": "no_positive_size_after_modeled_costs",
+   "reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs",
+   "best_evaluated_loan_amount_raw": 4,
+   "effective_max_borrow_amount_raw": 9029640678274,
+   "gross_profit_raw": "0",
+   "profit_after_modeled_costs_raw": "-30000",
+   "net_profit_raw": "-30000",
+   "profit_currency": "SOL",
+   "profit_currency_decimals": 9,
+   "flash_loan_fee_in_loan_mint_raw": "0",
+   "network_fee_lamports": 5000,
+   "priority_fee_lamports": 25000,
+   "jito_tip_lamports": 0,
+   "trading_net_profit_lamports": "-30000",
+   "max_price_impact_bps": 4128,
+   "max_price_impact_limit_bps": 10000,
+   "effective_flash_loan_fee_sf": 0
+  },
+  {
+   "route_index": 749,
+   "slot": 487389947,
+   "status": "no_positive_size_after_modeled_costs",
+   "reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs",
+   "best_evaluated_loan_amount_raw": 9,
+   "effective_max_borrow_amount_raw": 9034131425543,
+   "gross_profit_raw": "0",
+   "profit_after_modeled_costs_raw": "-30000",
+   "net_profit_raw": "-30000",
+   "profit_currency": "SOL",
+   "profit_currency_decimals": 9,
+   "flash_loan_fee_in_loan_mint_raw": "0",
+   "network_fee_lamports": 5000,
+   "priority_fee_lamports": 25000,
+   "jito_tip_lamports": 0,
+   "trading_net_profit_lamports": "-30000",
+   "max_price_impact_bps": 42,
+   "max_price_impact_limit_bps": 10000,
+   "effective_flash_loan_fee_sf": 0
+  },
+  {
+   "route_index": 841,
+   "slot": 487390073,
+   "status": "no_positive_size_after_modeled_costs",
+   "reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs",
+   "best_evaluated_loan_amount_raw": 109,
+   "effective_max_borrow_amount_raw": 9034131425543,
+   "gross_profit_raw": "0",
+   "profit_after_modeled_costs_raw": "-30000",
+   "net_profit_raw": "-30000",
+   "profit_currency": "SOL",
+   "profit_currency_decimals": 9,
+   "flash_loan_fee_in_loan_mint_raw": "0",
+   "network_fee_lamports": 5000,
+   "priority_fee_lamports": 25000,
+   "jito_tip_lamports": 0,
+   "trading_net_profit_lamports": "-30000",
+   "max_price_impact_bps": 303,
+   "max_price_impact_limit_bps": 10000,
+   "effective_flash_loan_fee_sf": 0
+  },
+  {
+   "route_index": 927,
+   "slot": 487390172,
+   "status": "no_positive_size_after_modeled_costs",
+   "reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs",
+   "best_evaluated_loan_amount_raw": 2713,
+   "effective_max_borrow_amount_raw": 1209179868130,
+   "gross_profit_raw": "0",
+   "profit_after_modeled_costs_raw": "-1783",
+   "net_profit_raw": "-1783",
+   "profit_currency": "loan_mint",
+   "profit_currency_decimals": 6,
+   "flash_loan_fee_in_loan_mint_raw": "0",
+   "network_fee_lamports": 5000,
+   "priority_fee_lamports": 25000,
+   "jito_tip_lamports": 0,
+   "trading_net_profit_lamports": "-30014",
+   "max_price_impact_bps": 49,
+   "max_price_impact_limit_bps": 10000,
+   "effective_flash_loan_fee_sf": 0
+  },
+  {
+   "route_index": 0,
+   "slot": 487386908,
+   "status": "no_positive_size_after_modeled_costs",
+   "reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs",
+   "best_evaluated_loan_amount_raw": 2,
+   "effective_max_borrow_amount_raw": 1211719513926,
+   "gross_profit_raw": "-1",
+   "profit_after_modeled_costs_raw": "-1787",
+   "net_profit_raw": "-1787",
+   "profit_currency": "loan_mint",
+   "profit_currency_decimals": 6,
+   "flash_loan_fee_in_loan_mint_raw": "0",
+   "network_fee_lamports": 5000,
+   "priority_fee_lamports": 25000,
+   "jito_tip_lamports": 0,
+   "trading_net_profit_lamports": "-30033",
+   "max_price_impact_bps": 0,
+   "max_price_impact_limit_bps": 10000,
+   "effective_flash_loan_fee_sf": 0
+  },
+  {
+   "route_index": 13,
+   "slot": 487386923,
+   "status": "no_positive_size_after_modeled_costs",
+   "reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs",
+   "best_evaluated_loan_amount_raw": 2,
+   "effective_max_borrow_amount_raw": 732580709327968,
+   "gross_profit_raw": "-1",
+   "profit_after_modeled_costs_raw": "-22739",
+   "net_profit_raw": "-22739",
+   "profit_currency": "loan_mint",
+   "profit_currency_decimals": 9,
+   "flash_loan_fee_in_loan_mint_raw": "0",
+   "network_fee_lamports": 5000,
+   "priority_fee_lamports": 25000,
+   "jito_tip_lamports": 0,
+   "trading_net_profit_lamports": "-30002",
+   "max_price_impact_bps": 0,
+   "max_price_impact_limit_bps": 10000,
+   "effective_flash_loan_fee_sf": 0
+  },
+  {
+   "route_index": 25,
+   "slot": 487386931,
+   "status": "no_positive_size_after_modeled_costs",
+   "reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs",
+   "best_evaluated_loan_amount_raw": 2,
+   "effective_max_borrow_amount_raw": 9029640678274,
+   "gross_profit_raw": "-1",
+   "profit_after_modeled_costs_raw": "-30001",
+   "net_profit_raw": "-30001",
+   "profit_currency": "SOL",
+   "profit_currency_decimals": 9,
+   "flash_loan_fee_in_loan_mint_raw": "0",
+   "network_fee_lamports": 5000,
+   "priority_fee_lamports": 25000,
+   "jito_tip_lamports": 0,
+   "trading_net_profit_lamports": "-30001",
+   "max_price_impact_bps": 14,
+   "max_price_impact_limit_bps": 10000,
+   "effective_flash_loan_fee_sf": 0
+  }
+ ],
+ "any_positive_after_costs": 0,
+ "fee_snapshot_sample": {
+  "base_fee_lamports": 5000,
+  "bundle_enabled": false,
+  "compute_unit_limit": 1400000,
+  "fallback_flags": {
+   "base_fee_defaulted": false,
+   "priority_fallback": true,
+   "priority_stale": false,
+   "tip_stale_or_unavailable": false
+  },
+  "jito_tip_lamports": 0,
+  "jito_tip_source": "jito-bundle-disabled",
+  "observation_timestamp_ms": 1798545549558,
+  "priority_fee_lamports": 25000,
+  "priority_fee_source": "v1-flat-fallback-no-cache-background-refresh",
+  "signature_count": 1,
+  "total_lamports": 30000,
+  "transaction_version": "v1"
+ },
+ "heartbeats": [
+  {
+   "timestamp_unix_ns": 1798545578928493400,
+   "candidate_lifecycle": {
+    "discovered_total": 1315,
+    "invariant_holds": true,
+    "occupancy": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 0,
+     "exact_quoted": 32,
+     "provider_failed": 42,
+     "queue_expired": 0,
+     "queued": 139,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 1101
+    },
+    "pending": 1240,
+    "terminal": 75,
+    "tracked_routes": 1315,
+    "transitions_cumulative": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 1315,
+     "exact_quoted": 32,
+     "provider_failed": 42,
+     "queue_expired": 0,
+     "queued": 214,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 1315
+    }
+   },
+   "pool_retention": {
+    "active_pools": 9305,
+    "awaiting_validation_pools": 1240,
+    "dormant_by_dex": {
+     "DAMM-V2": 54,
+     "Meteora-DLMM": 242,
+     "Raydium-CLMM": 993,
+     "Raydium-CPMM": 61
+    },
+    "dormant_by_reason": {
+     "hygiene_mint_rejected": 1350
+    },
+    "dormant_pools": 1350,
+    "previously_profitable_pools": 0,
+    "recently_updated_pools": 0
+   },
+   "queued_exact_quotes": 86,
+   "quote_jobs_submitted": 86
+  },
+  {
+   "timestamp_unix_ns": 1798545608930033300,
+   "candidate_lifecycle": {
+    "discovered_total": 1315,
+    "invariant_holds": true,
+    "occupancy": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 0,
+     "exact_quoted": 58,
+     "provider_failed": 88,
+     "queue_expired": 0,
+     "queued": 143,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 1025
+    },
+    "pending": 1168,
+    "terminal": 147,
+    "tracked_routes": 1315,
+    "transitions_cumulative": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 1315,
+     "exact_quoted": 58,
+     "provider_failed": 88,
+     "queue_expired": 67,
+     "queued": 357,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 1382
+    }
+   },
+   "pool_retention": {
+    "active_pools": 9305,
+    "awaiting_validation_pools": 1168,
+    "dormant_by_dex": {
+     "DAMM-V2": 54,
+     "Meteora-DLMM": 242,
+     "Raydium-CLMM": 993,
+     "Raydium-CPMM": 61
+    },
+    "dormant_by_reason": {
+     "hygiene_mint_rejected": 1350
+    },
+    "dormant_pools": 1350,
+    "previously_profitable_pools": 0,
+    "recently_updated_pools": 0
+   },
+   "queued_exact_quotes": 162,
+   "quote_jobs_submitted": 162
+  },
+  {
+   "timestamp_unix_ns": 1798545638931708700,
+   "candidate_lifecycle": {
+    "discovered_total": 1315,
+    "invariant_holds": true,
+    "occupancy": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 0,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 0,
+     "queued": 125,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 0
+    },
+    "pending": 125,
+    "terminal": 1190,
+    "tracked_routes": 1315,
+    "transitions_cumulative": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 1315,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 170,
+     "queued": 1485,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 1485
+    }
+   },
+   "pool_retention": {
+    "active_pools": 9305,
+    "awaiting_validation_pools": 125,
+    "dormant_by_dex": {
+     "DAMM-V2": 54,
+     "Meteora-DLMM": 242,
+     "Raydium-CLMM": 993,
+     "Raydium-CPMM": 61
+    },
+    "dormant_by_reason": {
+     "hygiene_mint_rejected": 1350
+    },
+    "dormant_pools": 1350,
+    "previously_profitable_pools": 0,
+    "recently_updated_pools": 0
+   },
+   "queued_exact_quotes": 1190,
+   "quote_jobs_submitted": 1190
+  },
+  {
+   "timestamp_unix_ns": 1798545668942244600,
+   "candidate_lifecycle": {
+    "discovered_total": 1315,
+    "invariant_holds": true,
+    "occupancy": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 0,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 0,
+     "queued": 125,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 0
+    },
+    "pending": 125,
+    "terminal": 1190,
+    "tracked_routes": 1315,
+    "transitions_cumulative": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 1315,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 170,
+     "queued": 1485,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 1485
+    }
+   },
+   "pool_retention": {
+    "active_pools": 9305,
+    "awaiting_validation_pools": 125,
+    "dormant_by_dex": {
+     "DAMM-V2": 54,
+     "Meteora-DLMM": 242,
+     "Raydium-CLMM": 993,
+     "Raydium-CPMM": 61
+    },
+    "dormant_by_reason": {
+     "hygiene_mint_rejected": 1350
+    },
+    "dormant_pools": 1350,
+    "previously_profitable_pools": 0,
+    "recently_updated_pools": 0
+   },
+   "queued_exact_quotes": 1190,
+   "quote_jobs_submitted": 1190
+  },
+  {
+   "timestamp_unix_ns": 1798545698945183300,
+   "candidate_lifecycle": {
+    "discovered_total": 1315,
+    "invariant_holds": true,
+    "occupancy": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 0,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 0,
+     "queued": 125,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 0
+    },
+    "pending": 125,
+    "terminal": 1190,
+    "tracked_routes": 1315,
+    "transitions_cumulative": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 1315,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 170,
+     "queued": 1485,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 1485
+    }
+   },
+   "pool_retention": {
+    "active_pools": 9305,
+    "awaiting_validation_pools": 125,
+    "dormant_by_dex": {
+     "DAMM-V2": 54,
+     "Meteora-DLMM": 242,
+     "Raydium-CLMM": 993,
+     "Raydium-CPMM": 61
+    },
+    "dormant_by_reason": {
+     "hygiene_mint_rejected": 1350
+    },
+    "dormant_pools": 1350,
+    "previously_profitable_pools": 0,
+    "recently_updated_pools": 0
+   },
+   "queued_exact_quotes": 1190,
+   "quote_jobs_submitted": 1190
+  },
+  {
+   "timestamp_unix_ns": 1798545728952851900,
+   "candidate_lifecycle": {
+    "discovered_total": 1315,
+    "invariant_holds": true,
+    "occupancy": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 0,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 0,
+     "queued": 125,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 0
+    },
+    "pending": 125,
+    "terminal": 1190,
+    "tracked_routes": 1315,
+    "transitions_cumulative": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 1315,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 170,
+     "queued": 1485,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 1485
+    }
+   },
+   "pool_retention": {
+    "active_pools": 9305,
+    "awaiting_validation_pools": 125,
+    "dormant_by_dex": {
+     "DAMM-V2": 54,
+     "Meteora-DLMM": 242,
+     "Raydium-CLMM": 993,
+     "Raydium-CPMM": 61
+    },
+    "dormant_by_reason": {
+     "hygiene_mint_rejected": 1350
+    },
+    "dormant_pools": 1350,
+    "previously_profitable_pools": 0,
+    "recently_updated_pools": 0
+   },
+   "queued_exact_quotes": 1190,
+   "quote_jobs_submitted": 1190
+  },
+  {
+   "timestamp_unix_ns": 1798545758960548600,
+   "candidate_lifecycle": {
+    "discovered_total": 1315,
+    "invariant_holds": true,
+    "occupancy": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 0,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 0,
+     "queued": 125,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 0
+    },
+    "pending": 125,
+    "terminal": 1190,
+    "tracked_routes": 1315,
+    "transitions_cumulative": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 1315,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 170,
+     "queued": 1485,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 1485
+    }
+   },
+   "pool_retention": {
+    "active_pools": 9305,
+    "awaiting_validation_pools": 125,
+    "dormant_by_dex": {
+     "DAMM-V2": 54,
+     "Meteora-DLMM": 242,
+     "Raydium-CLMM": 993,
+     "Raydium-CPMM": 61
+    },
+    "dormant_by_reason": {
+     "hygiene_mint_rejected": 1350
+    },
+    "dormant_pools": 1350,
+    "previously_profitable_pools": 0,
+    "recently_updated_pools": 0
+   },
+   "queued_exact_quotes": 1190,
+   "quote_jobs_submitted": 1190
+  },
+  {
+   "timestamp_unix_ns": 1798545788962836800,
+   "candidate_lifecycle": {
+    "discovered_total": 1315,
+    "invariant_holds": true,
+    "occupancy": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 0,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 0,
+     "queued": 125,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 0
+    },
+    "pending": 125,
+    "terminal": 1190,
+    "tracked_routes": 1315,
+    "transitions_cumulative": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 1315,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 170,
+     "queued": 1485,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 1485
+    }
+   },
+   "pool_retention": {
+    "active_pools": 9305,
+    "awaiting_validation_pools": 125,
+    "dormant_by_dex": {
+     "DAMM-V2": 54,
+     "Meteora-DLMM": 242,
+     "Raydium-CLMM": 993,
+     "Raydium-CPMM": 61
+    },
+    "dormant_by_reason": {
+     "hygiene_mint_rejected": 1350
+    },
+    "dormant_pools": 1350,
+    "previously_profitable_pools": 0,
+    "recently_updated_pools": 0
+   },
+   "queued_exact_quotes": 1190,
+   "quote_jobs_submitted": 1190
+  },
+  {
+   "timestamp_unix_ns": 1798545818969552000,
+   "candidate_lifecycle": {
+    "discovered_total": 1315,
+    "invariant_holds": true,
+    "occupancy": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 0,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 0,
+     "queued": 125,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 0
+    },
+    "pending": 125,
+    "terminal": 1190,
+    "tracked_routes": 1315,
+    "transitions_cumulative": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 1315,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 170,
+     "queued": 1485,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 1485
+    }
+   },
+   "pool_retention": {
+    "active_pools": 9305,
+    "awaiting_validation_pools": 125,
+    "dormant_by_dex": {
+     "DAMM-V2": 54,
+     "Meteora-DLMM": 242,
+     "Raydium-CLMM": 993,
+     "Raydium-CPMM": 61
+    },
+    "dormant_by_reason": {
+     "hygiene_mint_rejected": 1350
+    },
+    "dormant_pools": 1350,
+    "previously_profitable_pools": 0,
+    "recently_updated_pools": 0
+   },
+   "queued_exact_quotes": 1190,
+   "quote_jobs_submitted": 1190
+  },
+  {
+   "timestamp_unix_ns": 1798545848971716700,
+   "candidate_lifecycle": {
+    "discovered_total": 1315,
+    "invariant_holds": true,
+    "occupancy": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 0,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 0,
+     "queued": 125,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 0
+    },
+    "pending": 125,
+    "terminal": 1190,
+    "tracked_routes": 1315,
+    "transitions_cumulative": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 1315,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 170,
+     "queued": 1485,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 1485
+    }
+   },
+   "pool_retention": {
+    "active_pools": 9305,
+    "awaiting_validation_pools": 125,
+    "dormant_by_dex": {
+     "DAMM-V2": 54,
+     "Meteora-DLMM": 242,
+     "Raydium-CLMM": 993,
+     "Raydium-CPMM": 61
+    },
+    "dormant_by_reason": {
+     "hygiene_mint_rejected": 1350
+    },
+    "dormant_pools": 1350,
+    "previously_profitable_pools": 0,
+    "recently_updated_pools": 0
+   },
+   "queued_exact_quotes": 1190,
+   "quote_jobs_submitted": 1190
+  },
+  {
+   "timestamp_unix_ns": 1798545878978631200,
+   "candidate_lifecycle": {
+    "discovered_total": 1315,
+    "invariant_holds": true,
+    "occupancy": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 0,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 0,
+     "queued": 125,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 0
+    },
+    "pending": 125,
+    "terminal": 1190,
+    "tracked_routes": 1315,
+    "transitions_cumulative": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 1315,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 170,
+     "queued": 1485,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 1485
+    }
+   },
+   "pool_retention": {
+    "active_pools": 9305,
+    "awaiting_validation_pools": 125,
+    "dormant_by_dex": {
+     "DAMM-V2": 54,
+     "Meteora-DLMM": 242,
+     "Raydium-CLMM": 993,
+     "Raydium-CPMM": 61
+    },
+    "dormant_by_reason": {
+     "hygiene_mint_rejected": 1350
+    },
+    "dormant_pools": 1350,
+    "previously_profitable_pools": 0,
+    "recently_updated_pools": 0
+   },
+   "queued_exact_quotes": 1190,
+   "quote_jobs_submitted": 1190
+  },
+  {
+   "timestamp_unix_ns": 1798545908985853700,
+   "candidate_lifecycle": {
+    "discovered_total": 1315,
+    "invariant_holds": true,
+    "occupancy": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 0,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 0,
+     "queued": 125,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 0
+    },
+    "pending": 125,
+    "terminal": 1190,
+    "tracked_routes": 1315,
+    "transitions_cumulative": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 1315,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 170,
+     "queued": 1485,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 1485
+    }
+   },
+   "pool_retention": {
+    "active_pools": 9305,
+    "awaiting_validation_pools": 125,
+    "dormant_by_dex": {
+     "DAMM-V2": 54,
+     "Meteora-DLMM": 242,
+     "Raydium-CLMM": 993,
+     "Raydium-CPMM": 61
+    },
+    "dormant_by_reason": {
+     "hygiene_mint_rejected": 1350
+    },
+    "dormant_pools": 1350,
+    "previously_profitable_pools": 0,
+    "recently_updated_pools": 0
+   },
+   "queued_exact_quotes": 1190,
+   "quote_jobs_submitted": 1190
+  },
+  {
+   "timestamp_unix_ns": 1798545938993236400,
+   "candidate_lifecycle": {
+    "discovered_total": 1315,
+    "invariant_holds": true,
+    "occupancy": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 0,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 0,
+     "queued": 125,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 0
+    },
+    "pending": 125,
+    "terminal": 1190,
+    "tracked_routes": 1315,
+    "transitions_cumulative": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 1315,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 170,
+     "queued": 1485,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 1485
+    }
+   },
+   "pool_retention": {
+    "active_pools": 9305,
+    "awaiting_validation_pools": 125,
+    "dormant_by_dex": {
+     "DAMM-V2": 54,
+     "Meteora-DLMM": 242,
+     "Raydium-CLMM": 993,
+     "Raydium-CPMM": 61
+    },
+    "dormant_by_reason": {
+     "hygiene_mint_rejected": 1350
+    },
+    "dormant_pools": 1350,
+    "previously_profitable_pools": 0,
+    "recently_updated_pools": 0
+   },
+   "queued_exact_quotes": 1190,
+   "quote_jobs_submitted": 1190
+  },
+  {
+   "timestamp_unix_ns": 1798545969000514700,
+   "candidate_lifecycle": {
+    "discovered_total": 1315,
+    "invariant_holds": true,
+    "occupancy": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 0,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 0,
+     "queued": 125,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 0
+    },
+    "pending": 125,
+    "terminal": 1190,
+    "tracked_routes": 1315,
+    "transitions_cumulative": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 1315,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 170,
+     "queued": 1485,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 1485
+    }
+   },
+   "pool_retention": {
+    "active_pools": 9305,
+    "awaiting_validation_pools": 125,
+    "dormant_by_dex": {
+     "DAMM-V2": 54,
+     "Meteora-DLMM": 242,
+     "Raydium-CLMM": 993,
+     "Raydium-CPMM": 61
+    },
+    "dormant_by_reason": {
+     "hygiene_mint_rejected": 1350
+    },
+    "dormant_pools": 1350,
+    "previously_profitable_pools": 0,
+    "recently_updated_pools": 0
+   },
+   "queued_exact_quotes": 1190,
+   "quote_jobs_submitted": 1190
+  },
+  {
+   "timestamp_unix_ns": 1798545999002440700,
+   "candidate_lifecycle": {
+    "discovered_total": 1315,
+    "invariant_holds": true,
+    "occupancy": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 0,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 0,
+     "queued": 125,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 0
+    },
+    "pending": 125,
+    "terminal": 1190,
+    "tracked_routes": 1315,
+    "transitions_cumulative": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 1315,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 170,
+     "queued": 1485,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 1485
+    }
+   },
+   "pool_retention": {
+    "active_pools": 9305,
+    "awaiting_validation_pools": 125,
+    "dormant_by_dex": {
+     "DAMM-V2": 54,
+     "Meteora-DLMM": 242,
+     "Raydium-CLMM": 993,
+     "Raydium-CPMM": 61
+    },
+    "dormant_by_reason": {
+     "hygiene_mint_rejected": 1350
+    },
+    "dormant_pools": 1350,
+    "previously_profitable_pools": 0,
+    "recently_updated_pools": 0
+   },
+   "queued_exact_quotes": 1190,
+   "quote_jobs_submitted": 1190
+  },
+  {
+   "timestamp_unix_ns": 1798546029009869500,
+   "candidate_lifecycle": {
+    "discovered_total": 1315,
+    "invariant_holds": true,
+    "occupancy": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 0,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 0,
+     "queued": 125,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 0
+    },
+    "pending": 125,
+    "terminal": 1190,
+    "tracked_routes": 1315,
+    "transitions_cumulative": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 1315,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 170,
+     "queued": 1485,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 1485
+    }
+   },
+   "pool_retention": {
+    "active_pools": 9305,
+    "awaiting_validation_pools": 125,
+    "dormant_by_dex": {
+     "DAMM-V2": 54,
+     "Meteora-DLMM": 242,
+     "Raydium-CLMM": 993,
+     "Raydium-CPMM": 61
+    },
+    "dormant_by_reason": {
+     "hygiene_mint_rejected": 1350
+    },
+    "dormant_pools": 1350,
+    "previously_profitable_pools": 0,
+    "recently_updated_pools": 0
+   },
+   "queued_exact_quotes": 1190,
+   "quote_jobs_submitted": 1190
+  },
+  {
+   "timestamp_unix_ns": 1798546059017302900,
+   "candidate_lifecycle": {
+    "discovered_total": 1315,
+    "invariant_holds": true,
+    "occupancy": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 0,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 0,
+     "queued": 125,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 0
+    },
+    "pending": 125,
+    "terminal": 1190,
+    "tracked_routes": 1315,
+    "transitions_cumulative": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 1315,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 170,
+     "queued": 1485,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 1485
+    }
+   },
+   "pool_retention": {
+    "active_pools": 9305,
+    "awaiting_validation_pools": 125,
+    "dormant_by_dex": {
+     "DAMM-V2": 54,
+     "Meteora-DLMM": 242,
+     "Raydium-CLMM": 993,
+     "Raydium-CPMM": 61
+    },
+    "dormant_by_reason": {
+     "hygiene_mint_rejected": 1350
+    },
+    "dormant_pools": 1350,
+    "previously_profitable_pools": 0,
+    "recently_updated_pools": 0
+   },
+   "queued_exact_quotes": 1190,
+   "quote_jobs_submitted": 1190
+  },
+  {
+   "timestamp_unix_ns": 1798546089019758500,
+   "candidate_lifecycle": {
+    "discovered_total": 1315,
+    "invariant_holds": true,
+    "occupancy": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 0,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 0,
+     "queued": 125,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 0
+    },
+    "pending": 125,
+    "terminal": 1190,
+    "tracked_routes": 1315,
+    "transitions_cumulative": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 1315,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 170,
+     "queued": 1485,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 1485
+    }
+   },
+   "pool_retention": {
+    "active_pools": 9305,
+    "awaiting_validation_pools": 125,
+    "dormant_by_dex": {
+     "DAMM-V2": 54,
+     "Meteora-DLMM": 242,
+     "Raydium-CLMM": 993,
+     "Raydium-CPMM": 61
+    },
+    "dormant_by_reason": {
+     "hygiene_mint_rejected": 1350
+    },
+    "dormant_pools": 1350,
+    "previously_profitable_pools": 0,
+    "recently_updated_pools": 0
+   },
+   "queued_exact_quotes": 1190,
+   "quote_jobs_submitted": 1190
+  },
+  {
+   "timestamp_unix_ns": 1798546119026392700,
+   "candidate_lifecycle": {
+    "discovered_total": 1315,
+    "invariant_holds": true,
+    "occupancy": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 0,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 0,
+     "queued": 125,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 0
+    },
+    "pending": 125,
+    "terminal": 1190,
+    "tracked_routes": 1315,
+    "transitions_cumulative": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 1315,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 170,
+     "queued": 1485,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 1485
+    }
+   },
+   "pool_retention": {
+    "active_pools": 9305,
+    "awaiting_validation_pools": 125,
+    "dormant_by_dex": {
+     "DAMM-V2": 54,
+     "Meteora-DLMM": 242,
+     "Raydium-CLMM": 993,
+     "Raydium-CPMM": 61
+    },
+    "dormant_by_reason": {
+     "hygiene_mint_rejected": 1350
+    },
+    "dormant_pools": 1350,
+    "previously_profitable_pools": 0,
+    "recently_updated_pools": 0
+   },
+   "queued_exact_quotes": 1190,
+   "quote_jobs_submitted": 1190
+  },
+  {
+   "timestamp_unix_ns": 1798546149034381200,
+   "candidate_lifecycle": {
+    "discovered_total": 1315,
+    "invariant_holds": true,
+    "occupancy": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 0,
+     "exact_quoted": 72,
+     "provider_failed": 1098,
+     "queue_expired": 0,
+     "queued": 136,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 8
+    },
+    "pending": 144,
+    "terminal": 1171,
+    "tracked_routes": 1315,
+    "transitions_cumulative": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 1315,
+     "exact_quoted": 72,
+     "provider_failed": 1117,
+     "queue_expired": 287,
+     "queued": 1621,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 1629
+    }
+   },
+   "pool_retention": {
+    "active_pools": 9305,
+    "awaiting_validation_pools": 1315,
+    "dormant_by_dex": {
+     "DAMM-V2": 54,
+     "Meteora-DLMM": 242,
+     "Raydium-CLMM": 993,
+     "Raydium-CPMM": 61
+    },
+    "dormant_by_reason": {
+     "hygiene_mint_rejected": 1350
+    },
+    "dormant_pools": 1350,
+    "previously_profitable_pools": 0,
+    "recently_updated_pools": 0
+   },
+   "queued_exact_quotes": 1198,
+   "quote_jobs_submitted": 1198
+  },
+  {
+   "timestamp_unix_ns": 1798546179037593100,
+   "candidate_lifecycle": {
+    "discovered_total": 1315,
+    "invariant_holds": true,
+    "occupancy": {
+     "decode_failed": 0,
+     "deferred": 1,
+     "discovered": 0,
+     "exact_quoted": 72,
+     "provider_failed": 1097,
+     "queue_expired": 0,
+     "queued": 136,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 8
+    },
+    "pending": 145,
+    "terminal": 1170,
+    "tracked_routes": 1315,
+    "transitions_cumulative": {
+     "decode_failed": 0,
+     "deferred": 1,
+     "discovered": 1315,
+     "exact_quoted": 72,
+     "provider_failed": 1221,
+     "queue_expired": 287,
+     "queued": 1725,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 1734
+    }
+   },
+   "pool_retention": {
+    "active_pools": 9305,
+    "awaiting_validation_pools": 1211,
+    "dormant_by_dex": {
+     "DAMM-V2": 54,
+     "Meteora-DLMM": 242,
+     "Raydium-CLMM": 993,
+     "Raydium-CPMM": 61
+    },
+    "dormant_by_reason": {
+     "hygiene_mint_rejected": 1350
+    },
+    "dormant_pools": 1350,
+    "previously_profitable_pools": 0,
+    "recently_updated_pools": 0
+   },
+   "queued_exact_quotes": 1302,
+   "quote_jobs_submitted": 1302
+  },
+  {
+   "timestamp_unix_ns": 1798546209040474200,
+   "candidate_lifecycle": {
+    "discovered_total": 1315,
+    "invariant_holds": true,
+    "occupancy": {
+     "decode_failed": 0,
+     "deferred": 0,
+     "discovered": 0,
+     "exact_quoted": 9,
+     "provider_failed": 1161,
+     "queue_expired": 0,
+     "queued": 136,
+     "rejected": 0,
+     "stale": 0,
+     "validated": 9
+    },
+    "pending": 145,
+    "terminal": 1170,
+    "tracked_routes": 1315,
+    "transitions_cumulative": {
+     "decode_failed": 0,
+     "deferred": 1,
+     "discovered": 1315,
+     "exact_quoted": 81,
+     "provider_failed": 2081,
+     "queue_expired": 340,
+     "queued": 2647,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 2657
+    }
+   },
+   "pool_retention": {
+    "active_pools": 9305,
+    "awaiting_validation_pools": 342,
+    "dormant_by_dex": {
+     "DAMM-V2": 54,
+     "Meteora-DLMM": 242,
+     "Raydium-CLMM": 993,
+     "Raydium-CPMM": 61
+    },
+    "dormant_by_reason": {
+     "hygiene_mint_rejected": 1350
+    },
+    "dormant_pools": 1350,
+    "previously_profitable_pools": 0,
+    "recently_updated_pools": 0
+   },
+   "queued_exact_quotes": 2171,
+   "quote_jobs_submitted": 2171
+  },
+  {
+   "timestamp_unix_ns": 1798546239049041200,
+   "candidate_lifecycle": {
+    "discovered_total": 1315,
+    "invariant_holds": true,
+    "occupancy": {
+     "decode_failed": 0,
+     "deferred": 1,
+     "discovered": 0,
+     "exact_quoted": 54,
+     "provider_failed": 1113,
+     "queue_expired": 0,
+     "queued": 136,
+     "rejected": 0,
+     "stale": 0,
+     "validated": 11
+    },
+    "pending": 148,
+    "terminal": 1167,
+    "tracked_routes": 1315,
+    "transitions_cumulative": {
+     "decode_failed": 0,
+     "deferred": 4,
+     "discovered": 1315,
+     "exact_quoted": 126,
+     "provider_failed": 2151,
+     "queue_expired": 340,
+     "queued": 2762,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 2777
+    }
+   },
+   "pool_retention": {
+    "active_pools": 9305,
+    "awaiting_validation_pools": 227,
+    "dormant_by_dex": {
+     "DAMM-V2": 54,
+     "Meteora-DLMM": 242,
+     "Raydium-CLMM": 993,
+     "Raydium-CPMM": 61
+    },
+    "dormant_by_reason": {
+     "hygiene_mint_rejected": 1350
+    },
+    "dormant_pools": 1350,
+    "previously_profitable_pools": 0,
+    "recently_updated_pools": 0
+   },
+   "queued_exact_quotes": 2286,
+   "quote_jobs_submitted": 2286
+  },
+  {
+   "timestamp_unix_ns": 1798546269052037100,
+   "candidate_lifecycle": {
+    "discovered_total": 1315,
+    "invariant_holds": true,
+    "occupancy": {
+     "decode_failed": 0,
+     "deferred": 5,
+     "discovered": 0,
+     "exact_quoted": 77,
+     "provider_failed": 1113,
+     "queue_expired": 0,
+     "queued": 120,
+     "rejected": 0,
+     "stale": 0,
+     "validated": 0
+    },
+    "pending": 125,
+    "terminal": 1190,
+    "tracked_routes": 1315,
+    "transitions_cumulative": {
+     "decode_failed": 0,
+     "deferred": 15,
+     "discovered": 1315,
+     "exact_quoted": 149,
+     "provider_failed": 2230,
+     "queue_expired": 378,
+     "queued": 2886,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 2901
+    }
+   },
+   "pool_retention": {
+    "active_pools": 9305,
+    "awaiting_validation_pools": 125,
+    "dormant_by_dex": {
+     "DAMM-V2": 54,
+     "Meteora-DLMM": 242,
+     "Raydium-CLMM": 993,
+     "Raydium-CPMM": 61
+    },
+    "dormant_by_reason": {
+     "hygiene_mint_rejected": 1350
+    },
+    "dormant_pools": 1350,
+    "previously_profitable_pools": 0,
+    "recently_updated_pools": 0
+   },
+   "queued_exact_quotes": 2380,
+   "quote_jobs_submitted": 2380
+  },
+  {
+   "timestamp_unix_ns": 1798546299054863100,
+   "candidate_lifecycle": {
+    "discovered_total": 1315,
+    "invariant_holds": true,
+    "occupancy": {
+     "decode_failed": 0,
+     "deferred": 5,
+     "discovered": 0,
+     "exact_quoted": 77,
+     "provider_failed": 1161,
+     "queue_expired": 0,
+     "queued": 72,
+     "rejected": 0,
+     "stale": 0,
+     "validated": 0
+    },
+    "pending": 77,
+    "terminal": 1238,
+    "tracked_routes": 1315,
+    "transitions_cumulative": {
+     "decode_failed": 0,
+     "deferred": 45,
+     "discovered": 1315,
+     "exact_quoted": 149,
+     "provider_failed": 2278,
+     "queue_expired": 464,
+     "queued": 2972,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 3017
+    }
+   },
+   "pool_retention": {
+    "active_pools": 9305,
+    "awaiting_validation_pools": 77,
+    "dormant_by_dex": {
+     "DAMM-V2": 54,
+     "Meteora-DLMM": 242,
+     "Raydium-CLMM": 993,
+     "Raydium-CPMM": 61
+    },
+    "dormant_by_reason": {
+     "hygiene_mint_rejected": 1350
+    },
+    "dormant_pools": 1350,
+    "previously_profitable_pools": 0,
+    "recently_updated_pools": 0
+   },
+   "queued_exact_quotes": 2428,
+   "quote_jobs_submitted": 2428
+  },
+  {
+   "timestamp_unix_ns": 1798546329060734200,
+   "candidate_lifecycle": {
+    "discovered_total": 1315,
+    "invariant_holds": true,
+    "occupancy": {
+     "decode_failed": 0,
+     "deferred": 5,
+     "discovered": 0,
+     "exact_quoted": 77,
+     "provider_failed": 1210,
+     "queue_expired": 0,
+     "queued": 23,
+     "rejected": 0,
+     "stale": 0,
+     "validated": 0
+    },
+    "pending": 28,
+    "terminal": 1287,
+    "tracked_routes": 1315,
+    "transitions_cumulative": {
+     "decode_failed": 0,
+     "deferred": 75,
+     "discovered": 1315,
+     "exact_quoted": 149,
+     "provider_failed": 2327,
+     "queue_expired": 496,
+     "queued": 3004,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 3079
+    }
+   },
+   "pool_retention": {
+    "active_pools": 9305,
+    "awaiting_validation_pools": 28,
+    "dormant_by_dex": {
+     "DAMM-V2": 54,
+     "Meteora-DLMM": 242,
+     "Raydium-CLMM": 993,
+     "Raydium-CPMM": 61
+    },
+    "dormant_by_reason": {
+     "hygiene_mint_rejected": 1350
+    },
+    "dormant_pools": 1350,
+    "previously_profitable_pools": 0,
+    "recently_updated_pools": 0
+   },
+   "queued_exact_quotes": 2477,
+   "quote_jobs_submitted": 2477
+  },
+  {
+   "timestamp_unix_ns": 1798546359069942700,
+   "candidate_lifecycle": {
+    "discovered_total": 1315,
+    "invariant_holds": true,
+    "occupancy": {
+     "decode_failed": 0,
+     "deferred": 5,
+     "discovered": 0,
+     "exact_quoted": 77,
+     "provider_failed": 1233,
+     "queue_expired": 0,
+     "queued": 0,
+     "rejected": 0,
+     "stale": 0,
+     "validated": 0
+    },
+    "pending": 5,
+    "terminal": 1310,
+    "tracked_routes": 1315,
+    "transitions_cumulative": {
+     "decode_failed": 0,
+     "deferred": 105,
+     "discovered": 1315,
+     "exact_quoted": 149,
+     "provider_failed": 2350,
+     "queue_expired": 496,
+     "queued": 3004,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 3109
+    }
+   },
+   "pool_retention": {
+    "active_pools": 9305,
+    "awaiting_validation_pools": 5,
+    "dormant_by_dex": {
+     "DAMM-V2": 54,
+     "Meteora-DLMM": 242,
+     "Raydium-CLMM": 993,
+     "Raydium-CPMM": 61
+    },
+    "dormant_by_reason": {
+     "hygiene_mint_rejected": 1350
+    },
+    "dormant_pools": 1350,
+    "previously_profitable_pools": 0,
+    "recently_updated_pools": 0
+   },
+   "queued_exact_quotes": 2500,
+   "quote_jobs_submitted": 2500
+  },
+  {
+   "timestamp_unix_ns": 1798546389072766000,
+   "candidate_lifecycle": {
+    "discovered_total": 1315,
+    "invariant_holds": true,
+    "occupancy": {
+     "decode_failed": 0,
+     "deferred": 5,
+     "discovered": 0,
+     "exact_quoted": 77,
+     "provider_failed": 1233,
+     "queue_expired": 0,
+     "queued": 0,
+     "rejected": 0,
+     "stale": 0,
+     "validated": 0
+    },
+    "pending": 5,
+    "terminal": 1310,
+    "tracked_routes": 1315,
+    "transitions_cumulative": {
+     "decode_failed": 0,
+     "deferred": 135,
+     "discovered": 1315,
+     "exact_quoted": 149,
+     "provider_failed": 2350,
+     "queue_expired": 496,
+     "queued": 3004,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 3139
+    }
+   },
+   "pool_retention": {
+    "active_pools": 9305,
+    "awaiting_validation_pools": 5,
+    "dormant_by_dex": {
+     "DAMM-V2": 54,
+     "Meteora-DLMM": 242,
+     "Raydium-CLMM": 993,
+     "Raydium-CPMM": 61
+    },
+    "dormant_by_reason": {
+     "hygiene_mint_rejected": 1350
+    },
+    "dormant_pools": 1350,
+    "previously_profitable_pools": 0,
+    "recently_updated_pools": 0
+   },
+   "queued_exact_quotes": 2500,
+   "quote_jobs_submitted": 2500
+  },
+  {
+   "timestamp_unix_ns": 1798546419077560800,
+   "candidate_lifecycle": {
+    "discovered_total": 1315,
+    "invariant_holds": true,
+    "occupancy": {
+     "decode_failed": 0,
+     "deferred": 5,
+     "discovered": 0,
+     "exact_quoted": 77,
+     "provider_failed": 1233,
+     "queue_expired": 0,
+     "queued": 0,
+     "rejected": 0,
+     "stale": 0,
+     "validated": 0
+    },
+    "pending": 5,
+    "terminal": 1310,
+    "tracked_routes": 1315,
+    "transitions_cumulative": {
+     "decode_failed": 0,
+     "deferred": 165,
+     "discovered": 1315,
+     "exact_quoted": 149,
+     "provider_failed": 2350,
+     "queue_expired": 496,
+     "queued": 3004,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 3169
+    }
+   },
+   "pool_retention": {
+    "active_pools": 9305,
+    "awaiting_validation_pools": 5,
+    "dormant_by_dex": {
+     "DAMM-V2": 54,
+     "Meteora-DLMM": 242,
+     "Raydium-CLMM": 993,
+     "Raydium-CPMM": 61
+    },
+    "dormant_by_reason": {
+     "hygiene_mint_rejected": 1350
+    },
+    "dormant_pools": 1350,
+    "previously_profitable_pools": 0,
+    "recently_updated_pools": 0
+   },
+   "queued_exact_quotes": 2500,
+   "quote_jobs_submitted": 2500
+  },
+  {
+   "timestamp_unix_ns": 1798546449082288000,
+   "candidate_lifecycle": {
+    "discovered_total": 1315,
+    "invariant_holds": true,
+    "occupancy": {
+     "decode_failed": 0,
+     "deferred": 5,
+     "discovered": 0,
+     "exact_quoted": 77,
+     "provider_failed": 1233,
+     "queue_expired": 0,
+     "queued": 0,
+     "rejected": 0,
+     "stale": 0,
+     "validated": 0
+    },
+    "pending": 5,
+    "terminal": 1310,
+    "tracked_routes": 1315,
+    "transitions_cumulative": {
+     "decode_failed": 0,
+     "deferred": 195,
+     "discovered": 1315,
+     "exact_quoted": 149,
+     "provider_failed": 2350,
+     "queue_expired": 496,
+     "queued": 3004,
+     "rejected": 1,
+     "stale": 0,
+     "validated": 3199
+    }
+   },
+   "pool_retention": {
+    "active_pools": 9305,
+    "awaiting_validation_pools": 5,
+    "dormant_by_dex": {
+     "DAMM-V2": 54,
+     "Meteora-DLMM": 242,
+     "Raydium-CLMM": 993,
+     "Raydium-CPMM": 61
+    },
+    "dormant_by_reason": {
+     "hygiene_mint_rejected": 1350
+    },
+    "dormant_pools": 1350,
+    "previously_profitable_pools": 0,
+    "recently_updated_pools": 0
+   },
+   "queued_exact_quotes": 2500,
+   "quote_jobs_submitted": 2500
+  }
+ ],
+ "slots": [
+  487386908,
+  487386913,
+  487386914,
+  487386923,
+  487386923,
+  487386927,
+  487386929,
+  487386931,
+  487386931,
+  487386933,
+  487386943,
+  487386952,
+  487386953,
+  487386957,
+  487386963,
+  487386964,
+  487386965,
+  487386978,
+  487386982,
+  487386989,
+  487386989,
+  487386993,
+  487386998,
+  487387002,
+  487387009,
+  487387013,
+  487387014,
+  487387016,
+  487387026,
+  487387030,
+  487387035,
+  487387037,
+  487387040,
+  487387054,
+  487387055,
+  487387062,
+  487387067,
+  487387072,
+  487387075,
+  487387087,
+  487387087,
+  487387104,
+  487387104,
+  487387104,
+  487387111,
+  487387114,
+  487387123,
+  487387129,
+  487387133,
+  487387135,
+  487387141,
+  487387142,
+  487387141,
+  487387152,
+  487387152,
+  487387171,
+  487387171,
+  487387172,
+  487387171,
+  487387187,
+  487387187,
+  487387187,
+  487387197,
+  487387201,
+  487387206,
+  487387206,
+  487387209,
+  487387210,
+  487387217,
+  487387219,
+  487387231,
+  487387232,
+  487387251,
+  487389904,
+  487389905,
+  487389915,
+  487389922,
+  487389928,
+  487389928,
+  487389928,
+  487389941,
+  487389942,
+  487389947,
+  487389947,
+  487389948,
+  487389948,
+  487389949,
+  487389956,
+  487389966,
+  487389967,
+  487389967,
+  487389967,
+  487389971,
+  487389975,
+  487389979,
+  487389986,
+  487389985,
+  487389986,
+  487389991,
+  487389995,
+  487389991,
+  487389998,
+  487390000,
+  487390007,
+  487390012,
+  487390013,
+  487390016,
+  487390020,
+  487390022,
+  487390022,
+  487390034,
+  487390037,
+  487390042,
+  487390045,
+  487390042,
+  487390049,
+  487390050,
+  487390061,
+  487390065,
+  487390060,
+  487390072,
+  487390073,
+  487390075,
+  487390078,
+  487390079,
+  487390080,
+  487390077,
+  487390086,
+  487390086,
+  487390087,
+  487390089,
+  487390097,
+  487390097,
+  487390097,
+  487390102,
+  487390116,
+  487390122,
+  487390133,
+  487390137,
+  487390137,
+  487390138,
+  487390147,
+  487390148,
+  487390151,
+  487390163,
+  487390164,
+  487390173,
+  487390177,
+  487390177,
+  487390172
+ ],
+ "best_loan_examples": [],
+ "n_route_reevaluated_with_net": 149,
+ "n_with_gross": 149,
+ "slot_min": 487386908,
+ "slot_max": 487390177,
+ "final_candidate_lifecycle": {
+  "discovered_total": 1315,
+  "invariant_holds": true,
+  "occupancy": {
+   "decode_failed": 0,
+   "deferred": 5,
+   "discovered": 0,
+   "exact_quoted": 77,
+   "provider_failed": 1233,
+   "queue_expired": 0,
+   "queued": 0,
+   "rejected": 0,
+   "stale": 0,
+   "validated": 0
+  },
+  "pending": 5,
+  "terminal": 1310,
+  "tracked_routes": 1315,
+  "transitions_cumulative": {
+   "decode_failed": 0,
+   "deferred": 195,
+   "discovered": 1315,
+   "exact_quoted": 149,
+   "provider_failed": 2350,
+   "queue_expired": 496,
+   "queued": 3004,
+   "rejected": 1,
+   "stale": 0,
+   "validated": 3199
+  }
+ },
+ "final_pool_retention": {
+  "active_pools": 9305,
+  "awaiting_validation_pools": 5,
+  "dormant_by_dex": {
+   "DAMM-V2": 54,
+   "Meteora-DLMM": 242,
+   "Raydium-CLMM": 993,
+   "Raydium-CPMM": 61
+  },
+  "dormant_by_reason": {
+   "hygiene_mint_rejected": 1350
+  },
+  "dormant_pools": 1350,
+  "previously_profitable_pools": 0,
+  "recently_updated_pools": 0
+ },
+ "final_discovery_funnel_pools_venues": {
+  "x": {
+   "DAMM-V2": {
+    "decode_ok": 0,
+    "decode_rejected": {},
+    "duplicates_skipped": 0,
+    "final_pools": 2946,
+    "hydration_missing": 0,
+    "hygiene_allowlist_dropped": 0,
+    "hygiene_classic_token2022": 0,
+    "hygiene_mint_rejected": 54,
+    "local_filter_dropped": 0,
+    "program_validated": 0,
+    "raw_rows": 0,
+    "selection_cap_dropped": 0,
+    "selection_dedupe_dropped": 0,
+    "truncated": 0,
+    "vault_dust": 0,
+    "vault_empty": 0,
+    "vault_unchecked_kept": 0,
+    "vault_unknown_kept": 0
+   },
+   "Meteora-DLMM": {
+    "decode_ok": 0,
+    "decode_rejected": {},
+    "duplicates_skipped": 0,
+    "final_pools": 4757,
+    "hydration_missing": 0,
+    "hygiene_allowlist_dropped": 0,
+    "hygiene_classic_token2022": 0,
+    "hygiene_mint_rejected": 242,
+    "local_filter_dropped": 0,
+    "program_validated": 0,
+    "raw_rows": 0,
+    "selection_cap_dropped": 0,
+    "selection_dedupe_dropped": 0,
+    "truncated": 0,
+    "vault_dust": 0,
+    "vault_empty": 0,
+    "vault_unchecked_kept": 0,
+    "vault_unknown_kept": 0
+   },
+   "Raydium-CLMM": {
+    "decode_ok": 0,
+    "decode_rejected": {},
+    "duplicates_skipped": 0,
+    "final_pools": 1007,
+    "hydration_missing": 0,
+    "hygiene_allowlist_dropped": 0,
+    "hygiene_classic_token2022": 0,
+    "hygiene_mint_rejected": 993,
+    "local_filter_dropped": 0,
+    "program_validated": 0,
+    "raw_rows": 0,
+    "selection_cap_dropped": 0,
+    "selection_dedupe_dropped": 0,
+    "truncated": 0,
+    "vault_dust": 0,
+    "vault_empty": 0,
+    "vault_unchecked_kept": 0,
+    "vault_unknown_kept": 0
+   },
+   "Raydium-CPMM": {
+    "decode_ok": 0,
+    "decode_rejected": {},
+    "duplicates_skipped": 0,
+    "final_pools": 595,
+    "hydration_missing": 0,
+    "hygiene_allowlist_dropped": 0,
+    "hygiene_classic_token2022": 0,
+    "hygiene_mint_rejected": 61,
+    "local_filter_dropped": 0,
+    "program_validated": 0,
+    "raw_rows": 0,
+    "selection_cap_dropped": 0,
+    "selection_dedupe_dropped": 0,
+    "truncated": 0,
+    "vault_dust": 0,
+    "vault_empty": 0,
+    "vault_unchecked_kept": 0,
+    "vault_unknown_kept": 0
+   }
+  }
+ },
+ "final_scheduler": {
+  "capacity": 128,
+  "coalesced_total": 8,
+  "dispatched_total": 2500,
+  "execution_p50_us": 58,
+  "execution_p95_us": 3792368,
+  "execution_p99_us": 7012153,
+  "expired_total": 496,
+  "full_total": 22713333,
+  "in_flight": 0,
+  "max_window": 128,
+  "min_window": 8,
+  "obsolete_total": 0,
+  "pending": 0,
+  "per_family_cap": 8,
+  "scheduler_wait_p50_us": 47568,
+  "scheduler_wait_p95_us": 27281005,
+  "scheduler_wait_p99_us": 29912988,
+  "ttl_ms": 30000,
+  "window": 8
+ }
+}

@@ -65,6 +65,7 @@ type LoopAccountBuild = (FlashArbAccounts, Vec<ExpectedWalletTokenAccount>);
 /// depend on them via `loop_account_index`. The Clock sysvar is skipped
 /// (it changes every slot and would dirty every loop); unknown keys affect
 /// nothing. Unaffected loops are not re-evaluated this cycle.
+#[tracing::instrument(skip_all)]
 pub(crate) fn affected_loop_indices(
     dirty_keys: &HashSet<Pubkey>,
     loop_account_index: &std::collections::HashMap<Pubkey, Vec<usize>>,
@@ -792,6 +793,11 @@ impl Bot {
         let mut pending_subscribe: Vec<Pubkey> = Vec::new();
         let mut pending_subscribe_set: HashSet<Pubkey> = HashSet::new();
         let mut deferred_loop_indices: Vec<usize> = Vec::new();
+        let mut slot_skew_micro_batch_remaining = if self.slot_skew_recovery_enabled {
+            self.slot_skew_micro_batch_max
+        } else {
+            0
+        };
         // Per-cycle cap for repetitive per-loop warnings: routine
         // state churn across hundreds of loops must not flood the log.
         let mut loop_warn_budget: u32 = 0;
@@ -979,6 +985,42 @@ impl Bot {
                 Ok(accounts) => Ok(accounts),
                 Err(err) if is_incoherent_snapshot_error(&err) => {
                     Metrics::inc(&self.metrics.incoherent_refreshes_total);
+                    if slot_skew_micro_batch_remaining > 0 {
+                        let mut dep_keys: Vec<Pubkey> = bootstrap_keys
+                            .iter()
+                            .chain(discovered_keys_all.iter())
+                            .copied()
+                            .collect();
+                        dep_keys.sort_unstable();
+                        dep_keys.dedup();
+                        let mut lagging =
+                            self.store
+                                .lagging_keys(&dep_keys, clock.slot, self.max_slot_skew);
+                        if !lagging.is_empty() && lagging.len() <= slot_skew_micro_batch_remaining {
+                            slot_skew_micro_batch_remaining -= lagging.len();
+                            lagging.push(solana_sdk::sysvar::clock::ID);
+                            let micro_started = Instant::now();
+                            if self.apply_fetched_accounts(&lagging).is_ok() {
+                                let fresh_clock = self.clock_from_store().unwrap_or(clock);
+                                let micro_ms = micro_started.elapsed().as_millis() as u64;
+                                if let Ok(recovered) =
+                                    self.build_loop_accounts(loop_def, fresh_clock, wallet)
+                                {
+                                    info!(
+                                        pool_a = %loop_def.pool_a,
+                                        pool_b = %loop_def.pool_b,
+                                        slot_skew_recovered_keys = lagging.len().saturating_sub(1),
+                                        slot_skew_micro_batch_ms = micro_ms,
+                                        "0ms slot-skew micro-batch recovered loop in current cycle"
+                                    );
+                                    clock = fresh_clock;
+                                    ready_loops.push((loop_def.clone(), recovered.0));
+                                    ready_receive_accounts.push(recovered.1);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     for key in bootstrap_keys.iter().chain(discovered_keys_all.iter()) {
                         if pending_hydrate_set.insert(*key) {
                             pending_hydrate.push(*key);
@@ -1018,10 +1060,15 @@ impl Bot {
             // provider session before any quoting happens. Unadmitted
             // keys stay untracked and are retried next cycle through
             // the discovery cache.
-            const MAX_DISCOVERY_SUBSCRIBE_PER_CYCLE: usize = 256;
+            const DEFAULT_DISCOVERY_SUBSCRIBE_PER_CYCLE: usize = 256;
+            let max_discovery_subscribe = std::env::var("BOT_DISCOVERY_SUBSCRIBE_BATCH")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .map(|v| v.clamp(1, 1024))
+                .unwrap_or(DEFAULT_DISCOVERY_SUBSCRIBE_PER_CYCLE);
             let subscribe_batch: Vec<Pubkey> = pending_subscribe
                 .iter()
-                .take(MAX_DISCOVERY_SUBSCRIBE_PER_CYCLE)
+                .take(max_discovery_subscribe)
                 .copied()
                 .collect();
             if subscribe_batch.len() < pending_subscribe.len() {
@@ -1031,8 +1078,14 @@ impl Bot {
                     "discovery subscription batch capped for this cycle; remainder deferred"
                 );
             }
+            let subscribe_started = Instant::now();
             match self.feed.subscribe(&subscribe_batch) {
                 Ok(()) => {
+                    info!(
+                        count = subscribe_batch.len(),
+                        subscribe_ms = subscribe_started.elapsed().as_millis() as u64,
+                        "discovery WebSocket batch subscribed"
+                    );
                     self.track_keys(&subscribe_batch);
                 }
                 Err(err)
@@ -1074,8 +1127,10 @@ impl Bot {
                     pending_hydrate.push(reserve.key);
                 }
             }
+            let hydrate_started = Instant::now();
             match self.fetcher.fetch_accounts(&pending_hydrate) {
                 Ok(snapshots) => {
+                    let hydrate_ms = hydrate_started.elapsed().as_millis() as u64;
                     let mut hydrated_count = 0usize;
                     for snapshot in snapshots {
                         let update = AccountUpdate {
@@ -1103,6 +1158,7 @@ impl Bot {
                     debug!(
                         requested = pending_hydrate.len(),
                         hydrated = hydrated_count,
+                        hydrate_ms,
                         "batch-hydrated newly discovered loop dependencies"
                     );
                     if hydrated_count > 0 {
@@ -1267,6 +1323,25 @@ impl Bot {
                     {
                         match validate_wallet_token_account_set(wallet, &expected, &by_key) {
                             Ok((ata_setup_instructions, temporary_token_accounts)) => {
+                                self.ata_inventory.observe_snapshots(&expected, &by_key);
+                                // Wallet must fund any genuinely missing ATA
+                                // creations (rent-exempt lamports). This is
+                                // an execution-readiness gate, not a profit
+                                // deduction: route selection already happened
+                                // rent-free upstream.
+                                if let Err(error) = self
+                                    .ata_inventory
+                                    .ensure_setup_funded(&ata_setup_instructions)
+                                {
+                                    warn!(
+                                        pool_a = %loop_def.pool_a,
+                                        pool_b = %loop_def.pool_b,
+                                        error = %error,
+                                        "loop rejected before execution: wallet cannot fund missing ATA creation"
+                                    );
+                                    cycle_had_error = true;
+                                    continue;
+                                }
                                 accounts.ata_setup_instructions = ata_setup_instructions;
                                 accounts.temporary_token_accounts = temporary_token_accounts;
                                 verified_loops.push((loop_def, accounts));
@@ -2449,7 +2524,12 @@ impl Bot {
             .into_iter()
             .map(|snapshot| (snapshot.pubkey, snapshot))
             .collect();
-        validate_wallet_token_account_set(wallet, expected, &by_key)
+        let (setup, temporary) = validate_wallet_token_account_set(wallet, expected, &by_key)?;
+        self.ata_inventory.observe_snapshots(expected, &by_key);
+        self.ata_inventory
+            .ensure_setup_funded(&setup)
+            .map_err(ArbError::Protocol)?;
+        Ok((setup, temporary))
     }
 
     fn build_multi_hop_accounts(

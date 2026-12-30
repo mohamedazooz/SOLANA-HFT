@@ -10,6 +10,7 @@
 //! submission, simulates before every submission, and engages the kill switch
 //! after repeated consecutive failures instead of retrying blindly.
 
+mod ata_inventory;
 mod audit;
 mod bootstrap;
 mod bot;

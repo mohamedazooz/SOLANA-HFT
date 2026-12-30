@@ -7,10 +7,28 @@ use super::super::providers::WeightedRotation;
 use super::super::*;
 use super::config::ws_connection_capacity_available;
 
+/// Map the validated config commitment to the transport commitment. The
+/// scanner must not re-read `WS_COMMITMENT` from the environment here: the
+/// single source of truth is `arb_config::Config` (env overrides reject
+/// unknown values, and `validate` rejects processed for live modes).
+pub(super) fn commitment_config_for(
+    commitment: arb_config::WsCommitment,
+) -> solana_sdk::commitment_config::CommitmentConfig {
+    match commitment {
+        arb_config::WsCommitment::Confirmed => {
+            solana_sdk::commitment_config::CommitmentConfig::confirmed()
+        }
+        arb_config::WsCommitment::Processed => {
+            solana_sdk::commitment_config::CommitmentConfig::processed()
+        }
+    }
+}
+
 pub(super) fn connect_ws_shard(
     ws_urls: &[String],
     weighted: bool,
     rotation: &mut WeightedRotation,
+    commitment: solana_sdk::commitment_config::CommitmentConfig,
 ) -> ArbResult<SolanaWebSocketProvider> {
     let endpoints = if !weighted || ws_urls.len() <= 1 {
         ws_urls.to_vec()
@@ -25,7 +43,17 @@ pub(super) fn connect_ws_shard(
         }
         endpoints
     };
-    SolanaWebSocketProvider::connect(endpoints)
+    SolanaWebSocketProvider::connect_with_capacity_and_commitment(endpoints, 16_384, commitment)
+}
+
+/// Provider per-connection subscription cap (JSON-RPC -32006). Providers
+/// enforce this independently of our bucket rate: a 1,000-key shard where
+/// the connection cap is lower can never subscribe on one connection, no
+/// matter how long the ACK wait. The scanner responds by splitting the
+/// shard across fresh connections (bounded, see entry.rs) rather than
+/// assuming a specific cap value.
+pub(super) fn is_too_many_subscriptions_error(message: &str) -> bool {
+    message.contains("Too many subscriptions") || message.contains("-32006")
 }
 
 pub(crate) fn wait_for_ws_shard_confirmations<F>(
@@ -170,6 +198,7 @@ pub(super) fn try_subscribe_ws_account_key(
     max_connections: usize,
     feeds: &mut Vec<SolanaWebSocketProvider>,
     feed_shard_sizes: &mut Vec<usize>,
+    commitment: solana_sdk::commitment_config::CommitmentConfig,
 ) -> Option<usize> {
     if feeds.is_empty() {
         return None;
@@ -206,7 +235,7 @@ pub(super) fn try_subscribe_ws_account_key(
         return None;
     }
 
-    let mut feed = match connect_ws_shard(ws_urls, weighted, rotation) {
+    let mut feed = match connect_ws_shard(ws_urls, weighted, rotation, commitment) {
         Ok(feed) => feed,
         Err(error) => {
             eprintln!(

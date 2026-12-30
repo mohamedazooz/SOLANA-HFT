@@ -529,15 +529,15 @@ impl DexAdapter for AmmV4Adapter {
         let spot_price_x64 =
             arb_math::mul_div_floor(u128::from(out_reserve), 1u128 << 64, u128::from(in_reserve))
                 .ok();
-        let price_impact_bps = match (execution_price_x64, spot_price_x64) {
-            (Some(exec), Some(spot)) if spot > 0 && exec <= spot => {
-                let diff = spot - exec;
-                diff.checked_mul(10_000)
-                    .and_then(|s| s.checked_add(spot / 2))
-                    .map(|r| (r / spot) as i32)
-            }
-            _ => None,
-        };
+        // Pure fee-excluded reserve spot move (aligned with CPMM, DAMM v2, and Pump).
+        let price_impact_bps = in_reserve
+            .checked_add(after_fee)
+            .zip(out_reserve.checked_sub(amount_out))
+            .and_then(|(new_in, new_out)| {
+                let post_spot_x64 =
+                    arb_math::price_x64_from_ratio(u128::from(new_out), u128::from(new_in))?;
+                arb_math::price_impact_bps_from_prices(post_spot_x64, spot_price_x64?)
+            });
         if price_impact_bps.is_none() || execution_price_x64.is_none() {
             return Err(ArbError::Risk(RiskRejection::PoolState(format!(
                 "pool {pool}: AMM v4 quote could not measure execution price or impact"
@@ -886,6 +886,8 @@ mod tests {
         assert_eq!(quote.protocol_fee, 3);
         assert_eq!(quote.fee, 22);
         assert_eq!(quote.fee_mint, fx.coin);
+        // Pure fee-excluded spot move: pre=1_980_000/990_000, post=1_960_250/999_975 -> 198 bps floor.
+        assert_eq!(quote.price_impact_bps, Some(198));
         quote
             .validate_exact_in(10_000, &fx.coin, &fx.pc, SwapForY::X_TO_Y)
             .expect("shared exact-in validation");
@@ -919,6 +921,8 @@ mod tests {
         assert_eq!(quote.amount_out, 3);
         assert_eq!(quote.fee, 1);
         assert_eq!(quote.protocol_fee, 0);
+        // Fee is 33.3% (1 of 3 raw units), but pure curve spot move on 2 units is 0 bps.
+        assert_eq!(quote.price_impact_bps, Some(0));
     }
 
     #[test]

@@ -889,15 +889,16 @@ impl DexAdapter for StableAdapter {
         let spot_price_x64 =
             arb_math::mul_div_floor(u128::from(out_reserve), 1u128 << 64, u128::from(in_reserve))
                 .ok();
-        let price_impact_bps = match (execution_price_x64, spot_price_x64) {
-            (Some(exec), Some(spot)) if spot > 0 && exec <= spot => {
-                let diff = spot - exec;
-                diff.checked_mul(10_000)
-                    .and_then(|s| s.checked_add(spot / 2))
-                    .map(|r| (r / spot) as i32)
-            }
-            _ => None,
-        };
+        // Exclude swap fee (`after_fee`) when measuring price impact against spot.
+        let curve_execution_price_x64 =
+            arb_math::mul_div_floor(u128::from(amount_out), 1u128 << 64, u128::from(after_fee))
+                .ok();
+        let price_impact_bps =
+            curve_execution_price_x64
+                .zip(spot_price_x64)
+                .and_then(|(curve_exec, spot)| {
+                    arb_math::price_impact_bps_from_prices(curve_exec, spot)
+                });
         if price_impact_bps.is_none() || execution_price_x64.is_none() {
             return Err(ArbError::Risk(RiskRejection::PoolState(format!(
                 "pool {pool}: Stable AMM quote could not measure execution price or impact"

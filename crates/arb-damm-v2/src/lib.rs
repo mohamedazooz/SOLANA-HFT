@@ -10,8 +10,9 @@
 //!   ceiling-scaled dynamic fee. See [`fees`] and [`swap_math`] for the
 //!   source mapping. No unique upstream commit pin is recorded: Pool
 //!   `INIT_SPACE` 1104 matches both release 0.2.5 (`5398b5c`) and 0.2.6
-//!   (`ebaab5e`), while RateLimiter quoting matches neither (0.2.5 applies a
-//!   volume limiter; 0.2.6 charges the cliff; this adapter rejects the mode).
+//!   (`ebaab5e`). RateLimiter quoting follows 0.2.6 (deployed on mainnet
+//!   2026-12-23 per Meteora's changelog): the mode is deprecated and removed
+//!   from the program, and existing pools charge the cliff numerator flat.
 //!   Do not treat a guessed SHA as a pin.
 //! - This adapter is pure: it reads only from the supplied [`SnapshotView`]
 //!   and never opens an RPC/WebSocket connection.
@@ -79,7 +80,7 @@ const EVENT_AUTHORITY_SEED: &[u8] = b"__event_authority";
 /// authority and program accounts. Per the cp-amm IDL above, `swap2` uses the
 /// same `SwapCtx` fixed list, in the same order, as the legacy `swap` — so the
 /// account order is unchanged by the migration (no remaining accounts are
-/// appended for non-RateLimiter pools).
+/// appended; cp-amm 0.2.6 also dropped the RateLimiter sysvar account).
 pub const SWAP_INSTRUCTION_ACCOUNTS: usize = 14;
 
 /// `2^64` scaling of DAMM v2's Q64.64 sqrt-price representation.
@@ -1193,21 +1194,9 @@ impl DexAdapter for DammV2Adapter {
         }
 
         let state = self.decode_pool_snapshot(view.require(pool)?)?;
-        // Defense in depth: quote-time rejects RateLimiter pools (see
-        // `fees::FeeParams::base_fee_numerator`), but a fabricated or stale
-        // `ProtocolQuote` must not glide past build time either. The `swap2`
-        // emitted below carries no remaining accounts, while on-chain
-        // RateLimiter swaps require the instructions sysvar first among the
-        // remaining accounts (and are single-swap constrained), so fail
-        // closed here instead of building an instruction the program only
-        // rejects (or misprices) at execution. Reject-only: RateLimiter
-        // support via `swap2` remaining accounts is out of scope.
-        if state.fees.base_fee_mode == fees::BASE_FEE_MODE_RATE_LIMITER {
-            return Err(ArbError::Protocol(format!(
-                "pool {pool} uses RateLimiter base-fee mode; refusing to build \
-                 the swap2 instruction for it (re-quote required)"
-            )));
-        }
+        // RateLimiter pools build like any other pool: cp-amm 0.2.6 removed
+        // the limiter, so `swap2` needs no instructions sysvar and imposes
+        // no single-swap-per-pool constraint (see `fees::base_fee_numerator`).
         if !quote.required_accounts.iter().any(|key| key == pool) {
             return Err(ArbError::Protocol(
                 "quote was not produced for this pool".into(),
@@ -1639,10 +1628,10 @@ mod tests {
     }
 
     #[test]
-    fn build_swap_instruction_rejects_rate_limiter_pools() {
-        // RateLimiter is the deprecated base-fee mode rejected at quote time
-        // (`fees::base_fee_numerator`); orthogonal to collect-fee mode, so it
-        // must reject at build time for every collect-fee mode too.
+    fn build_swap_instruction_allows_rate_limiter_pools() {
+        // cp-amm 0.2.6 removed the rate limiter: existing RateLimiter pools
+        // charge the cliff fee flat and `swap2` needs no instructions
+        // sysvar, so they build like any other pool for every collect mode.
         for collect_fee_mode in [
             state::COLLECT_FEE_MODE_BOTH_TOKEN,
             state::COLLECT_FEE_MODE_ONLY_B,
@@ -1650,7 +1639,7 @@ mod tests {
         ] {
             let (adapter, pool, view, quote) =
                 builder_guard_fixture(collect_fee_mode, fees::BASE_FEE_MODE_RATE_LIMITER);
-            let err = adapter
+            let ix = adapter
                 .build_swap_instruction(
                     &pool,
                     &view,
@@ -1660,11 +1649,9 @@ mod tests {
                     &Pubkey::new_unique(),
                     &Pubkey::new_unique(),
                 )
-                .expect_err("RateLimiter pool must reject at build time");
-            assert!(
-                err.to_string().contains("RateLimiter"),
-                "unexpected error: {err}"
-            );
+                .expect("RateLimiter pool must build post-0.2.6");
+            assert_eq!(ix.accounts.len(), SWAP_INSTRUCTION_ACCOUNTS);
+            assert_eq!(ix.data.len(), 25);
         }
 
         // Supported collect-fee modes on a supported base-fee mode must

@@ -41,13 +41,14 @@
     SCAN_MIN_VOLUME_24H_USD (process env wins over the param).
 #>
 param(
-    [int]$MeteoraPageSize = 500,
-    [int]$RaydiumPageSize = 200,
+    [int]$MeteoraPageSize = 100,
+    [int]$RaydiumPageSize = 100,
     [int]$MaxPages = 0,
     [int]$WatchSeconds = 5,
     [decimal]$MinTvlUsd = 50000,
     [decimal]$MinVolume24hUsd = 5000,
-    [int]$MaxPoolFeeBps = 250
+    [int]$MaxPoolFeeBps = 30,
+    [switch]$InventoryOnly
 )
 
 # PowerShell 7 is required for bounded parallel API pagination. Relay parameters
@@ -63,6 +64,7 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
         '-MinTvlUsd', $MinTvlUsd,
         '-MinVolume24hUsd', $MinVolume24hUsd,
         '-MaxPoolFeeBps', $MaxPoolFeeBps)
+    if ($InventoryOnly) { $pwshArgs += '-InventoryOnly' }
     & $pwsh.Source @pwshArgs
     exit $LASTEXITCODE
 }
@@ -109,6 +111,20 @@ function Try-ToDecimal {
     try { return [decimal]$Value } catch { return $null }
 }
 
+# Extract Meteora fee in bps from `pool_config.base_fee_pct` (percentage points: 0.04 => 4 bps, 2.0 => 200 bps).
+function Get-MeteoraFeeBps {
+    param($Pool)
+    if ($null -eq $Pool) { return $null }
+    $pct = $null
+    if ($null -ne $Pool.pool_config -and $null -ne $Pool.pool_config.base_fee_pct) {
+        $pct = Try-ToDecimal $Pool.pool_config.base_fee_pct
+    } elseif ($null -ne $Pool.base_fee_percentage) {
+        $pct = Try-ToDecimal $Pool.base_fee_percentage
+    }
+    if ($null -eq $pct -or $pct -lt 0) { return $null }
+    return [decimal]$pct * 100
+}
+
 # True when a present TVL/volume/fee field violates the configured boundary.
 # Absent or unparsable fields do not reject here; exact on-chain adapter
 # validation remains authoritative before any quote.
@@ -124,14 +140,15 @@ function Test-PoolFilteredOut {
 
 # Discovery-only ordering metadata (never a profit/sizing input): weight TVL
 # plus up to 4x-TVl of 24h volume so active pools outrank dormant deep pools.
+# Unified USD TVL-only rank across all venues (matches universe.rs depth_rank).
+# Volume still gates admission via MinVolume24hUsd, so deeper pools always outrank
+# active shallow pools instead of letting high-turnover dust distort ordering.
 function Get-WeightedRank {
     param($TvlValue, $VolumeValue)
+    $null = $VolumeValue
     $tvl = Try-ToDecimal $TvlValue
     if ($null -eq $tvl -or $tvl -le 0) { return 0 }
-    $volume = Try-ToDecimal $VolumeValue
-    if ($null -eq $volume -or $volume -lt 0) { $volume = [decimal]0 }
-    $cappedVolume = [Math]::Min($volume, $tvl * 4)
-    return To-Rank ($tvl + $cappedVolume)
+    return To-Rank $tvl
 }
 
 # Raydium v3 feeRate is venue-version dependent (fraction vs bps-like integer
@@ -157,6 +174,97 @@ function To-Rank {
     }
 }
 
+# --- Discovery transport policies (mirror universe.rs DataApiPacer) ---
+# Global 10 req/s pacing for *.meteora.ag hosts, per-host circuit breakers
+# (5 failures -> 30s open), page cache (DISCOVERY_PAGE_CACHE_TTL_SECS,
+# default 300, cap 3600), retryable-only retries (429/5xx/transport) with
+# exponential backoff + deterministic jitter honoring Retry-After.
+# Script-scope state covers the sequential fetch paths; the parallel page
+# path uses per-item launch staggering (runspaces cannot share this state).
+$script:MeteoraLastCallUtc = @{}
+$script:ApiBreakers = @{}
+$script:PageCache = @{}
+$script:PageCacheTtlSec = 300
+try {
+    $ttlRaw = [Environment]::GetEnvironmentVariable('DISCOVERY_PAGE_CACHE_TTL_SECS')
+    if ($ttlRaw) { $script:PageCacheTtlSec = [Math]::Min([Math]::Max([int]$ttlRaw, 0), 3600) }
+} catch { }
+
+function Get-ApiHostKey {
+    param([string]$Uri)
+    try { return ([uri]$Uri).Host.ToLowerInvariant() } catch { return '' }
+}
+
+function Test-BreakerOpen {
+    param([string]$HostKey)
+    if (-not $HostKey) { return $false }
+    $entry = $script:ApiBreakers[$HostKey]
+    if ($null -eq $entry) { return $false }
+    return ([DateTime]::UtcNow -lt $entry.OpenUntil)
+}
+
+function Register-BreakerFailure {
+    param([string]$HostKey)
+    if (-not $HostKey) { return }
+    $entry = $script:ApiBreakers[$HostKey]
+    if ($null -eq $entry) {
+        $entry = @{ Failures = 0; OpenUntil = [DateTime]::MinValue }
+        $script:ApiBreakers[$HostKey] = $entry
+    }
+    $entry.Failures++
+    if ($entry.Failures -ge 5) { $entry.OpenUntil = [DateTime]::UtcNow.AddSeconds(30) }
+}
+
+function Register-BreakerSuccess {
+    param([string]$HostKey)
+    if (-not $HostKey) { return }
+    $entry = $script:ApiBreakers[$HostKey]
+    if ($null -ne $entry) { $entry.Failures = 0; $entry.OpenUntil = [DateTime]::MinValue }
+}
+
+function Assert-MeteoraPacing {
+    param([string]$Uri)
+    $hostKey = Get-ApiHostKey $Uri
+    if (-not $hostKey.EndsWith('meteora.ag')) { return }
+    $last = $script:MeteoraLastCallUtc[$hostKey]
+    if ($null -ne $last) {
+        $waitMs = 100 - ([DateTime]::UtcNow - $last).TotalMilliseconds
+        if ($waitMs -gt 0) { Start-Sleep -Milliseconds ([int][Math]::Ceiling($waitMs)) }
+    }
+    $script:MeteoraLastCallUtc[$hostKey] = [DateTime]::UtcNow
+}
+
+function Get-RetryDelayMs {
+    param([int]$Attempt, [string]$Uri, $Exception)
+    try {
+        $resp = $Exception.Response
+        if ($null -ne $resp) {
+            $ra = $resp.Headers['Retry-After']
+            if ($ra) {
+                $secs = 0
+                if ([int]::TryParse([string]$ra, [ref]$secs)) {
+                    return [int][Math]::Min($secs * 1000, 60000)
+                }
+            }
+        }
+    } catch { }
+    $baseMs = [Math]::Min(250 * [Math]::Pow(2, $Attempt - 1), 8000)
+    $sum = 0
+    foreach ($ch in $Uri.ToCharArray()) { $sum += [int]$ch }
+    $jitterMs = ($sum + $Attempt * 7919) % 250
+    return [int]($baseMs + $jitterMs)
+}
+
+function Test-RetryableApiError {
+    param($Exception)
+    try {
+        $status = [int]$Exception.Response.StatusCode
+        return ($status -eq 429 -or $status -ge 500)
+    } catch {
+        return $true
+    }
+}
+
 function Invoke-JsonWithRetry {
     param(
         [Parameter(Mandatory = $true)][string]$Uri,
@@ -164,17 +272,38 @@ function Invoke-JsonWithRetry {
         [int]$MaxAttempts = 4
     )
 
+    $hostKey = Get-ApiHostKey $Uri
+    if ($script:PageCacheTtlSec -gt 0) {
+        $cached = $script:PageCache[$Uri]
+        if ($null -ne $cached -and (([DateTime]::UtcNow - $cached.At).TotalSeconds -le $script:PageCacheTtlSec)) {
+            return $cached.Value
+        }
+    }
+    if (Test-BreakerOpen $hostKey) {
+        throw "Circuit breaker open for host $hostKey; discovery source temporarily unavailable"
+    }
     $lastError = $null
     for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
         try {
+            Assert-MeteoraPacing $Uri
             # Avoid retaining a broken keep-alive socket between API pages.
-            return Invoke-RestMethod -Uri $Uri -TimeoutSec $TimeoutSec -DisableKeepAlive -ErrorAction Stop
+            $response = Invoke-RestMethod -Uri $Uri -TimeoutSec $TimeoutSec -DisableKeepAlive -ErrorAction Stop
+            Register-BreakerSuccess $hostKey
+            if ($script:PageCacheTtlSec -gt 0) {
+                $script:PageCache[$Uri] = @{ At = [DateTime]::UtcNow; Value = $response }
+            }
+            return $response
         } catch {
             $lastError = $_.Exception.Message
+            if (-not (Test-RetryableApiError $_.Exception)) {
+                Register-BreakerFailure $hostKey
+                throw "Non-retryable API error for $Uri`: $($_.Exception.Message)"
+            }
+            Register-BreakerFailure $hostKey
             if ($attempt -lt $MaxAttempts) {
-                $delay = [Math]::Min(2 * [Math]::Pow(2, $attempt - 1), 15)
-                Write-Warning "API request failed (attempt $attempt/$MaxAttempts); retrying in $delay seconds"
-                Start-Sleep -Seconds ([int]$delay)
+                $delayMs = Get-RetryDelayMs $attempt $Uri $_.Exception
+                Write-Warning "API request failed (attempt $attempt/$MaxAttempts); retrying in ${delayMs}ms"
+                Start-Sleep -Milliseconds $delayMs
             }
         }
     }
@@ -227,6 +356,10 @@ function Invoke-ParallelJsonPages {
         $page = [int]$_
         $template = $using:UriTemplate
         $uri = $template.Replace('{page}', [string]$page)
+        # Launch staggering approximates the global *.meteora.ag 10 req/s
+        # pacing (100ms spacing) across runspaces that cannot share the
+        # sequential pacer state.
+        Start-Sleep -Milliseconds ((($page % 4) * 100))
         $response = $null
         $lastError = $null
         for ($attempt = 1; $attempt -le 4; $attempt++) {
@@ -235,8 +368,24 @@ function Invoke-ParallelJsonPages {
                 break
             } catch {
                 $lastError = $_.Exception.Message
+                $status = 0
+                try { $status = [int]$_.Exception.Response.StatusCode } catch { }
+                if ($status -ne 0 -and $status -ne 429 -and $status -lt 500) {
+                    throw "Page $page failed with non-retryable status $status`: $($_.Exception.Message)"
+                }
                 if ($attempt -lt 4) {
-                    Start-Sleep -Seconds ([int][Math]::Min(2 * [Math]::Pow(2, $attempt - 1), 15))
+                    $raSecs = 0
+                    $delayMs = [int][Math]::Min(250 * [Math]::Pow(2, $attempt - 1), 8000)
+                    try {
+                        $ra = $_.Exception.Response.Headers['Retry-After']
+                        if ($ra -and [int]::TryParse([string]$ra, [ref]$raSecs)) {
+                            $delayMs = [Math]::Min($raSecs * 1000, 60000)
+                        }
+                    } catch { }
+                    $sum = 0
+                    foreach ($ch in $uri.ToCharArray()) { $sum += [int]$ch }
+                    $delayMs += ($sum + $attempt * 7919) % 250
+                    Start-Sleep -Milliseconds $delayMs
                 }
             }
         }
@@ -287,7 +436,8 @@ $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path
 $dotenvPath = Join-Path $repoRoot '.env'
 $dotenvLoaded = 0
 $dotenvSecretsSkipped = 0
-$blockedEnvKeyPattern = '(?i)(PRIVATE|SECRET|SEED|MNEMONIC|KEYPAIR|^TELEGRAM_|^WALLET_|^JWT_|^SENTINEL_WS_SECRET$|^DBI_)'
+# Unified with scanner env.rs is_blocked_dotenv_key (DBI_ substring also covers JITO_DBI_UUID).
+$blockedEnvKeyPattern = '(?i)(PRIVATE|SECRET|SEED|MNEMONIC|KEYPAIR|DBI_|^TELEGRAM_|^WALLET_|^JWT_|^SENTINEL_WS_SECRET$)'
 if (Test-Path -LiteralPath $dotenvPath) {
     $lineNumber = 0
     foreach ($line in [System.IO.File]::ReadAllLines($dotenvPath)) {
@@ -333,6 +483,9 @@ if ($env:APP_MODE -notin @('shadow', 'read-only') -or
 Write-Host "Loaded repo .env variables: $dotenvLoaded; sensitive/unneeded variables skipped: $dotenvSecretsSkipped (values redacted); cluster=mainnet-beta; mode=$($env:APP_MODE); live_submit=false; signer=disabled."
 
 $pools = [System.Collections.Generic.List[object]]::new()
+# Optional-source failures (mirrors universe.rs source_failures): any entry
+# here flips coverage.complete to false, but never aborts the other venues.
+$sourceFailures = [System.Collections.Generic.List[string]]::new()
 $reserves = [System.Collections.Generic.List[object]]::new()
 
 Write-Host 'Discovering Meteora DLMM pools...'
@@ -387,12 +540,17 @@ foreach ($pageResult in $meteoraPageResponses) {
         if (-not $seenMeteoraIds.Add([string]$pool.address)) { $meteoraDuplicatesSkipped++; continue }
         $volume24h = $null
         if ($null -ne $pool.volume) { $volume24h = $pool.volume.'24h' }
-        if (Test-PoolFilteredOut -TvlValue $pool.tvl -VolumeValue $volume24h -FeeBpsValue $null) { continue }
+        $feeBps = Get-MeteoraFeeBps $pool
+        if (Test-PoolFilteredOut -TvlValue $pool.tvl -VolumeValue $volume24h -FeeBpsValue $feeBps) { continue }
+        $binStep = $null
+        if ($null -ne $pool.pool_config -and $null -ne $pool.pool_config.bin_step) { $binStep = [int]$pool.pool_config.bin_step }
         $pools.Add([pscustomobject]@{
             key = [string]$pool.address
             mint_x = [string]$pool.token_x.address
             mint_y = [string]$pool.token_y.address
             dex = 'Meteora-DLMM'
+            fee_bps = $(if ($null -ne $feeBps) { [double]$feeBps } else { $null })
+            bin_step = $binStep
             rank = (Get-WeightedRank -TvlValue $pool.tvl -VolumeValue $volume24h)
         })
     }
@@ -412,6 +570,7 @@ $dammTruncatedByMaxPages = $false
 $dammDuplicatesSkipped = 0
 $dammPagesFetched = 0
 $seenDammIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+$dammPageResponses = [System.Collections.Generic.List[object]]::new()
 try {
     $firstDamm = Invoke-JsonWithRetry -Uri "https://damm-v2.datapi.meteora.ag/pools?page=1&page_size=$dammPageSize" -TimeoutSec 30
     $dammAvailable = $true
@@ -424,7 +583,6 @@ try {
         $dammTruncatedByMaxPages = $true
         Write-Warning "Meteora DAMM v2 inventory truncated by MaxPages cap: API reports $dammReportedPages pages; MaxPages=$MaxPages (rerun without -MaxPages for exhaustive pagination)"
     }
-    $dammPageResponses = [System.Collections.Generic.List[object]]::new()
     $dammPageResponses.Add([pscustomobject]@{ Page = 1; Response = $firstDamm })
     if ($dammPages -gt 1) {
         Write-Host "Fetching Meteora DAMM v2 pages 2-$dammPages with bounded parallelism (4 workers)..."
@@ -452,6 +610,19 @@ try {
         if ($dammNextPage -gt $dammReportedPages) { $dammReportedPages = $dammNextPage }
     }
     $dammComplete = $dammComplete -and -not $dammTruncatedByMaxPages
+} catch {
+    # Optional source (mirrors universe.rs): degrade to incomplete coverage
+    # and keep already-fetched pages; a DAMM-V2 failure must never block
+    # DLMM/Raydium discovery or discard pages already fetched.
+    $sourceFailures.Add("DAMM-V2: $_")
+    if ($dammAvailable) {
+        $dammComplete = $false
+        Write-Warning "Meteora DAMM v2 pagination degraded after $dammPagesFetched fetched page(s) (pages_reported=$dammReportedPages); continuing with partial DAMM-V2 inventory (complete=false): $_"
+    } else {
+        Write-Warning "DAMM v2 inventory unavailable: $_"
+    }
+}
+if ($dammPageResponses.Count -gt 0) {
     foreach ($pageResult in $dammPageResponses) {
         $dammPagesScanned++
         $response = $pageResult.Response
@@ -461,27 +632,20 @@ try {
             if (-not $seenDammIds.Add([string]$pool.address)) { $dammDuplicatesSkipped++; continue }
             $volume24h = $null
             if ($null -ne $pool.volume) { $volume24h = $pool.volume.'24h' }
-            if (Test-PoolFilteredOut -TvlValue $pool.tvl -VolumeValue $volume24h -FeeBpsValue $null) { continue }
+            $feeBps = Get-MeteoraFeeBps $pool
+            if (Test-PoolFilteredOut -TvlValue $pool.tvl -VolumeValue $volume24h -FeeBpsValue $feeBps) { continue }
             $pools.Add([pscustomobject]@{
                 key = [string]$pool.address
                 mint_x = [string]$pool.token_x.address
                 mint_y = [string]$pool.token_y.address
                 dex = 'DAMM-V2'
                 program_id = 'cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG'
+                fee_bps = $(if ($null -ne $feeBps) { [double]$feeBps } else { $null })
                 rank = (Get-WeightedRank -TvlValue $pool.tvl -VolumeValue $volume24h)
             })
         }
     }
     Write-Host "Meteora DAMM v2 pagination: pages_scanned=$dammPagesScanned pages_reported=$dammReportedPages complete=$dammComplete truncated_by_max_pages=$dammTruncatedByMaxPages duplicates_skipped=$dammDuplicatesSkipped unique_pools=$($seenDammIds.Count)"
-} catch {
-    # First-page failure = source unavailable (existing warn-and-continue
-    # convention for this optional venue). Any failure after a page was
-    # fetched is a mid-pagination failure: abort loudly (non-zero exit)
-    # instead of proceeding with a partial inventory.
-    if ($dammAvailable) {
-        throw "Meteora DAMM v2 pagination failed mid-inventory after $dammPagesFetched fetched page(s) (pages_reported=$dammReportedPages); refusing a partial inventory: $_"
-    }
-    Write-Warning "DAMM v2 inventory unavailable: $_"
 }
 
 Write-Host 'Discovering Meteora DLMM-Pro pools...'
@@ -507,13 +671,15 @@ try {
             if (-not $seenDlmmProIds.Add([string]$pool.address)) { $dlmmProDuplicatesSkipped++; continue }
             $volume24h = $null
             if ($null -ne $pool.volume) { $volume24h = $pool.volume.'24h' }
-            if (Test-PoolFilteredOut -TvlValue $pool.tvl -VolumeValue $volume24h -FeeBpsValue $null) { continue }
+            $feeBps = Get-MeteoraFeeBps $pool
+            if (Test-PoolFilteredOut -TvlValue $pool.tvl -VolumeValue $volume24h -FeeBpsValue $feeBps) { continue }
             $pools.Add([pscustomobject]@{
                 key = [string]$pool.address
                 mint_x = [string]$pool.token_x.address
                 mint_y = [string]$pool.token_y.address
                 dex = 'DLMM-Pro'
                 program_id = 'dPro1D5wiqnGMH8vMDG23jh35btTHoWdyqXjqkqxe8n'
+                fee_bps = $(if ($null -ne $feeBps) { [double]$feeBps } else { $null })
                 rank = (Get-WeightedRank -TvlValue $pool.tvl -VolumeValue $volume24h)
             })
         }
@@ -527,10 +693,15 @@ try {
         Write-Warning "Meteora DLMM-Pro inventory truncated by MaxPages cap: fetched $dlmmProPagesScanned full page(s) at the $MaxPages-page cap and further pages may exist (rerun without -MaxPages for exhaustive pagination)"
     }
 } catch {
+    # Optional source (mirrors universe.rs): partial pages already added to
+    # $pools stay; coverage degrades to incomplete instead of aborting.
+    $sourceFailures.Add("DLMM-Pro: $_")
+    $dlmmProComplete = $false
     if ($dlmmProPagesScanned -gt 0) {
-        throw "Meteora DLMM-Pro pagination failed mid-inventory after $dlmmProPagesScanned page(s); refusing a partial inventory: $_"
+        Write-Warning "Meteora DLMM-Pro pagination degraded after $dlmmProPagesScanned page(s); continuing with partial inventory (complete=false): $_"
+    } else {
+        Write-Warning "DLMM-Pro inventory unavailable; continuing without it: $_"
     }
-    Write-Warning "DLMM-Pro inventory unavailable; continuing without it: $_"
 }
 Write-Host "Meteora DLMM-Pro pagination: pages_scanned=$dlmmProPagesScanned complete=$dlmmProComplete truncated_by_max_pages=$dlmmProTruncatedByMaxPages duplicates_skipped=$dlmmProDuplicatesSkipped unique_pools=$($seenDlmmProIds.Count) available=$dlmmProAvailable"
 
@@ -579,16 +750,22 @@ try {
                 mint_y = [string]$pool.pool_token_mints[1]
                 dex = 'DAMM-V1'
                 program_id = 'Eo7WjKq67rjJQSZxS6z3YkapzY3eMj6Xy8X5EQVn5UaB'
+                fee_bps = $(if ($null -ne $feeBps) { [double]$feeBps } else { $null })
                 rank = (Get-WeightedRank -TvlValue $tvl -VolumeValue $volume24h)
             })
         }
         if ($rows.Count -lt 200) { $dammV1Complete = $true; break }
     }
 } catch {
+    # Optional source (mirrors universe.rs): partial pages already added to
+    # $pools stay; coverage degrades to incomplete instead of aborting.
+    $sourceFailures.Add("DAMM-V1: $_")
+    $dammV1Complete = $false
     if ($dammV1PagesScanned -gt 0) {
-        throw "Meteora DAMM v1 pagination failed mid-inventory after $dammV1PagesScanned page(s); refusing a partial inventory: $_"
+        Write-Warning "Meteora DAMM v1 pagination degraded after $dammV1PagesScanned page(s); continuing with partial inventory (complete=false): $_"
+    } else {
+        Write-Warning "DAMM v1 inventory unavailable; continuing without it: $_"
     }
-    Write-Warning "DAMM v1 inventory unavailable; continuing without it: $_"
 }
 Write-Host "Meteora DAMM v1 pagination: pages_scanned=$dammV1PagesScanned complete=$dammV1Complete truncated_by_max_pages=$dammV1TruncatedByMaxPages duplicates_skipped=$dammV1DuplicatesSkipped unique_pools=$($seenDammV1Ids.Count) available=$dammV1Available"
 
@@ -648,6 +825,7 @@ foreach ($raydiumSort in @('liquidity', 'volume24h')) {
                 dex = $dex
                 program_id = [string]$pool.programId
                 has_dynamic_fee = [bool]$pool.hasDynamicFee
+                fee_bps = $(if ($null -ne $feeBps) { [double]$feeBps } else { $null })
                 rank = (Get-WeightedRank -TvlValue $pool.tvl -VolumeValue $volume24h)
             })
         }
@@ -696,18 +874,31 @@ if ($reserves.Count -eq 0) { throw 'No Kamino reserve metrics were returned for 
 Write-Host "Kamino markets queried=$marketCount; unique reserve accounts=$($reserves.Count)"
 
 $inventoryPath = Join-Path $env:TEMP 'solana-hft-multi-dex-inventory.json'
+# Global (key, dex) dedupe before writing (mirrors universe.rs
+# dedupe_inventory_pools): per-source sets cannot stop the same key
+# entering under two dex labels.
+$globalSeenPoolKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+$dedupedPools = [System.Collections.Generic.List[object]]::new()
+$globalDuplicatesSkipped = 0
+foreach ($pool in @($pools)) {
+    $dedupeKey = "$($pool.key)|$($pool.dex)"
+    if ($globalSeenPoolKeys.Add($dedupeKey)) { $dedupedPools.Add($pool) } else { $globalDuplicatesSkipped++ }
+}
+$pools = $dedupedPools
 $poolCountsByDex = [ordered]@{}
 foreach ($group in @($pools | Group-Object dex)) { if ($group.Name) { $poolCountsByDex[$group.Name] = $group.Count } }
 $raydiumComplete = @($raydiumCoverage.Values | Where-Object { -not $_.complete }).Count -eq 0
-# Complete means the walk terminated on an empty/short/last page, not on
-# the operator cap. Unavailable optional venues (DLMM-Pro/DAMM v1 first-
-# page failure) do not flip the overall flag, matching their existing
-# warn-and-continue convention; a cap truncation of an available source
-# does. Mid-pagination failures above abort before this point.
-$inventoryComplete = $meteoraComplete -and $dammComplete -and $raydiumComplete -and ((-not $dlmmProAvailable) -or $dlmmProComplete) -and ((-not $dammV1Available) -or $dammV1Complete)
+# Complete means every source walk terminated on an empty/short/last page
+# with no recorded failures (mirrors universe.rs: complete =
+# source_failures.is_empty()). Optional-source failures degrade to
+# complete=false with the failure named in source_failures; they never
+# abort the run. DLMM/Raydium/Kamino failures remain fatal above.
+$inventoryComplete = $meteoraComplete -and $dammComplete -and $raydiumComplete -and $dlmmProComplete -and $dammV1Complete -and ($sourceFailures.Count -eq 0)
 $coverage = [ordered]@{
     cluster = 'mainnet-beta'
     complete = $inventoryComplete
+    source_failures = @($sourceFailures)
+    global_duplicates_skipped = $globalDuplicatesSkipped
     configured_max_pages = $MaxPages
     meteora_dlmm = [ordered]@{ pages_scanned = $meteoraPages; pages_reported = $meteoraReportedPages; complete = $meteoraComplete; truncated_by_max_pages = $meteoraTruncatedByMaxPages; duplicates_skipped = $meteoraDuplicatesSkipped }
     meteora_damm_v2 = [ordered]@{ available = $dammAvailable; pages_scanned = $dammPagesScanned; pages_reported = $dammReportedPages; complete = $dammComplete; truncated_by_max_pages = $dammTruncatedByMaxPages; duplicates_skipped = $dammDuplicatesSkipped }
@@ -715,16 +906,27 @@ $coverage = [ordered]@{
     meteora_damm_v1 = [ordered]@{ available = $dammV1Available; pages_scanned = $dammV1PagesScanned; complete = $dammV1Complete; truncated_by_max_pages = $dammV1TruncatedByMaxPages; duplicates_skipped = $dammV1DuplicatesSkipped }
     raydium_duplicates_skipped = $raydiumDuplicatesSkipped
     pool_filters = [ordered]@{ min_tvl_usd = [double]$MinTvlUsd; min_volume24h_usd = [double]$MinVolume24hUsd; max_pool_fee_bps = $MaxPoolFeeBps }
+    rank_unit = 'usd_tvl'
+    sort_priority = 'lowest_fee_bps_first_then_highest_usd_tvl'
     raydium = $raydiumCoverage
     raydium_unsupported_program_pools_skipped = $raydiumUnsupportedProgramCounts
     pools_collected = $pools.Count
     pools_by_dex = $poolCountsByDex
 }
+# Fee-first ordering: lowest known fee_bps comes first, then tightest bin_step (continuous curves = 0),
+# tie-broken by highest USD TVL.
+$sortedPools = @(
+    $pools | Sort-Object `
+        @{ Expression = { if ($null -eq $_.fee_bps) { 1 } else { 0 } }; Ascending = $true }, `
+        @{ Expression = { if ($null -eq $_.fee_bps) { [double]::MaxValue } else { [double]$_.fee_bps } }; Ascending = $true }, `
+        @{ Expression = { if ($null -eq $_.bin_step) { 0 } else { [int]$_.bin_step } }; Ascending = $true }, `
+        @{ Expression = { [decimal]$_.rank }; Descending = $true }
+)
 $inventory = [ordered]@{
     coverage = $coverage
     generated_at_utc = [DateTime]::UtcNow.ToString('o')
     kamino_markets_scanned = $marketCount
-    pools = $pools.ToArray()
+    pools = $sortedPools
     reserves = $reserves.ToArray()
 }
 $json = ConvertTo-Json -InputObject $inventory -Depth 8
@@ -757,6 +959,10 @@ Write-Host "Bot pagination env: DISCOVERY_MAX_PAGES=$MaxPages (0=unlimited/exhau
 $env:SCAN_MIN_POOL_TVL_USD = $MinTvlUsd.ToString([System.Globalization.CultureInfo]::InvariantCulture)
 $env:SCAN_MIN_VOLUME_24H_USD = $MinVolume24hUsd.ToString([System.Globalization.CultureInfo]::InvariantCulture)
 Write-Host "Bot pool-filter env: SCAN_MIN_POOL_TVL_USD=$MinTvlUsd SCAN_MIN_VOLUME_24H_USD=$MinVolume24hUsd (0=disabled)"
+if ($InventoryOnly) {
+    Write-Host "InventoryOnly complete: wrote $inventoryPath"
+    exit 0
+}
 Write-Host 'Targeted Mainnet mode: selected API inventory only; full getProgramAccounts discovery skipped; every quote still rehydrates live accounts.'
 Set-Location $repoRoot
 $ErrorActionPreference = 'Continue'

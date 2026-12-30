@@ -107,6 +107,52 @@ impl Engine {
         self.priority_fee_for_compute_unit_limit(compute_unit_limit, writable, head_slot)
     }
 
+    /// Like [`Self::resolve_priority_fee_quote`] but also returns the
+    /// estimate's provenance (source label + fallback/stale flags) for the
+    /// unified `FeeSnapshot`. The landed-observation estimator is read
+    /// directly so `observed_v1` / `stale` / `fallback` is never relabeled.
+    pub(crate) fn resolve_priority_fee_quote_detailed(
+        &self,
+        writable: &[solana_pubkey::Pubkey],
+        compute_unit_limit: u32,
+        head_slot: u64,
+    ) -> ArbResult<(u64, String, arb_strategy::FeeFallbackFlags)> {
+        let fee =
+            self.priority_fee_for_compute_unit_limit(compute_unit_limit, writable, head_slot)?;
+        let (source, flags) = if let Some(estimator) = &self.v1_priority_estimator {
+            match estimator.estimate(writable, head_slot).source {
+                "observed_v1" => (
+                    "observed_v1_landed_totals".to_string(),
+                    arb_strategy::FeeFallbackFlags::default(),
+                ),
+                "stale" => (
+                    "stale_landed_totals_fallback".to_string(),
+                    arb_strategy::FeeFallbackFlags {
+                        priority_stale: true,
+                        priority_fallback: true,
+                        ..arb_strategy::FeeFallbackFlags::default()
+                    },
+                ),
+                _ => (
+                    "landed_totals_fallback".to_string(),
+                    arb_strategy::FeeFallbackFlags {
+                        priority_fallback: true,
+                        ..arb_strategy::FeeFallbackFlags::default()
+                    },
+                ),
+            }
+        } else {
+            (
+                "configured_flat_fallback".to_string(),
+                arb_strategy::FeeFallbackFlags {
+                    priority_fallback: true,
+                    ..arb_strategy::FeeFallbackFlags::default()
+                },
+            )
+        };
+        Ok((fee, source, flags))
+    }
+
     /// Resolve the V1 total priority fee. Pure with respect to RPC.
     pub(crate) fn priority_fee_for_compute_unit_limit(
         &self,

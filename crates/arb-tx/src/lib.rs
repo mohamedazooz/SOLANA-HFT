@@ -42,6 +42,15 @@ use solana_sdk::hash::Hash;
 use solana_sdk::signature::Signature;
 use solana_system_interface::instruction as system_instruction;
 
+pub mod ata_inventory;
+pub use ata_inventory::{
+    assumed_token_account_space, close_token_account_instruction, dedupe_requirements,
+    derive_ata_address, dust_disposal_worthwhile, rent_exempt_lamports, AtaAccountingMetrics,
+    AtaFundingError, AtaInventory, AtaInventoryEntry, AtaKey, AtaRequirement, AtaSetupPlan,
+    DustCleanupPlan, DustCleanupPolicy, DustDecision, DustKeepReason, CLASSIC_TOKEN_PROGRAM_ID,
+    TOKEN_2022_PROGRAM_ID, WSOL_MINT as WRAPPED_SOL_MINT,
+};
+
 /// Highest transaction version this workspace builds (SIMD-0385). Pass this
 /// value as `maxSupportedTransactionVersion` on every RPC method that parses
 /// transactions (`getTransaction`, `getBlock`, `blockSubscribe`).
@@ -205,6 +214,52 @@ pub fn signature_fee(
         u64::from(sealed.num_signatures).saturating_add(count_precompile_signatures(instructions));
     sigs.checked_mul(lamports_per_signature)
         .ok_or_else(|| ArbError::from(arb_errors::MathError::MulOverflow))
+}
+
+/// Validate a [`arb_strategy::FeeSnapshot`] against a composed V1
+/// transaction: the snapshot's base fee must equal the signature fee
+/// recomputed from the actual composed instructions (required signers +
+/// precompile verifications), its billed signature count must match, and
+/// its absolute priority fee / tip must equal what composition committed
+/// to. This is the builder-side half of optimizer↔builder fee equality;
+/// any mismatch rejects instead of silently repricing after optimization.
+pub fn validate_fee_snapshot(
+    snapshot: &arb_strategy::FeeSnapshot,
+    composed: &ComposedFlashArb,
+    payer: &Pubkey,
+    lamports_per_signature: u64,
+    max_lamports_per_signature: u64,
+) -> ArbResult<()> {
+    let billed = count_required_signers(payer, &composed.instructions)
+        .saturating_add(count_precompile_signatures(&composed.instructions));
+    if snapshot.signature_count != billed {
+        return Err(ArbError::Risk(
+            arb_errors::RiskRejection::TransactionConstraints(format!(
+                "fee snapshot billed signature count {} != composed billed signatures {billed} \
+                 (required signers + precompile verifications)",
+                snapshot.signature_count
+            )),
+        ));
+    }
+    let recomputed_base = estimate_signature_fee(
+        payer,
+        &composed.instructions,
+        lamports_per_signature,
+        max_lamports_per_signature,
+    )?;
+    if recomputed_base != composed.network_fee_lamports {
+        return Err(ArbError::Risk(
+            arb_errors::RiskRejection::TransactionConstraints(format!(
+                "composed network fee {recomputed_base} != recorded {}",
+                composed.network_fee_lamports
+            )),
+        ));
+    }
+    snapshot.validate_against(
+        composed.network_fee_lamports,
+        composed.priority_fee_lamports,
+        composed.tip_lamports,
+    )
 }
 
 /// Signer allowlist policy enforced before any signing key touches a transaction (Phase 5 §10.2).
@@ -2409,6 +2464,73 @@ mod tests {
             20_000,
             "payer + 3 precompile signatures"
         );
+    }
+
+    #[test]
+    fn fee_snapshot_matches_composed_transaction_exactly() {
+        let payer = Pubkey::new_unique();
+        // Payer + 1 co-signer + 2 ed25519 verifications = 4 billed signatures.
+        let instructions = vec![
+            Instruction::new_with_bytes(
+                CLOCK_ID,
+                &[1],
+                vec![AccountMeta::new_readonly(Pubkey::new_unique(), true)],
+            ),
+            Instruction::new_with_bytes(ED25519_PROGRAM_ID, &[2, 0], vec![]),
+        ];
+        let composed = ComposedFlashArb {
+            instructions,
+            borrow_index: 0,
+            priority_fee_lamports: 25_000,
+            tip_lamports: 1_000,
+            network_fee_lamports: 20_000,
+        };
+        let snapshot = arb_strategy::FeeSnapshot::v1(arb_strategy::V1FeeSnapshotParams {
+            lamports_per_signature: 5_000,
+            billed_signature_count: 4,
+            priority_fee_lamports: 25_000,
+            jito_tip_lamports: 1_000,
+            bundle_enabled: true,
+            compute_unit_limit: Some(400_000),
+            priority_fee_source: "test".to_string(),
+            jito_tip_source: "test".to_string(),
+            observation_timestamp_ms: 0,
+            fallback_flags: arb_strategy::FeeFallbackFlags::default(),
+            base_fee_defaulted: true,
+        })
+        .unwrap();
+        // Optimizer↔builder equality holds for the exact snapshot.
+        assert!(validate_fee_snapshot(&snapshot, &composed, &payer, 5_000, 10_000).is_ok());
+        // Any post-optimization fee change is rejected until repriced.
+        let tampered_tip = snapshot.with_jito_tip(2_000, "tampered");
+        assert!(validate_fee_snapshot(&tampered_tip, &composed, &payer, 5_000, 10_000).is_err());
+        let tampered_priority = snapshot.with_priority_fee(26_000, "tampered");
+        assert!(
+            validate_fee_snapshot(&tampered_priority, &composed, &payer, 5_000, 10_000).is_err()
+        );
+        // Wrong billed-signature count (e.g. precompiles forgotten) rejects.
+        let undercounted = arb_strategy::FeeSnapshot::v1(arb_strategy::V1FeeSnapshotParams {
+            billed_signature_count: 2,
+            ..snapshot_params_for_test()
+        })
+        .unwrap();
+        assert!(validate_fee_snapshot(&undercounted, &composed, &payer, 5_000, 10_000).is_err());
+    }
+
+    fn snapshot_params_for_test() -> arb_strategy::V1FeeSnapshotParams {
+        arb_strategy::V1FeeSnapshotParams {
+            lamports_per_signature: 5_000,
+            billed_signature_count: 4,
+            priority_fee_lamports: 25_000,
+            jito_tip_lamports: 1_000,
+            bundle_enabled: true,
+            compute_unit_limit: Some(400_000),
+            priority_fee_source: "test".to_string(),
+            jito_tip_source: "test".to_string(),
+            observation_timestamp_ms: 0,
+            fallback_flags: arb_strategy::FeeFallbackFlags::default(),
+            base_fee_defaulted: true,
+        }
     }
 
     #[test]

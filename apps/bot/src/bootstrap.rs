@@ -147,6 +147,7 @@ pub(crate) fn bootstrap(
     args: &Args,
     audit: Arc<crate::audit::AuditLogger>,
 ) -> ArbResult<Option<Runtime>> {
+    let warmup_started_at = Instant::now();
     if let Some(reason) = &args.kill_switch_engage {
         let cfg = Config::load_or_default(args.config.as_deref())?;
         let path = cfg
@@ -444,16 +445,24 @@ pub(crate) fn bootstrap(
             reason: "required: configure one primary WebSocket endpoint".into(),
         }));
     };
+    let ws_commitment = match config.runtime.ws_commitment {
+        arb_config::WsCommitment::Confirmed => CommitmentConfig::confirmed(),
+        arb_config::WsCommitment::Processed => CommitmentConfig::processed(),
+    };
     info!(
         websocket_providers = ws_endpoints.len(),
         websocket_primary = %redacted_url(primary_ws_endpoint),
         pipeline_capacity = config.runtime.pipeline_capacity,
+        ws_commitment = ?config.runtime.ws_commitment,
         "WebSocket pubsub endpoints configured (HTTP RPC pool remains separate)"
     );
     // The scanner is WebSocket-only: no Yellowstone/gRPC worker or reserved
     // gRPC queue capacity is started in this runtime.
-    let feed =
-        crate::feed::ShardedAccountFeed::connect(ws_endpoints, config.runtime.pipeline_capacity)?;
+    let feed = crate::feed::ShardedAccountFeed::connect_with_commitment(
+        ws_endpoints,
+        config.runtime.pipeline_capacity,
+        ws_commitment,
+    )?;
 
     let keypair = match config.signer_backend {
         SignerBackend::FileKeypair => {
@@ -807,6 +816,62 @@ pub(crate) fn bootstrap(
         .collect();
     let kill_switch_file_for_tg = config.runtime.kill_switch_file.as_ref().map(PathBuf::from);
     let kill_switch_for_tg = kill_switch.clone_handle();
+
+    // Wallet ATA inventory: fetch existing SPL/Token-2022 accounts and
+    // identify missing ATAs for the configured universe (loop loan mints,
+    // flash-reserve mints, pool mints). Best-effort at startup: a fetch
+    // failure logs a warning and the per-cycle fresh snapshot validation
+    // in `cycle.rs` remains authoritative for execution. Rent tracked
+    // here is never deducted from route profitability.
+    let ata_universe_mints: Vec<Pubkey> = {
+        let mut mints: Vec<Pubkey> = loops.iter().map(|loop_def| loop_def.loan_mint).collect();
+        mints.extend(flash_reserves.iter().map(|reserve| reserve.mint));
+        for pool in &pool_universe {
+            mints.push(pool.mint_x);
+            mints.push(pool.mint_y);
+        }
+        mints
+    };
+    let ata_universe =
+        crate::ata_inventory::resolve_universe_requirements(wallet, &ata_universe_mints, &|keys| {
+            fetcher
+                .fetch_accounts(keys)
+                .map_err(|error| error.to_string())
+        });
+    let ata_inventory_manager = Arc::new(crate::ata_inventory::AtaInventoryManager::new(
+        wallet,
+        rpc_urls.clone(),
+        ata_universe,
+    ));
+    match ata_inventory_manager.refresh_from_rpc() {
+        Ok(metrics) => {
+            info!(
+                active_ata_count = metrics.active_ata_count,
+                dust_token_accounts = metrics.dust_token_accounts,
+                wallet_locked_rent_lamports = metrics.wallet_locked_rent_lamports,
+                missing_ata_creation_funding_lamports =
+                    metrics.missing_ata_creation_funding_lamports,
+                "wallet ATA inventory loaded at startup"
+            );
+            match ata_inventory_manager
+                .dust_cleanup_plan(arb_tx::BASE_FEE_LAMPORTS_PER_SIGNATURE)
+            {
+                Ok(plan) => info!(
+                    closable_empty_accounts = plan.closing.len(),
+                    estimated_recoverable_rent_lamports = plan.expected_recovered_lamports,
+                    kept_accounts = plan.kept.len(),
+                    "dust cleanup plan computed (plan only; nothing submitted or closed automatically)"
+                ),
+                Err(error) => {
+                    warn!(error = %error, "dust cleanup planning failed at startup; continuing without a plan")
+                }
+            }
+        }
+        Err(error) => {
+            warn!(error = %error, "wallet ATA inventory startup fetch failed; continuing with empty inventory (per-cycle snapshot validation stays authoritative)")
+        }
+    }
+
     let bot = Bot {
         transport,
         fetcher,
@@ -855,6 +920,7 @@ pub(crate) fn bootstrap(
         realized_pnl_ledger,
         risk_ledger,
         wallet,
+        ata_inventory: Arc::clone(&ata_inventory_manager),
         jito_bundle_enabled: config.jito.bundle_enabled,
         jito_block_engine_url: config.jito.block_engine_url.clone(),
         jito_tip_accounts,
@@ -885,6 +951,9 @@ pub(crate) fn bootstrap(
         max_runtime: args.max_runtime_secs.map(Duration::from_secs),
         search_started_at: Instant::now(),
         budget_exhausted_at: None,
+        max_slot_skew: config.risk.max_slot_skew,
+        slot_skew_recovery_enabled: config.runtime.slot_skew_recovery_enabled,
+        slot_skew_micro_batch_max: config.runtime.slot_skew_micro_batch_max,
     };
     let initial_snapshot = bot.dashboard_snapshot(0);
     if let Ok(mut tg) = bot.telegram.lock() {
@@ -896,6 +965,12 @@ pub(crate) fn bootstrap(
     }
 
     let cycle_limit = if args.once { Some(1) } else { args.max_cycles };
+    info!(
+        warmup_total_ms = warmup_started_at.elapsed().as_millis() as u64,
+        loops = bot.loops.len(),
+        tracked_accounts = bot.tracked_keys.len(),
+        "bot warmup completed"
+    );
     Ok(Some(Runtime {
         bot,
         blockhash_source,
@@ -908,6 +983,7 @@ pub(crate) fn bootstrap(
 /// Rank configured HTTP RPC endpoints by `getMultipleAccounts` health and
 /// ascending round-trip latency so the fastest working endpoint leads the
 /// failover pool instead of a lagging or broken `getMultipleAccounts` node.
+#[tracing::instrument(skip_all)]
 fn rank_rpc_urls_by_health_and_latency(urls: &[String], timeout: Duration) -> Vec<String> {
     let probes: Vec<(usize, String, bool, u128)> = std::thread::scope(|scope| {
         let handles: Vec<_> = urls

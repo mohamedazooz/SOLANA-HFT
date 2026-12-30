@@ -21,6 +21,14 @@ pub(super) struct QuoteTask {
     pub(super) route_index: usize,
     pub(super) revision: u64,
     pub(super) candidate: Candidate,
+    /// When the task was actually submitted to the worker channel. Set by
+    /// the dispatcher immediately before `try_submit`; the worker measures
+    /// channel queue-wait as `started_at - submitted_at`, separately from
+    /// execution time.
+    pub(super) submitted_at: Instant,
+    /// Time spent in the priority scheduler before dispatch (route-dirty to
+    /// worker-submission latency attributable to scheduling, not execution).
+    pub(super) scheduler_wait_us: u64,
 }
 
 pub(super) struct QuoteResult {
@@ -28,6 +36,10 @@ pub(super) struct QuoteResult {
     pub(super) revision: u64,
     pub(super) evaluation: Value,
     pub(super) duration_us: u64,
+    /// Worker-measured channel wait: dequeue time minus submission time.
+    pub(super) queue_wait_us: u64,
+    /// Scheduler wait carried from dispatch (see `QuoteTask`).
+    pub(super) scheduler_wait_us: u64,
 }
 
 pub(super) enum QuoteSubmitError {
@@ -91,7 +103,12 @@ pub(super) fn start_quote_workers(
     let worker_count = worker_count.clamp(1, 8);
     let (job_sender, job_receiver) =
         crossbeam_channel::bounded::<QuoteTask>(configured_quote_queue_capacity());
-    let (result_sender, result_receiver) = crossbeam_channel::unbounded::<QuoteResult>();
+    // Bounded results: a backed-up event loop must exert backpressure on
+    // workers instead of accumulating unbounded completed evaluations.
+    // Workers block on send; the event loop drains results every turn, and
+    // a dropped receiver (shutdown) makes send fail so workers exit.
+    let (result_sender, result_receiver) =
+        crossbeam_channel::bounded::<QuoteResult>(configured_quote_queue_capacity());
     let jobs_started = Arc::new(AtomicU64::new(0));
     let jobs_completed = Arc::new(AtomicU64::new(0));
     let mut workers = Vec::with_capacity(worker_count);
@@ -112,25 +129,47 @@ pub(super) fn start_quote_workers(
                 while let Ok(task) = jobs.recv() {
                     jobs_started.fetch_add(1, Ordering::Relaxed);
                     let started_at = Instant::now();
-                    let evaluation = evaluate_candidate(
-                        &rpc_urls,
-                        &task.candidate,
-                        dex_router.as_ref(),
-                        flash_source.as_ref(),
-                        max_price_impact_limit_bps,
-                        max_staleness_slots,
-                        account_store.as_ref(),
-                        observed_ws_account_keys.as_ref(),
+                    let queue_wait_us = u64::try_from(
+                        started_at
+                            .saturating_duration_since(task.submitted_at)
+                            .as_micros(),
                     )
-                    .unwrap_or_else(|error| {
-                        serde_json::json!({
+                    .unwrap_or(u64::MAX);
+                    let scheduler_wait_us = task.scheduler_wait_us;
+                    // A panic inside one evaluation must not kill the worker
+                    // thread and strand its route in-flight forever: recover
+                    // and synthesize a rejection the harvest loop classifies.
+                    let evaluation = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                        || {
+                            evaluate_candidate(
+                                &rpc_urls,
+                                &task.candidate,
+                                dex_router.as_ref(),
+                                flash_source.as_ref(),
+                                max_price_impact_limit_bps,
+                                max_staleness_slots,
+                                account_store.as_ref(),
+                                observed_ws_account_keys.as_ref(),
+                            )
+                        },
+                    )) {
+                        Ok(Ok(value)) => value,
+                        Ok(Err(error)) => serde_json::json!({
                             "status": "quote_rejected",
                             "loan_mint": task.candidate.loan_mint,
                             "pool_a": task.candidate.pool_a,
                             "pool_b": task.candidate.pool_b,
                             "reason": error.to_string()
-                        })
-                    });
+                        }),
+                        Err(_) => serde_json::json!({
+                            "status": "quote_rejected",
+                            "rejection_code": "worker_panic",
+                            "loan_mint": task.candidate.loan_mint,
+                            "pool_a": task.candidate.pool_a,
+                            "pool_b": task.candidate.pool_b,
+                            "reason": "quote worker panicked; recovered without losing the route"
+                        }),
+                    };
                     let duration_us =
                         u64::try_from(started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
                     jobs_completed.fetch_add(1, Ordering::Relaxed);
@@ -140,6 +179,8 @@ pub(super) fn start_quote_workers(
                             revision: task.revision,
                             evaluation,
                             duration_us,
+                            queue_wait_us,
+                            scheduler_wait_us,
                         })
                         .is_err()
                     {
@@ -221,6 +262,13 @@ pub(super) fn has_atomic_exact_quote(evaluation: &Value) -> bool {
 }
 
 pub(super) fn route_quote_covers_update(evaluation: &Value, update_slot: u64) -> bool {
+    // An update slot of 0 means "no dependency update was ever observed for
+    // this route" (unknown), not "covered at the genesis slot". Treating
+    // unknown as covered would preserve a possibly stale coherent quote at
+    // watch cutoff instead of queueing the fail-closed HTTP final pass.
+    if update_slot == 0 {
+        return false;
+    }
     evaluation
         .get("status")
         .and_then(Value::as_str)

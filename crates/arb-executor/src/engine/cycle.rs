@@ -18,7 +18,6 @@ use arb_strategy::costs::WSOL_MINT;
 use arb_strategy::optimizer::SizingBounds;
 use arb_strategy::tx_limits::TxExecutionLimits;
 use arb_strategy::ArbLoop;
-use arb_strategy::ExternalCosts;
 use arb_tx::compose_flash_arb_with_options;
 use arb_tx::seal_message_v1;
 use arb_tx::ComposeOptions;
@@ -66,6 +65,7 @@ impl Engine {
             sizing: report,
             mut min_out_a,
             mut min_out_b,
+            mut fee_snapshot,
             ..
         } = prepared;
 
@@ -92,19 +92,17 @@ impl Engine {
         // and revoke the funnel verdict if the gated tip breaks the
         // floor — otherwise execution proceeds on a stale net profit.
         if gated_tip_lamports != tip_lamports {
-            let gated_costs = ExternalCosts {
-                network_fee_lamports: self.lamports_per_signature,
-                priority_fee_lamports,
-                tip_lamports: gated_tip_lamports,
-                raw_per_lamport,
-            };
+            // Reprice via a NEW snapshot (the evaluation snapshot is
+            // immutable); profitability is re-verified below against it.
+            fee_snapshot = fee_snapshot.with_jito_tip(gated_tip_lamports, "jito-tip-floor-gated");
+            let gated_costs = fee_snapshot.to_external_costs(raw_per_lamport);
             plan.reprice_external_costs(&gated_costs)?;
             if plan.net_profit_raw <= 0 || plan.net_profit_raw < min_required_profit_raw {
                 self.funnel.revoke_execution_eligible();
                 evaluation.stage = OpportunityStage::ProfitCalculated;
                 evaluation.breakdown = breakdown_from_plan(
                     &plan,
-                    self.lamports_per_signature,
+                    fee_snapshot.base_fee_lamports,
                     priority_fee_lamports,
                     gated_tip_lamports,
                     min_required_profit_raw,
@@ -156,6 +154,15 @@ impl Engine {
                 dont_front_account: self.dont_front_account,
             },
         )?;
+        // Optimizer↔builder equality: the composed transaction must commit
+        // to exactly the snapshot the route was priced and selected with.
+        arb_tx::validate_fee_snapshot(
+            &fee_snapshot,
+            &composed,
+            &accounts.user,
+            self.lamports_per_signature,
+            self.max_lamports_per_signature,
+        )?;
 
         let mut budget = V1Budget {
             compute_unit_limit: limits.compute_unit_limit,
@@ -184,12 +191,9 @@ impl Engine {
             )?;
             let priority_fee_changed = measured_priority_fee != priority_fee_lamports;
             priority_fee_lamports = measured_priority_fee;
-            let measured_costs = ExternalCosts {
-                network_fee_lamports: self.lamports_per_signature,
-                priority_fee_lamports,
-                tip_lamports,
-                raw_per_lamport,
-            };
+            fee_snapshot =
+                fee_snapshot.with_priority_fee(priority_fee_lamports, "measured-cu-reprice");
+            let measured_costs = fee_snapshot.to_external_costs(raw_per_lamport);
             plan.reprice_external_costs(&measured_costs)?;
 
             if plan.net_profit_raw < min_required_profit_raw {
@@ -202,7 +206,7 @@ impl Engine {
                 evaluation.stage = OpportunityStage::ProfitCalculated;
                 evaluation.breakdown = breakdown_from_plan(
                     &plan,
-                    self.lamports_per_signature,
+                    fee_snapshot.base_fee_lamports,
                     priority_fee_lamports,
                     tip_lamports,
                     min_required_profit_raw,
@@ -239,6 +243,13 @@ impl Engine {
                         dont_front_account: self.dont_front_account,
                     },
                 )?;
+                arb_tx::validate_fee_snapshot(
+                    &fee_snapshot,
+                    &composed,
+                    &accounts.user,
+                    self.lamports_per_signature,
+                    self.max_lamports_per_signature,
+                )?;
                 sealed = seal_message_v1(
                     &accounts.user,
                     &composed.instructions,
@@ -259,7 +270,7 @@ impl Engine {
             evaluation.stage = OpportunityStage::ExecutionEligible;
             evaluation.breakdown = breakdown_from_plan(
                 &plan,
-                self.lamports_per_signature,
+                fee_snapshot.base_fee_lamports,
                 priority_fee_lamports,
                 tip_lamports,
                 min_required_profit_raw,

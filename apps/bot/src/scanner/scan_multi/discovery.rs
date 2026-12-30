@@ -1,16 +1,20 @@
 use super::*;
 
+type DiscoveryResult = Result<(Vec<Pool>, Vec<LoanReserve>, DiscoveryFunnel), Box<dyn Error>>;
+type ProgramAccountRows = Vec<(Pubkey, solana_sdk::account::Account)>;
+type ProgramAccountFetch = Result<(ProgramAccountRows, FetchStats), Box<dyn Error>>;
+
 pub(super) fn discover_devnet_inventory(
     rpc_urls: &[String],
     dlmm: &MeteoraDlmmAdapter,
     clmm: &RaydiumClmmAdapter,
     cpmm: &RaydiumCpmmAdapter,
     flash: &KaminoKlendAdapter,
-) -> Result<(Vec<Pool>, Vec<LoanReserve>), Box<dyn Error>> {
+) -> DiscoveryResult {
     // Devnet Meteora's indexed Data API can contain stale mainnet rows. Use
     // filtered on-chain program scans and validate owner + discriminator.
     let stage_started_at = Instant::now();
-    let dlmm_rows = fetch_program_accounts(
+    let (dlmm_rows, dlmm_fetch_stats) = fetch_program_accounts_with_stats(
         rpc_urls,
         MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID,
         &LB_PAIR_DISC,
@@ -23,7 +27,7 @@ pub(super) fn discover_devnet_inventory(
         stage_started_at.elapsed().as_micros()
     );
     let stage_started_at = Instant::now();
-    let clmm_rows = fetch_program_accounts(
+    let (clmm_rows, clmm_fetch_stats) = fetch_program_accounts_with_stats(
         rpc_urls,
         RaydiumClmmAdapter::DEVNET_PROGRAM_ID,
         &CLMM_POOL_DISC,
@@ -36,7 +40,7 @@ pub(super) fn discover_devnet_inventory(
         stage_started_at.elapsed().as_micros()
     );
     let stage_started_at = Instant::now();
-    let cpmm_rows = fetch_program_accounts(
+    let (cpmm_rows, cpmm_fetch_stats) = fetch_program_accounts_with_stats(
         rpc_urls,
         RaydiumCpmmAdapter::DEVNET_PROGRAM_ID,
         &CPMM_POOL_DISC,
@@ -49,7 +53,7 @@ pub(super) fn discover_devnet_inventory(
         stage_started_at.elapsed().as_micros()
     );
     let stage_started_at = Instant::now();
-    let reserve_rows = fetch_program_accounts(
+    let (reserve_rows, reserve_fetch_stats) = fetch_program_accounts_with_stats(
         rpc_urls,
         KaminoKlendAdapter::devnet_program_id(),
         Reserve::SPL_DISCRIMINATOR_SLICE,
@@ -62,13 +66,20 @@ pub(super) fn discover_devnet_inventory(
         stage_started_at.elapsed().as_micros()
     );
 
+    let mut funnel = DiscoveryFunnel::default();
+    funnel.record_fetch("Meteora-DLMM", dlmm_fetch_stats, dlmm_rows.len());
+    funnel.record_fetch("Raydium-CLMM", clmm_fetch_stats, clmm_rows.len());
+    funnel.record_fetch("Raydium-CPMM", cpmm_fetch_stats, cpmm_rows.len());
+    funnel.record_fetch("Kamino", reserve_fetch_stats, reserve_rows.len());
+
     let provider = ProviderId::new("devnet-program-account-discovery");
     let mut pools = Vec::new();
+    let mut decode_rejections = HashMap::<&'static str, usize>::new();
     let mut empty_clmm = 0usize;
     for (key, account) in dlmm_rows {
         let snapshot = discovery_snapshot(key, account, &provider);
-        if let Ok(state) = dlmm.decode_lb_pair(&snapshot) {
-            if state.token_x_mint != state.token_y_mint {
+        match dlmm.decode_lb_pair(&snapshot) {
+            Ok(state) if state.token_x_mint != state.token_y_mint => {
                 pools.push(Pool {
                     key,
                     mint_x: state.token_x_mint,
@@ -79,16 +90,33 @@ pub(super) fn discover_devnet_inventory(
                     rank: 0,
                 });
             }
+            Ok(_) => {
+                *decode_rejections
+                    .entry("Meteora-DLMM: identical mints")
+                    .or_default() += 1;
+            }
+            Err(_) => {
+                *decode_rejections
+                    .entry("Meteora-DLMM: decode/owner")
+                    .or_default() += 1;
+            }
         }
     }
     for (key, account) in clmm_rows {
         let snapshot = discovery_snapshot(key, account, &provider);
-        if let Ok(state) = clmm.decode_pool(&snapshot) {
-            if state.token_mint_0 != state.token_mint_1 {
-                if state.liquidity == 0 {
-                    empty_clmm += 1;
-                    continue;
-                }
+        match clmm.decode_pool(&snapshot) {
+            Ok(state) if state.token_mint_0 == state.token_mint_1 => {
+                *decode_rejections
+                    .entry("Raydium-CLMM: identical mints")
+                    .or_default() += 1;
+            }
+            Ok(state) if state.liquidity == 0 => {
+                empty_clmm += 1;
+                *decode_rejections
+                    .entry("Raydium-CLMM: zero liquidity")
+                    .or_default() += 1;
+            }
+            Ok(state) => {
                 pools.push(Pool {
                     key,
                     mint_x: state.token_mint_0,
@@ -99,12 +127,17 @@ pub(super) fn discover_devnet_inventory(
                     rank: state.liquidity,
                 });
             }
+            Err(_) => {
+                *decode_rejections
+                    .entry("Raydium-CLMM: decode/owner")
+                    .or_default() += 1;
+            }
         }
     }
     for (key, account) in cpmm_rows {
         let snapshot = discovery_snapshot(key, account, &provider);
-        if let Ok(state) = cpmm.decode_pool(&snapshot) {
-            if state.token_0_mint != state.token_1_mint {
+        match cpmm.decode_pool(&snapshot) {
+            Ok(state) if state.token_0_mint != state.token_1_mint => {
                 pools.push(Pool {
                     key,
                     mint_x: state.token_0_mint,
@@ -115,20 +148,48 @@ pub(super) fn discover_devnet_inventory(
                     rank: 0,
                 });
             }
+            Ok(_) => {
+                *decode_rejections
+                    .entry("Raydium-CPMM: identical mints")
+                    .or_default() += 1;
+            }
+            Err(_) => {
+                *decode_rejections
+                    .entry("Raydium-CPMM: decode/owner")
+                    .or_default() += 1;
+            }
         }
     }
 
     let mut reserves = Vec::new();
     for (key, account) in reserve_rows {
         let snapshot = discovery_snapshot(key, account, &provider);
-        if let Ok(state) = flash.decode_reserve(&snapshot) {
-            reserves.push(LoanReserve {
-                key,
-                mint: state.liquidity.mint_pubkey,
-                flash_fee_sf: state.config.fees.flash_loan_fee_sf,
-                available_liquidity: state.available_liquidity(),
-                price_fresh: false,
-            });
+        match flash.decode_reserve(&snapshot) {
+            Ok(state) => {
+                reserves.push(LoanReserve {
+                    key,
+                    mint: state.liquidity.mint_pubkey,
+                    flash_fee_sf: state.config.fees.flash_loan_fee_sf,
+                    available_liquidity: state.available_liquidity(),
+                    price_fresh: false,
+                });
+            }
+            Err(_) => {
+                *decode_rejections.entry("Kamino: decode/owner").or_default() += 1;
+            }
+        }
+    }
+    for pool in &pools {
+        funnel.venue_mut(pool.dex).decode_ok =
+            funnel.venue_mut(pool.dex).decode_ok.saturating_add(1);
+    }
+    for (key, count) in &decode_rejections {
+        if let Some((dex, reason)) = key.split_once(": ") {
+            *funnel
+                .venue_mut(dex)
+                .decode_rejected
+                .entry(reason)
+                .or_default() += *count;
         }
     }
     // Empty vaults poison route candidates: every exact-quote evaluation
@@ -138,8 +199,35 @@ pub(super) fn discover_devnet_inventory(
     // by on-chain `liquidity`, which implies funded vaults).
     let before = pools.len();
     let liquidity_filter_started_at = Instant::now();
-    let (pools, dropped_dead, unknown_vaults) =
-        filter_pools_without_vault_liquidity(pools, rpc_urls)?;
+    let VaultFilterOutcome {
+        pools,
+        dropped_empty_by_dex,
+        dropped_dust_by_dex,
+        unknown_by_dex,
+        unchecked_kept_by_dex,
+        dropped_keys: vault_dropped_keys,
+        unknown_keys: vault_unknown_keys,
+    } = filter_pools_without_vault_liquidity(pools, rpc_urls)?;
+    let dropped_dead = vault_dropped_keys.len();
+    let unknown_vaults = vault_unknown_keys.len();
+    for (dex, count) in &dropped_empty_by_dex {
+        funnel.venue_mut(dex).vault_empty = *count;
+    }
+    for (dex, count) in &dropped_dust_by_dex {
+        funnel.venue_mut(dex).vault_dust = *count;
+    }
+    for (dex, count) in &unknown_by_dex {
+        funnel.venue_mut(dex).vault_unknown_kept = *count;
+    }
+    for (dex, count) in &unchecked_kept_by_dex {
+        funnel.venue_mut(dex).vault_unchecked_kept = *count;
+    }
+    funnel
+        .dormant_pools
+        .extend(vault_dropped_keys.iter().copied());
+    funnel
+        .unknown_vault_pools
+        .extend(vault_unknown_keys.iter().copied());
     eprintln!(
         "Devnet inventory timing: stage=vault_liquidity_filter pools_before={} pools_after={} elapsed_us={}",
         before,
@@ -157,20 +245,157 @@ pub(super) fn discover_devnet_inventory(
         before,
         unknown_vaults
     );
-    let pools = apply_mint_hygiene(pools, &mut reserves, rpc_urls)?;
+    let (pools, hygiene_summary) = apply_mint_hygiene(pools, &mut reserves, rpc_urls)?;
+    for (dex, count) in &hygiene_summary.dropped_allowlist_by_dex {
+        funnel.venue_mut(dex).hygiene_allowlist_dropped = *count;
+    }
+    for (dex, count) in &hygiene_summary.dropped_mint_rejected_by_dex {
+        funnel.venue_mut(dex).hygiene_mint_rejected = *count;
+    }
+    for (dex, count) in &hygiene_summary.dropped_classic_token2022_by_dex {
+        funnel.venue_mut(dex).hygiene_classic_token2022 = *count;
+    }
+    funnel
+        .dormant_pools
+        .extend(hygiene_summary.dropped_pool_keys.iter().copied());
+    for pool in &pools {
+        funnel.venue_mut(pool.dex).final_pools =
+            funnel.venue_mut(pool.dex).final_pools.saturating_add(1);
+    }
     if pools.is_empty() {
         return Err("Devnet on-chain discovery found no supported Meteora/Raydium pools".into());
     }
     if reserves.is_empty() {
         return Err("Devnet on-chain discovery found no Kamino reserve accounts".into());
     }
-    Ok((pools, reserves))
+    Ok((pools, reserves, funnel))
 }
 
 /// Discover the complete supported Mainnet pool universe directly from the
 /// deployed programs. No indexed API or saved inventory is used as a fallback:
 /// every venue scan must succeed and every returned account is owner/layout
 /// decoded before it can enter the inventory.
+/// Per-DEX discovery funnel (L0 structural -> L1 tradability -> L2 economic
+/// eligibility stages). Every stage transition is counted; rejections carry
+/// exact reasons. Invariants per venue:
+/// `raw_rows == duplicates_skipped + local_filter_dropped +
+/// hydration_missing + truncated + program_validated` (fetch layer), and
+/// `program_validated == decode_ok + sum(decode_rejected.values())` +
+/// vault/hygiene/selection drops are counted against `decode_ok` downstream
+/// (see `DiscoveryFunnel::to_json` stage comments). Conservative L2: ranking
+/// and demotion only — no pool is discarded on TVL/estimates alone here.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct VenueFunnel {
+    pub(super) raw_rows: usize,
+    pub(super) duplicates_skipped: usize,
+    pub(super) local_filter_dropped: usize,
+    pub(super) hydration_missing: usize,
+    pub(super) truncated: usize,
+    pub(super) program_validated: usize,
+    pub(super) decode_ok: usize,
+    pub(super) decode_rejected: std::collections::HashMap<&'static str, usize>,
+    pub(super) vault_empty: usize,
+    pub(super) vault_dust: usize,
+    pub(super) vault_unknown_kept: usize,
+    pub(super) vault_unchecked_kept: usize,
+    pub(super) hygiene_allowlist_dropped: usize,
+    pub(super) hygiene_mint_rejected: usize,
+    pub(super) hygiene_classic_token2022: usize,
+    pub(super) selection_dedupe_dropped: usize,
+    pub(super) selection_cap_dropped: usize,
+    pub(super) final_pools: usize,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct DiscoveryFunnel {
+    pub(super) venues: std::collections::BTreeMap<&'static str, VenueFunnel>,
+    pub(super) failures: Vec<String>,
+    /// Valid-but-dropped pool keys with (dex, reason) for dormant retention:
+    /// vault-empty/dust and hygiene drops from this discovery cycle.
+    pub(super) dormant_pools: Vec<(Pubkey, &'static str, &'static str)>,
+    /// Pools kept with unknown vault state (awaiting exact validation).
+    pub(super) unknown_vault_pools: Vec<Pubkey>,
+    /// Entry-side sort/dedupe loss (global, not per-DEX attributable).
+    pub(super) entry_dedupe_dropped: usize,
+    /// Entry-side route-universe selection losses (global totals).
+    pub(super) entry_selection_dedupe_dropped: usize,
+    pub(super) entry_selection_cap_dropped: usize,
+}
+
+impl DiscoveryFunnel {
+    pub(super) fn venue_mut(&mut self, dex: &'static str) -> &mut VenueFunnel {
+        self.venues.entry(dex).or_default()
+    }
+
+    pub(super) fn record_fetch(&mut self, dex: &'static str, stats: FetchStats, validated: usize) {
+        let venue = self.venue_mut(dex);
+        venue.raw_rows = stats.raw_rows;
+        venue.duplicates_skipped = stats.duplicates_skipped;
+        venue.local_filter_dropped = stats.local_filter_dropped;
+        venue.hydration_missing = stats.hydration_missing;
+        venue.truncated = stats.truncated;
+        venue.program_validated = validated;
+    }
+
+    pub(super) fn to_json(&self) -> Value {
+        let mut venues = serde_json::Map::new();
+        for (dex, venue) in &self.venues {
+            venues.insert(
+                (*dex).to_string(),
+                serde_json::json!({
+                    "raw_rows": venue.raw_rows,
+                    "duplicates_skipped": venue.duplicates_skipped,
+                    "local_filter_dropped": venue.local_filter_dropped,
+                    "hydration_missing": venue.hydration_missing,
+                    "truncated": venue.truncated,
+                    "program_validated": venue.program_validated,
+                    "decode_ok": venue.decode_ok,
+                    "decode_rejected": venue.decode_rejected,
+                    "vault_empty": venue.vault_empty,
+                    "vault_dust": venue.vault_dust,
+                    "vault_unknown_kept": venue.vault_unknown_kept,
+                    "vault_unchecked_kept": venue.vault_unchecked_kept,
+                    "hygiene_allowlist_dropped": venue.hygiene_allowlist_dropped,
+                    "hygiene_mint_rejected": venue.hygiene_mint_rejected,
+                    "hygiene_classic_token2022": venue.hygiene_classic_token2022,
+                    "selection_dedupe_dropped": venue.selection_dedupe_dropped,
+                    "selection_cap_dropped": venue.selection_cap_dropped,
+                    "final_pools": venue.final_pools,
+                }),
+            );
+        }
+        serde_json::json!({
+            "venues": Value::Object(venues),
+            "failures": self.failures,
+            "dormant_pool_count": self.dormant_pools.len(),
+            "unknown_vault_pool_count": self.unknown_vault_pools.len(),
+            "entry_dedupe_dropped": self.entry_dedupe_dropped,
+            "entry_selection_dedupe_dropped": self.entry_selection_dedupe_dropped,
+            "entry_selection_cap_dropped": self.entry_selection_cap_dropped,
+        })
+    }
+}
+
+/// Per-venue discovery isolation: one venue's program-account scan failing
+/// (provider outage, GPA quota, decode-time transport error) must not abort
+/// discovery for every other venue. Failures are recorded by name and the
+/// venue contributes zero rows; the caller fails only if *every* venue
+/// failed. Kamino reserve discovery stays fatal (no routes without it).
+fn fetch_isolated_with_stats(
+    stage: &'static str,
+    result: ProgramAccountFetch,
+    failures: &mut Vec<String>,
+) -> (ProgramAccountRows, FetchStats) {
+    match result {
+        Ok(pair) => pair,
+        Err(error) => {
+            eprintln!("Mainnet inventory stage {stage} failed; continuing without it: {error}");
+            failures.push(format!("{stage}: {error}"));
+            (Vec::new(), FetchStats::default())
+        }
+    }
+}
+
 pub(super) fn discover_mainnet_inventory(
     rpc_urls: &[String],
     dlmm: &MeteoraDlmmAdapter,
@@ -178,18 +403,23 @@ pub(super) fn discover_mainnet_inventory(
     cpmm: &RaydiumCpmmAdapter,
     damm: &DammV2Adapter,
     flash: &KaminoKlendAdapter,
-) -> Result<(Vec<Pool>, Vec<LoanReserve>), Box<dyn Error>> {
+) -> DiscoveryResult {
     if rpc_urls.is_empty() {
         return Err("Mainnet inventory discovery has no configured HTTP RPC providers".into());
     }
+    let mut discovery_failures: Vec<String> = Vec::new();
     let started = Instant::now();
-    let dlmm_rows = fetch_program_accounts(
-        rpc_urls,
-        MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID,
-        &LB_PAIR_DISC,
-        8 + std::mem::size_of::<LbPair>(),
-        "Mainnet Meteora DLMM LbPair",
-    )?;
+    let (dlmm_rows, dlmm_fetch_stats) = fetch_isolated_with_stats(
+        "dlmm_program_accounts",
+        fetch_program_accounts_with_stats(
+            rpc_urls,
+            MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID,
+            &LB_PAIR_DISC,
+            8 + std::mem::size_of::<LbPair>(),
+            "Mainnet Meteora DLMM LbPair",
+        ),
+        &mut discovery_failures,
+    );
     eprintln!(
         "Mainnet inventory timing: stage=dlmm_program_accounts rows={} elapsed_us={}",
         dlmm_rows.len(),
@@ -197,13 +427,17 @@ pub(super) fn discover_mainnet_inventory(
     );
 
     let started = Instant::now();
-    let clmm_rows = fetch_program_accounts(
-        rpc_urls,
-        CLMM_PROGRAM_ID,
-        &CLMM_POOL_DISC,
-        CLMM_POOL_STATE_LEN,
-        "Mainnet Raydium CLMM PoolState",
-    )?;
+    let (clmm_rows, clmm_fetch_stats) = fetch_isolated_with_stats(
+        "clmm_program_accounts",
+        fetch_program_accounts_with_stats(
+            rpc_urls,
+            CLMM_PROGRAM_ID,
+            &CLMM_POOL_DISC,
+            CLMM_POOL_STATE_LEN,
+            "Mainnet Raydium CLMM PoolState",
+        ),
+        &mut discovery_failures,
+    );
     eprintln!(
         "Mainnet inventory timing: stage=clmm_program_accounts rows={} elapsed_us={}",
         clmm_rows.len(),
@@ -211,13 +445,17 @@ pub(super) fn discover_mainnet_inventory(
     );
 
     let started = Instant::now();
-    let cpmm_rows = fetch_program_accounts(
-        rpc_urls,
-        CPMM_PROGRAM_ID,
-        &CPMM_POOL_DISC,
-        CPMM_POOL_STATE_LEN,
-        "Mainnet Raydium CPMM PoolState",
-    )?;
+    let (cpmm_rows, cpmm_fetch_stats) = fetch_isolated_with_stats(
+        "cpmm_program_accounts",
+        fetch_program_accounts_with_stats(
+            rpc_urls,
+            CPMM_PROGRAM_ID,
+            &CPMM_POOL_DISC,
+            CPMM_POOL_STATE_LEN,
+            "Mainnet Raydium CPMM PoolState",
+        ),
+        &mut discovery_failures,
+    );
     eprintln!(
         "Mainnet inventory timing: stage=cpmm_program_accounts rows={} elapsed_us={}",
         cpmm_rows.len(),
@@ -225,13 +463,17 @@ pub(super) fn discover_mainnet_inventory(
     );
 
     let started = Instant::now();
-    let damm_rows = fetch_program_accounts(
-        rpc_urls,
-        arb_damm_v2::DAMM_V2_PROGRAM_ID,
-        &DAMM_V2_POOL_DISC,
-        DAMM_V2_POOL_ACCOUNT_LEN,
-        "Mainnet Meteora DAMM v2 Pool",
-    )?;
+    let (damm_rows, damm_fetch_stats) = fetch_isolated_with_stats(
+        "damm_v2_program_accounts",
+        fetch_program_accounts_with_stats(
+            rpc_urls,
+            arb_damm_v2::DAMM_V2_PROGRAM_ID,
+            &DAMM_V2_POOL_DISC,
+            DAMM_V2_POOL_ACCOUNT_LEN,
+            "Mainnet Meteora DAMM v2 Pool",
+        ),
+        &mut discovery_failures,
+    );
     eprintln!(
         "Mainnet inventory timing: stage=damm_v2_program_accounts rows={} elapsed_us={}",
         damm_rows.len(),
@@ -239,12 +481,16 @@ pub(super) fn discover_mainnet_inventory(
     );
 
     let started = Instant::now();
-    let amm_v4_rows = fetch_program_accounts_filtered(
-        rpc_urls,
-        AmmV4Adapter::DEFAULT_PROGRAM_ID,
-        &ProgramScanFilter::amm_v4(),
-        "Mainnet Raydium AMM v4 AmmInfo",
-    )?;
+    let (amm_v4_rows, amm_v4_fetch_stats) = fetch_isolated_with_stats(
+        "amm_v4_program_accounts",
+        fetch_program_accounts_filtered_with_stats(
+            rpc_urls,
+            AmmV4Adapter::DEFAULT_PROGRAM_ID,
+            &ProgramScanFilter::amm_v4(),
+            "Mainnet Raydium AMM v4 AmmInfo",
+        ),
+        &mut discovery_failures,
+    );
     eprintln!(
         "Mainnet inventory timing: stage=amm_v4_program_accounts rows={} elapsed_us={}",
         amm_v4_rows.len(),
@@ -252,12 +498,16 @@ pub(super) fn discover_mainnet_inventory(
     );
 
     let started = Instant::now();
-    let stable_rows = fetch_program_accounts_filtered(
-        rpc_urls,
-        StableAdapter::DEFAULT_PROGRAM_ID,
-        &ProgramScanFilter::raydium_stable(),
-        "Mainnet Raydium Stable AmmInfo",
-    )?;
+    let (stable_rows, stable_fetch_stats) = fetch_isolated_with_stats(
+        "stable_program_accounts",
+        fetch_program_accounts_filtered_with_stats(
+            rpc_urls,
+            StableAdapter::DEFAULT_PROGRAM_ID,
+            &ProgramScanFilter::raydium_stable(),
+            "Mainnet Raydium Stable AmmInfo",
+        ),
+        &mut discovery_failures,
+    );
     eprintln!(
         "Mainnet inventory timing: stage=stable_program_accounts rows={} elapsed_us={}",
         stable_rows.len(),
@@ -265,12 +515,16 @@ pub(super) fn discover_mainnet_inventory(
     );
 
     let started = Instant::now();
-    let dlmm_pro_rows = fetch_program_accounts_filtered(
-        rpc_urls,
-        DlmmProAdapter::DEFAULT_PROGRAM_ID,
-        &ProgramScanFilter::dlmm_pro(),
-        "Mainnet Meteora DLMM-Pro Pool",
-    )?;
+    let (dlmm_pro_rows, dlmm_pro_fetch_stats) = fetch_isolated_with_stats(
+        "dlmm_pro_program_accounts",
+        fetch_program_accounts_filtered_with_stats(
+            rpc_urls,
+            DlmmProAdapter::DEFAULT_PROGRAM_ID,
+            &ProgramScanFilter::dlmm_pro(),
+            "Mainnet Meteora DLMM-Pro Pool",
+        ),
+        &mut discovery_failures,
+    );
     eprintln!(
         "Mainnet inventory timing: stage=dlmm_pro_program_accounts rows={} elapsed_us={}",
         dlmm_pro_rows.len(),
@@ -278,12 +532,16 @@ pub(super) fn discover_mainnet_inventory(
     );
 
     let started = Instant::now();
-    let damm_v1_rows = fetch_program_accounts_filtered(
-        rpc_urls,
-        DammV1Adapter::DEFAULT_PROGRAM_ID,
-        &ProgramScanFilter::damm_v1_constant_product(),
-        "Mainnet Meteora DAMM v1 Pool (ConstantProduct)",
-    )?;
+    let (damm_v1_rows, damm_v1_fetch_stats) = fetch_isolated_with_stats(
+        "damm_v1_program_accounts",
+        fetch_program_accounts_filtered_with_stats(
+            rpc_urls,
+            DammV1Adapter::DEFAULT_PROGRAM_ID,
+            &ProgramScanFilter::damm_v1_constant_product(),
+            "Mainnet Meteora DAMM v1 Pool (ConstantProduct)",
+        ),
+        &mut discovery_failures,
+    );
     eprintln!(
         "Mainnet inventory timing: stage=damm_v1_program_accounts rows={} elapsed_us={}",
         damm_v1_rows.len(),
@@ -291,12 +549,16 @@ pub(super) fn discover_mainnet_inventory(
     );
 
     let started = Instant::now();
-    let pump_rows = fetch_program_accounts_filtered(
-        rpc_urls,
-        arb_pump::PUMP_PROGRAM_ID,
-        &ProgramScanFilter::pump_bonding_curve(),
-        "Mainnet Pump BondingCurve",
-    )?;
+    let (pump_rows, pump_fetch_stats) = fetch_isolated_with_stats(
+        "pump_program_accounts",
+        fetch_program_accounts_filtered_with_stats(
+            rpc_urls,
+            arb_pump::PUMP_PROGRAM_ID,
+            &ProgramScanFilter::pump_bonding_curve(),
+            "Mainnet Pump BondingCurve",
+        ),
+        &mut discovery_failures,
+    );
     eprintln!(
         "Mainnet inventory timing: stage=pump_program_accounts rows={} elapsed_us={}",
         pump_rows.len(),
@@ -304,7 +566,7 @@ pub(super) fn discover_mainnet_inventory(
     );
 
     let started = Instant::now();
-    let reserve_rows = fetch_program_accounts(
+    let (reserve_rows, reserve_fetch_stats) = fetch_program_accounts_with_stats(
         rpc_urls,
         flash.program_id(),
         Reserve::SPL_DISCRIMINATOR_SLICE,
@@ -316,6 +578,38 @@ pub(super) fn discover_mainnet_inventory(
         reserve_rows.len(),
         started.elapsed().as_micros()
     );
+
+    // Fail only when isolation left nothing: every venue scan failed.
+    if discovery_failures.len() >= 9 {
+        return Err(format!(
+            "Mainnet on-chain discovery failed for every venue: {}",
+            discovery_failures.join("; ")
+        )
+        .into());
+    }
+    if !discovery_failures.is_empty() {
+        eprintln!(
+            "Mainnet inventory venue failures (continuing without them): {}",
+            discovery_failures.join("; ")
+        );
+    }
+
+    // Funnel L0 (fetch layer) per venue; later stages fill decode/vault/
+    // hygiene/selection counts below before the funnel is returned.
+    let mut funnel = DiscoveryFunnel {
+        failures: discovery_failures.clone(),
+        ..DiscoveryFunnel::default()
+    };
+    funnel.record_fetch("Meteora-DLMM", dlmm_fetch_stats, dlmm_rows.len());
+    funnel.record_fetch("Raydium-CLMM", clmm_fetch_stats, clmm_rows.len());
+    funnel.record_fetch("Raydium-CPMM", cpmm_fetch_stats, cpmm_rows.len());
+    funnel.record_fetch("DAMM-V2", damm_fetch_stats, damm_rows.len());
+    funnel.record_fetch("Raydium-AMMv4", amm_v4_fetch_stats, amm_v4_rows.len());
+    funnel.record_fetch("Raydium-Stable", stable_fetch_stats, stable_rows.len());
+    funnel.record_fetch("DLMM-Pro", dlmm_pro_fetch_stats, dlmm_pro_rows.len());
+    funnel.record_fetch("DAMM-V1", damm_v1_fetch_stats, damm_v1_rows.len());
+    funnel.record_fetch("Pump", pump_fetch_stats, pump_rows.len());
+    funnel.record_fetch("Kamino", reserve_fetch_stats, reserve_rows.len());
 
     let provider = ProviderId::new("mainnet-program-account-discovery");
     let mut pools = Vec::with_capacity(
@@ -678,10 +972,52 @@ pub(super) fn discover_mainnet_inventory(
         }
     }
 
+    // Funnel L1 (decode stage): valid pools per DEX + exact rejection reasons.
+    for pool in &pools {
+        funnel.venue_mut(pool.dex).decode_ok =
+            funnel.venue_mut(pool.dex).decode_ok.saturating_add(1);
+    }
+    for (key, count) in &decode_rejections {
+        if let Some((dex, reason)) = key.split_once(": ") {
+            *funnel
+                .venue_mut(dex)
+                .decode_rejected
+                .entry(reason)
+                .or_default() += *count;
+        }
+    }
+
     let before_filter = pools.len();
     let filter_started = Instant::now();
-    let (pools, dropped_dead, unknown_vaults) =
-        filter_pools_without_vault_liquidity(pools, rpc_urls)?;
+    let VaultFilterOutcome {
+        pools,
+        dropped_empty_by_dex,
+        dropped_dust_by_dex,
+        unknown_by_dex,
+        unchecked_kept_by_dex,
+        dropped_keys: vault_dropped_keys,
+        unknown_keys: vault_unknown_keys,
+    } = filter_pools_without_vault_liquidity(pools, rpc_urls)?;
+    let dropped_dead = vault_dropped_keys.len();
+    let unknown_vaults = vault_unknown_keys.len();
+    for (dex, count) in &dropped_empty_by_dex {
+        funnel.venue_mut(dex).vault_empty = *count;
+    }
+    for (dex, count) in &dropped_dust_by_dex {
+        funnel.venue_mut(dex).vault_dust = *count;
+    }
+    for (dex, count) in &unknown_by_dex {
+        funnel.venue_mut(dex).vault_unknown_kept = *count;
+    }
+    for (dex, count) in &unchecked_kept_by_dex {
+        funnel.venue_mut(dex).vault_unchecked_kept = *count;
+    }
+    funnel
+        .dormant_pools
+        .extend(vault_dropped_keys.iter().copied());
+    funnel
+        .unknown_vault_pools
+        .extend(vault_unknown_keys.iter().copied());
     eprintln!(
         "Mainnet inventory timing: stage=vault_liquidity_filter pools_before={} pools_after={} elapsed_us={}",
         before_filter,
@@ -689,7 +1025,23 @@ pub(super) fn discover_mainnet_inventory(
         filter_started.elapsed().as_micros()
     );
 
-    let pools = apply_mint_hygiene(pools, &mut reserves, rpc_urls)?;
+    let (pools, hygiene_summary) = apply_mint_hygiene(pools, &mut reserves, rpc_urls)?;
+    for (dex, count) in &hygiene_summary.dropped_allowlist_by_dex {
+        funnel.venue_mut(dex).hygiene_allowlist_dropped = *count;
+    }
+    for (dex, count) in &hygiene_summary.dropped_mint_rejected_by_dex {
+        funnel.venue_mut(dex).hygiene_mint_rejected = *count;
+    }
+    for (dex, count) in &hygiene_summary.dropped_classic_token2022_by_dex {
+        funnel.venue_mut(dex).hygiene_classic_token2022 = *count;
+    }
+    funnel
+        .dormant_pools
+        .extend(hygiene_summary.dropped_pool_keys.iter().copied());
+    for pool in &pools {
+        funnel.venue_mut(pool.dex).final_pools =
+            funnel.venue_mut(pool.dex).final_pools.saturating_add(1);
+    }
     eprintln!(
         "Mainnet on-chain inventory complete: DLMM={}, DAMM-V2={}, DAMM-V1={}, DLMM-Pro={}, CLMM={}, CPMM={}, AMMv4={}, Stable={}, Pump={}, Kamino reserves={} | decode_rejections={:?} | confirmed-empty pools dropped={} unknown vault states retained={}",
         pools.iter().filter(|pool| pool.dex == "Meteora-DLMM").count(),
@@ -717,7 +1069,7 @@ pub(super) fn discover_mainnet_inventory(
         "Mainnet inventory discovery total elapsed_ms={}",
         started.elapsed().as_millis()
     );
-    Ok((pools, reserves))
+    Ok((pools, reserves, funnel))
 }
 
 /// Validate one Pump GPA row with the adapter-owned decoder and apply
@@ -991,7 +1343,7 @@ fn fetch_program_accounts_via_dataslice_and_gma(
     filter: &ProgramScanFilter,
     request_timeout: Duration,
     label: &str,
-) -> Result<Vec<(Pubkey, solana_sdk::account::Account)>, String> {
+) -> Result<(Vec<(Pubkey, solana_sdk::account::Account)>, FetchStats), String> {
     const GMA_BATCH_SIZE: usize = 100;
     const GMA_MAX_ATTEMPTS_PER_PROVIDER: u32 = 2;
 
@@ -1047,15 +1399,19 @@ fn fetch_program_accounts_via_dataslice_and_gma(
 
     let mut keys = pubkeys
         .ok_or_else(|| format!("dataSlice phase-1 failed: {}", phase1_errors.join(" | ")))?;
+    let raw_rows = keys.len();
     // Phase 1 is a single getProgramAccounts call (complete set or error);
     // dedupe defensively so a repeated pubkey is never hydrated twice.
     {
         let mut seen = HashSet::new();
         keys.retain(|key| seen.insert(*key));
     }
+    let duplicates_skipped = raw_rows.saturating_sub(keys.len());
     let total_discovered = keys.len();
     let max_hydrated = configured_discovery_max_hydrated_accounts();
+    let mut truncated = 0usize;
     if max_hydrated > 0 && keys.len() > max_hydrated {
+        truncated = keys.len() - max_hydrated;
         // Explicit operator cap only (default 0 = unlimited). This scan is
         // knowingly truncated, so say so loudly instead of presenting a
         // bounded hydration as a complete inventory.
@@ -1154,7 +1510,16 @@ fn fetch_program_accounts_via_dataslice_and_gma(
         hydrated.len(),
         max_hydrated == 0 || total_discovered <= max_hydrated
     );
-    Ok(hydrated)
+    Ok((
+        hydrated,
+        FetchStats {
+            raw_rows,
+            duplicates_skipped,
+            local_filter_dropped: mismatched,
+            hydration_missing: missing,
+            truncated,
+        },
+    ))
 }
 
 const DEFAULT_GPA_V2_PAGE_LIMIT: usize = 250;
@@ -1579,9 +1944,30 @@ fn fetch_program_accounts_v2(
     })
 }
 
+/// Per-venue fetch accounting (discovery funnel, L0 structural stage).
+/// Invariant: `raw_rows == duplicates_skipped + local_filter_dropped +
+/// hydration_missing + truncated + returned_rows`, where `returned_rows`
+/// is post-dedupe, post-local-filter validated accounts.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FetchStats {
+    /// Rows returned by the provider transport (GPA v2: deduped accounts +
+    /// duplicates skipped across pages; classic: single-call row count;
+    /// dataSlice: phase-1 pubkeys before dedupe).
+    pub(super) raw_rows: usize,
+    pub(super) duplicates_skipped: usize,
+    /// Rows rejected by local owner/program + layout filter re-validation.
+    pub(super) local_filter_dropped: usize,
+    /// Hydration misses (dataSlice path only; account vanished between
+    /// phase-1 listing and getMultipleAccounts).
+    pub(super) hydration_missing: usize,
+    /// Rows not hydrated due to the explicit DISCOVERY_MAX_HYDRATED_ACCOUNTS cap.
+    pub(super) truncated: usize,
+}
+
 /// Compatibility wrapper preserving the exact discriminator + data-size
 /// scan used by existing callers (including `smoke.rs`); delegates to the
-/// generalized [`fetch_program_accounts_filtered`].
+/// generalized [`fetch_program_accounts_filtered`]. Stats are discarded;
+/// discovery-funnel callers use the `_with_stats` variant below.
 pub(super) fn fetch_program_accounts(
     rpc_urls: &[String],
     program_id: Pubkey,
@@ -1590,15 +1976,26 @@ pub(super) fn fetch_program_accounts(
     label: &str,
 ) -> Result<Vec<(Pubkey, solana_sdk::account::Account)>, Box<dyn Error>> {
     let filter = ProgramScanFilter::exact(discriminator, data_size);
-    fetch_program_accounts_filtered(rpc_urls, program_id, &filter, label)
+    Ok(fetch_program_accounts_filtered_with_stats(rpc_urls, program_id, &filter, label)?.0)
 }
 
-pub(super) fn fetch_program_accounts_filtered(
+pub(super) fn fetch_program_accounts_with_stats(
+    rpc_urls: &[String],
+    program_id: Pubkey,
+    discriminator: &[u8],
+    data_size: usize,
+    label: &str,
+) -> ProgramAccountFetch {
+    let filter = ProgramScanFilter::exact(discriminator, data_size);
+    fetch_program_accounts_filtered_with_stats(rpc_urls, program_id, &filter, label)
+}
+
+pub(super) fn fetch_program_accounts_filtered_with_stats(
     rpc_urls: &[String],
     program_id: Pubkey,
     filter: &ProgramScanFilter,
     label: &str,
-) -> Result<Vec<(Pubkey, solana_sdk::account::Account)>, Box<dyn Error>> {
+) -> ProgramAccountFetch {
     let (request_timeout, attempts_per_provider) = configured_program_account_rpc_limits()?;
     eprintln!(
         "{label}: querying {} RPC providers with timeout_ms={} attempts_per_provider={attempts_per_provider}",
@@ -1620,6 +2017,7 @@ pub(super) fn fetch_program_accounts_filtered(
                     // already deduped by pubkey across pages and only
                     // returns Ok after cursor exhaustion.
                     debug_assert!(collected.complete);
+                    let unique_before_filter = collected.accounts.len();
                     let validated: Vec<_> = collected
                         .accounts
                         .into_iter()
@@ -1634,7 +2032,14 @@ pub(super) fn fetch_program_accounts_filtered(
                         collected.pages,
                         collected.duplicates_skipped
                     );
-                    return Ok(validated);
+                    let stats = FetchStats {
+                        raw_rows: unique_before_filter.saturating_add(collected.duplicates_skipped),
+                        duplicates_skipped: collected.duplicates_skipped,
+                        local_filter_dropped: unique_before_filter.saturating_sub(validated.len()),
+                        hydration_missing: 0,
+                        truncated: 0,
+                    };
+                    return Ok((validated, stats));
                 }
                 Err(error) => {
                     let safe_error = error.replace(url, "<redacted-rpc-endpoint>");
@@ -1688,20 +2093,28 @@ pub(super) fn fetch_program_accounts_filtered(
                     // is no supported page iteration to apply). Dedupe
                     // defensively so a provider repeating a row cannot
                     // double-count a pool.
-                    let validated: Vec<_> = dedupe_account_rows(
-                        accounts
-                            .into_iter()
-                            .filter(|(_, account)| {
-                                account.owner == program_id && filter.account_matches(&account.data)
-                            })
-                            .collect(),
-                    );
+                    let raw_rows = accounts.len();
+                    let survivors: Vec<_> = accounts
+                        .into_iter()
+                        .filter(|(_, account)| {
+                            account.owner == program_id && filter.account_matches(&account.data)
+                        })
+                        .collect();
+                    let survivor_count = survivors.len();
+                    let validated = dedupe_account_rows(survivors);
                     eprintln!(
                         "{label}: provider #{} returned {} filtered accounts across 1 single-call page(s) (pagination_complete=true)",
                         provider_index + 1,
                         validated.len()
                     );
-                    return Ok(validated);
+                    let stats = FetchStats {
+                        raw_rows,
+                        duplicates_skipped: survivor_count.saturating_sub(validated.len()),
+                        local_filter_dropped: raw_rows.saturating_sub(survivor_count),
+                        hydration_missing: 0,
+                        truncated: 0,
+                    };
+                    return Ok((validated, stats));
                 }
                 Err(error) => {
                     let safe_error = error.to_string().replace(url, "<redacted-rpc-endpoint>");
@@ -1741,7 +2154,7 @@ pub(super) fn fetch_program_accounts_filtered(
             request_timeout,
             label,
         ) {
-            Ok(accounts) => return Ok(accounts),
+            Ok(result) => return Ok(result),
             Err(fallback_err) => {
                 failures.push(format!("dataSlice_fallback: {fallback_err}"));
             }
@@ -1758,7 +2171,7 @@ pub(super) fn fetch_program_accounts_filtered(
 /// mutually exclusive per pool (first matching rule wins, in the order
 /// allowlist/denylist -> mint hygiene -> classic-only Token-2022), so
 /// `pools_before - pools_after` equals the sum of the three pool counters.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct MintHygieneSummary {
     pub unique_mints_checked: usize,
     pub pools_before: usize,
@@ -1767,6 +2180,12 @@ pub(super) struct MintHygieneSummary {
     pub dropped_classic_only_token2022: usize,
     pub dropped_allowlist_denylist: usize,
     pub reserves_dropped_transfer_fee: usize,
+    // Per-DEX drop attribution (discovery funnel L1 stage).
+    pub dropped_allowlist_by_dex: HashMap<&'static str, usize>,
+    pub dropped_mint_rejected_by_dex: HashMap<&'static str, usize>,
+    pub dropped_classic_token2022_by_dex: HashMap<&'static str, usize>,
+    // Dropped pool keys with (dex, reason) for dormant retention tracking.
+    pub dropped_pool_keys: Vec<(Pubkey, &'static str, &'static str)>,
 }
 
 /// Local verdict for one mint account. `epoch_transfer_fee_bps` is the
@@ -2031,6 +2450,13 @@ pub(super) fn filter_pools_by_hygiene(
         if allowlisted_out || denylisted_out {
             summary.dropped_allowlist_denylist =
                 summary.dropped_allowlist_denylist.saturating_add(1);
+            *summary
+                .dropped_allowlist_by_dex
+                .entry(pool.dex)
+                .or_default() += 1;
+            summary
+                .dropped_pool_keys
+                .push((pool.key, pool.dex, "hygiene_allowlist_denylist"));
             continue;
         }
         let (Some(info_x), Some(info_y)) = (
@@ -2039,12 +2465,26 @@ pub(super) fn filter_pools_by_hygiene(
         ) else {
             summary.dropped_token2022_extension =
                 summary.dropped_token2022_extension.saturating_add(1);
+            *summary
+                .dropped_mint_rejected_by_dex
+                .entry(pool.dex)
+                .or_default() += 1;
+            summary
+                .dropped_pool_keys
+                .push((pool.key, pool.dex, "hygiene_mint_rejected"));
             continue;
         };
         let classic_only = matches!(pool.dex, "Raydium-AMMv4" | "Raydium-Stable" | "DAMM-V1");
         if classic_only && (info_x.is_token2022 || info_y.is_token2022) {
             summary.dropped_classic_only_token2022 =
                 summary.dropped_classic_only_token2022.saturating_add(1);
+            *summary
+                .dropped_classic_token2022_by_dex
+                .entry(pool.dex)
+                .or_default() += 1;
+            summary
+                .dropped_pool_keys
+                .push((pool.key, pool.dex, "hygiene_classic_only_token2022"));
             continue;
         }
         kept.push(pool);
@@ -2100,16 +2540,15 @@ fn apply_mint_hygiene(
     pools: Vec<Pool>,
     reserves: &mut Vec<LoanReserve>,
     rpc_urls: &[String],
-) -> Result<Vec<Pool>, Box<dyn Error>> {
+) -> Result<(Vec<Pool>, MintHygieneSummary), Box<dyn Error>> {
     let risk_config = configured_risk_config_for_hygiene();
     let mut reserve_map: HashMap<Pubkey, LoanReserve> = reserves
         .drain(..)
         .map(|reserve| (reserve.key, reserve))
         .collect();
-    let (kept, _summary) =
-        filter_pools_by_hygiene(pools, &mut reserve_map, rpc_urls, &risk_config)?;
+    let (kept, summary) = filter_pools_by_hygiene(pools, &mut reserve_map, rpc_urls, &risk_config)?;
     *reserves = reserve_map.into_values().collect();
-    Ok(kept)
+    Ok((kept, summary))
 }
 
 fn decode_initialized_token_account_amount(owner: &Pubkey, data: &[u8]) -> Option<u64> {
@@ -2286,15 +2725,28 @@ fn vault_prefilter_fits_budget(unique_vault_accounts: usize, max_accounts: usize
     max_accounts > 0 && unique_vault_accounts <= max_accounts
 }
 
+/// Per-DEX outcome of the vault-liquidity prefilter (discovery funnel L1).
+/// `dropped_keys` feeds dormant retention with exact reasons; `unknown_keys`
+/// are kept-but-unverified pools awaiting exact validation.
+#[derive(Debug, Default, Clone)]
+pub(super) struct VaultFilterOutcome {
+    pub(super) pools: Vec<Pool>,
+    pub(super) dropped_empty_by_dex: HashMap<&'static str, usize>,
+    pub(super) dropped_dust_by_dex: HashMap<&'static str, usize>,
+    pub(super) unknown_by_dex: HashMap<&'static str, usize>,
+    pub(super) unchecked_kept_by_dex: HashMap<&'static str, usize>,
+    pub(super) dropped_keys: Vec<(Pubkey, &'static str, &'static str)>,
+    pub(super) unknown_keys: Vec<Pubkey>,
+}
+
 /// Drop only pools whose two reserve/vault states prove one side is empty.
 /// Missing, malformed, or uninitialized token accounts remain Unknown and are
 /// kept for exact adapter validation; they are never converted into zero.
-/// Only pools sharing a normalized mint pair are batch-checked. Returns the
-/// surviving pools, confirmed-empty count, and unknown-vault count.
+/// Only pools sharing a normalized mint pair are batch-checked.
 pub(super) fn filter_pools_without_vault_liquidity(
     pools: Vec<Pool>,
     rpc_urls: &[String],
-) -> Result<(Vec<Pool>, usize, usize), Box<dyn Error>> {
+) -> Result<VaultFilterOutcome, Box<dyn Error>> {
     let mut pair_counts: HashMap<(Pubkey, Pubkey), usize> = HashMap::new();
     for pool in &pools {
         let pair = if pool.mint_x < pool.mint_y {
@@ -2346,7 +2798,23 @@ pub(super) fn filter_pools_without_vault_liquidity(
             vault_keys.len(),
             max_prefilter_keys
         );
-        return Ok((pools, 0, prefilter_pool_count));
+        let mut unchecked_kept_by_dex: HashMap<&'static str, usize> = HashMap::new();
+        let mut unknown_keys: Vec<Pubkey> = Vec::new();
+        for (pool, needs_check) in pools.iter().zip(checked.iter()) {
+            *unchecked_kept_by_dex.entry(pool.dex).or_default() += 1;
+            if *needs_check {
+                unknown_keys.push(pool.key);
+            }
+        }
+        return Ok(VaultFilterOutcome {
+            pools,
+            dropped_empty_by_dex: HashMap::new(),
+            dropped_dust_by_dex: HashMap::new(),
+            unknown_by_dex: HashMap::new(),
+            unchecked_kept_by_dex,
+            dropped_keys: Vec::new(),
+            unknown_keys,
+        });
     }
 
     let batch_size = std::env::var("SCAN_TOKEN_ACCOUNT_BATCH_SIZE")
@@ -2370,6 +2838,15 @@ pub(super) fn filter_pools_without_vault_liquidity(
     let mut dropped_empty = 0usize;
     let mut dropped_dust = 0usize;
     let mut unknown_vaults = 0usize;
+    let mut outcome = VaultFilterOutcome {
+        pools: Vec::new(),
+        dropped_empty_by_dex: HashMap::new(),
+        dropped_dust_by_dex: HashMap::new(),
+        unknown_by_dex: HashMap::new(),
+        unchecked_kept_by_dex: HashMap::new(),
+        dropped_keys: Vec::new(),
+        unknown_keys: Vec::new(),
+    };
     for (mut pool, needs_check) in pools.into_iter().zip(checked) {
         if needs_check {
             let x = amounts.get(&pool.vault_x).copied().flatten();
@@ -2379,14 +2856,29 @@ pub(super) fn filter_pools_without_vault_liquidity(
                     pool.rank = rank;
                     kept.push(pool);
                 }
-                VaultLiquidity::Empty => dropped_empty += 1,
-                VaultLiquidity::Dust => dropped_dust += 1,
+                VaultLiquidity::Empty => {
+                    dropped_empty += 1;
+                    *outcome.dropped_empty_by_dex.entry(pool.dex).or_default() += 1;
+                    outcome
+                        .dropped_keys
+                        .push((pool.key, pool.dex, "vault_empty"));
+                }
+                VaultLiquidity::Dust => {
+                    dropped_dust += 1;
+                    *outcome.dropped_dust_by_dex.entry(pool.dex).or_default() += 1;
+                    outcome
+                        .dropped_keys
+                        .push((pool.key, pool.dex, "vault_dust"));
+                }
                 VaultLiquidity::Unknown => {
                     unknown_vaults += 1;
+                    *outcome.unknown_by_dex.entry(pool.dex).or_default() += 1;
+                    outcome.unknown_keys.push(pool.key);
                     kept.push(pool);
                 }
             }
         } else {
+            *outcome.unchecked_kept_by_dex.entry(pool.dex).or_default() += 1;
             kept.push(pool);
         }
     }
@@ -2397,7 +2889,8 @@ pub(super) fn filter_pools_without_vault_liquidity(
         dropped_dust,
         unknown_vaults
     );
-    Ok((kept, dropped_empty + dropped_dust, unknown_vaults))
+    outcome.pools = kept;
+    Ok(outcome)
 }
 
 /// Keep at most `limit` pools per DEX family, prioritized by measured
@@ -2445,12 +2938,20 @@ pub(super) fn monitored_pools_per_dex() -> usize {
 /// pools with no direct WSOL edge. Those pools may form intermediate hops in
 /// a longer cycle. A nonzero limit is an explicit operator cap, never an
 /// implicit discovery default.
-pub(super) fn select_route_universe(pools: Vec<Pool>, per_dex_limit: usize) -> (Vec<Pool>, usize) {
+/// Returns (kept, cap_dropped, dedupe_dropped): `dedupe_dropped` counts
+/// identical-mint and duplicate-key losses in the first filter (funnel L0),
+/// `cap_dropped` counts the explicit per-DEX cap shortfall (L2 demotion).
+pub(super) fn select_route_universe(
+    pools: Vec<Pool>,
+    per_dex_limit: usize,
+) -> (Vec<Pool>, usize, usize) {
+    let input_count = pools.len();
     let mut seen = HashSet::new();
     let mut unique = pools
         .into_iter()
         .filter(|pool| pool.mint_x != pool.mint_y && seen.insert(pool.key))
         .collect::<Vec<_>>();
+    let dedupe_dropped = input_count.saturating_sub(unique.len());
     // Graph DFS follows adjacency insertion order, so rank the full universe
     // by liquidity before building edges. When an explicit per-DEX cap exists,
     // apply it independently, then restore the same global rank ordering.
@@ -2461,7 +2962,7 @@ pub(super) fn select_route_universe(pools: Vec<Pool>, per_dex_limit: usize) -> (
             .then_with(|| a.key.cmp(&b.key))
     });
     if per_dex_limit == 0 {
-        return (unique, 0);
+        return (unique, 0, dedupe_dropped);
     }
     let before = unique.len();
     let (mut kept, _) = keep_most_liquid_per_dex(unique, per_dex_limit);
@@ -2472,7 +2973,7 @@ pub(super) fn select_route_universe(pools: Vec<Pool>, per_dex_limit: usize) -> (
             .then_with(|| a.key.cmp(&b.key))
     });
     let dropped = before.saturating_sub(kept.len());
-    (kept, dropped)
+    (kept, dropped, dedupe_dropped)
 }
 
 /// Keep the complete connected-graph input for route discovery. A pool
@@ -2484,7 +2985,7 @@ pub(super) fn select_monitored_pools(
     pools: Vec<Pool>,
     _reserves: &HashMap<Pubkey, LoanReserve>,
     per_dex_limit: usize,
-) -> (Vec<Pool>, usize) {
+) -> (Vec<Pool>, usize, usize) {
     select_route_universe(pools, per_dex_limit)
 }
 
@@ -2601,6 +3102,20 @@ pub(super) fn load_inventory() -> Result<(Vec<Pool>, Vec<LoanReserve>), Box<dyn 
     Ok((pools, reserves))
 }
 
+fn validate_targeted_inventory_cluster(root: &serde_json::Value) -> Result<(), Box<dyn Error>> {
+    let cluster = root["coverage"]["cluster"]
+        .as_str()
+        .or_else(|| root["cluster"].as_str())
+        .ok_or("targeted inventory must declare coverage.cluster or top-level cluster")?;
+    if cluster != "mainnet-beta" {
+        return Err(format!(
+            "targeted inventory cluster mismatch: expected mainnet-beta, got {cluster}"
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Load an explicitly selected Mainnet inventory without falling back to the
 /// full on-chain program-account scan. The file limits candidate discovery;
 /// every selected route is still rehydrated from fresh RPC state before quote.
@@ -2612,6 +3127,7 @@ pub(super) fn load_targeted_inventory() -> Result<(Vec<Pool>, Vec<LoanReserve>),
         })?;
     let raw = std::fs::read_to_string(&path)?;
     let root: serde_json::Value = serde_json::from_str(&raw)?;
+    validate_targeted_inventory_cluster(&root)?;
     let expected_pool_rows = root["pools"]
         .as_array()
         .ok_or("targeted inventory must contain a pools array")?
@@ -2671,12 +3187,52 @@ pub(super) fn load_targeted_inventory() -> Result<(Vec<Pool>, Vec<LoanReserve>),
             ..LoanReserve::default()
         });
     }
+    warn_if_cross_dex_rank_skew(&pools, &root);
     eprintln!(
         "Targeted Mainnet inventory loaded: pools={}, Kamino reserves={}, source=local-file; full program-account discovery skipped; live account state will be revalidated before quote",
         pools.len(),
         reserves.len()
     );
     Ok((pools, reserves))
+}
+
+/// Detect mixed-unit `rank` values across DEXes inside a targeted inventory
+/// file (for example USD TVL on one venue alongside raw token amounts on
+/// another). Emits a loud operator warning so dust pools cannot silently hide
+/// behind incomparable rankings.
+fn warn_if_cross_dex_rank_skew(pools: &[Pool], root: &serde_json::Value) {
+    let rank_unit = root["coverage"]["rank_unit"].as_str();
+    let mut by_dex: std::collections::BTreeMap<&'static str, Vec<u128>> =
+        std::collections::BTreeMap::new();
+    for pool in pools {
+        if pool.rank > 0 {
+            by_dex.entry(pool.dex).or_default().push(pool.rank);
+        }
+    }
+    let mut medians: Vec<(&'static str, u128)> = by_dex
+        .into_iter()
+        .map(|(dex, mut ranks)| {
+            ranks.sort_unstable();
+            (dex, ranks[ranks.len() / 2])
+        })
+        .collect();
+    if medians.len() < 2 {
+        return;
+    }
+    medians.sort_by_key(|(_, med)| *med);
+    let min_med = medians[0].1;
+    let max_med = medians[medians.len() - 1].1;
+    if min_med > 0 && max_med / min_med >= 1_000 {
+        let summary = medians
+            .iter()
+            .map(|(dex, med)| format!("{dex}={med}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        eprintln!(
+            "WARNING: targeted inventory rank skew across DEXes ({max_med}/{min_med} >= 1000x); rank_unit={}; medians=[{summary}]. Cross-DEX ranking and bottleneck liquidity ordering may be invalid unless all venues share the same USD rank unit.",
+            rank_unit.unwrap_or("unspecified")
+        );
+    }
 }
 
 fn intern_inventory_dex(dex: &str) -> &'static str {
@@ -3359,8 +3915,9 @@ mod gpa_v2_pagination_tests {
 #[cfg(test)]
 mod pump_discovery_tests {
     use super::{
-        build_pump_pool, discovery_snapshot, pump_token_account_mint, select_pump_mint,
-        validate_pump_curve, ProgramScanFilter,
+        build_pump_pool, discovery_snapshot, fetch_isolated_with_stats, pump_token_account_mint,
+        select_pump_mint, validate_pump_curve, validate_targeted_inventory_cluster, FetchStats,
+        ProgramScanFilter,
     };
     use arb_pump::{PumpFunAdapter, BONDING_CURVE_DISC, BONDING_CURVE_LEN};
     use arb_types::{AccountSnapshot, ProviderId};
@@ -3548,5 +4105,44 @@ mod pump_discovery_tests {
             build_pump_pool(curve_key, &curve, Pubkey::new_unique(), &adapter).err(),
             Some("Pump: mint PDA mismatch")
         );
+    }
+
+    #[test]
+    fn fetch_isolated_continues_without_a_failed_venue() {
+        // One venue failing must yield zero rows + one recorded failure,
+        // never abort the remaining discovery stages.
+        let mut failures = Vec::new();
+        let (rows, stats) = fetch_isolated_with_stats(
+            "damm_v2_program_accounts",
+            Err("provider quota exhausted".into()),
+            &mut failures,
+        );
+        assert!(rows.is_empty());
+        assert_eq!(stats, FetchStats::default());
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].starts_with("damm_v2_program_accounts:"));
+
+        let key = Pubkey::new_unique();
+        let account = solana_sdk::account::Account::default();
+        let (rows, _stats) = fetch_isolated_with_stats(
+            "dlmm_program_accounts",
+            Ok((vec![(key, account)], FetchStats::default())),
+            &mut failures,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(failures.len(), 1, "successful stages record no failure");
+    }
+
+    #[test]
+    fn targeted_inventory_cluster_accepts_explicit_mainnet_tags_only() {
+        let top_level = serde_json::json!({"cluster": "mainnet-beta"});
+        let coverage = serde_json::json!({"coverage": {"cluster": "mainnet-beta"}});
+        let devnet = serde_json::json!({"cluster": "devnet"});
+        let untagged = serde_json::json!({"pools": [], "reserves": []});
+
+        assert!(validate_targeted_inventory_cluster(&top_level).is_ok());
+        assert!(validate_targeted_inventory_cluster(&coverage).is_ok());
+        assert!(validate_targeted_inventory_cluster(&devnet).is_err());
+        assert!(validate_targeted_inventory_cluster(&untagged).is_err());
     }
 }

@@ -70,6 +70,7 @@ mod tests {
         pools: HashMap<Pubkey, (Pubkey, Pubkey, u128, u128)>,
         boundaries: HashMap<(Pubkey, bool), Vec<arb_protocol_interface::DepthBoundary>>,
         impact_threshold: Option<(u64, i32, i32)>,
+        infeasible_ranges: Vec<(u64, u64)>,
     }
 
     impl DexAdapter for GraphMockDex {
@@ -136,6 +137,15 @@ mod tests {
             amount_in: u64,
             swap_for_y: SwapForY,
         ) -> ArbResult<ProtocolQuote> {
+            if self
+                .infeasible_ranges
+                .iter()
+                .any(|(low, high)| (*low..=*high).contains(&amount_in))
+            {
+                return Err(ArbError::Routing(format!(
+                    "test quote intentionally infeasible at input {amount_in}"
+                )));
+            }
             let (_, _, rate_xy_bps, rate_yx_bps) = self.pools[pool];
             let rate = if swap_for_y.0 {
                 rate_xy_bps
@@ -426,6 +436,63 @@ mod tests {
     }
 
     #[test]
+    fn multi_hop_topology_rejects_incoherent_snapshot_before_route_decode() {
+        let pool_a = Pubkey::new_unique();
+        let pool_b = Pubkey::new_unique();
+        let owner = Pubkey::new_unique();
+        let provider = ProviderId::new("rpc-a");
+        let view = SnapshotView::new(
+            ClockContext {
+                slot: Slot(10),
+                epoch: 0,
+                unix_timestamp: 0,
+            },
+            HashMap::from([
+                (
+                    pool_a,
+                    AccountSnapshot {
+                        pubkey: pool_a,
+                        owner,
+                        data: Arc::from(Vec::<u8>::new()),
+                        slot: Slot(10),
+                        write_version: WriteVersion(0),
+                        provider: provider.clone(),
+                        received_at_ns: UnixTimestampNs(0),
+                    },
+                ),
+                (
+                    pool_b,
+                    AccountSnapshot {
+                        pubkey: pool_b,
+                        owner,
+                        data: Arc::from(Vec::<u8>::new()),
+                        slot: Slot(11),
+                        write_version: WriteVersion(0),
+                        provider,
+                        received_at_ns: UnixTimestampNs(0),
+                    },
+                ),
+            ]),
+        );
+        let dex = GraphMockDex {
+            program: Pubkey::new_unique(),
+            pools: HashMap::new(),
+            boundaries: HashMap::new(),
+            impact_threshold: None,
+            infeasible_ranges: Vec::new(),
+        };
+        let route = super::topology::MultiHopRoute {
+            flash_reserve: Pubkey::new_unique(),
+            loan_mint: Pubkey::new_unique(),
+            hops: Vec::new(),
+        };
+
+        let error =
+            super::evaluation::validate_multi_hop_route_topology(&route, &dex, &view).unwrap_err();
+        assert!(error.to_string().contains("snapshot incoherent"), "{error}");
+    }
+
+    #[test]
     fn multi_hop_budget_keeps_interval_interiors_apart_from_breakpoints() {
         let all = (1u64..=40).collect::<Vec<_>>();
         let boundaries: Vec<u64> = (2..=38).collect();
@@ -559,6 +626,7 @@ mod tests {
         let dex = GraphMockDex {
             program,
             impact_threshold: Some((120_000, 100, 1_200)),
+            infeasible_ranges: Vec::new(),
             pools,
             boundaries: HashMap::new(),
         };
@@ -631,6 +699,7 @@ mod tests {
         let dex = GraphMockDex {
             program,
             impact_threshold: None,
+            infeasible_ranges: Vec::new(),
             pools,
             boundaries: HashMap::new(),
         };
@@ -754,6 +823,7 @@ mod tests {
         let dex = GraphMockDex {
             program,
             impact_threshold: None,
+            infeasible_ranges: Vec::new(),
             pools,
             boundaries: HashMap::new(),
         };
@@ -826,6 +896,7 @@ mod tests {
         let dex = GraphMockDex {
             program,
             impact_threshold: None,
+            infeasible_ranges: Vec::new(),
             pools,
             boundaries: HashMap::new(),
         };
@@ -1013,6 +1084,7 @@ mod tests {
         let dex = GraphMockDex {
             program,
             impact_threshold: None,
+            infeasible_ranges: Vec::new(),
             pools,
             boundaries,
         };
@@ -1127,6 +1199,54 @@ mod tests {
     }
 
     #[test]
+    fn depth_boundary_mapping_does_not_assume_contiguous_feasibility() {
+        let mint_a = Pubkey::new_unique();
+        let mint_b = Pubkey::new_unique();
+        let program = Pubkey::new_unique();
+        let pool = Pubkey::new_unique();
+        let dex = GraphMockDex {
+            program,
+            pools: HashMap::from([(pool, (mint_a, mint_b, 20_000, 5_000))]),
+            boundaries: HashMap::new(),
+            impact_threshold: None,
+            infeasible_ranges: vec![(200, 300)],
+        };
+        let view = view_for(&[pool], program);
+        let prefix = vec![PoolEdge {
+            pool,
+            input_mint: mint_a,
+            output_mint: mint_b,
+            swap_for_y: SwapForY::X_TO_Y,
+            mechanism: PoolMechanism::SingleBinLadder,
+            marginal_rate: Some((2, 1)),
+        }];
+        let mut cache = HashMap::new();
+
+        let mapped = map_depth_boundary_to_loan(
+            &dex,
+            &view,
+            mint_a,
+            &prefix,
+            540,
+            SizingBounds {
+                min_loan_amount: 100,
+                max_loan_amount: 1_000,
+            },
+            &mut cache,
+        )
+        .expect("a feasible sampled region exists on either side of the gap");
+
+        assert!(
+            !(200..=300).contains(&mapped),
+            "mapping must never return an input in the deliberately infeasible interval"
+        );
+        assert!(
+            cached_prefix_output(&dex, &view, mint_a, &prefix, mapped, &mut cache).is_some(),
+            "mapped candidate must be supported by an exact prefix quote"
+        );
+    }
+
+    #[test]
     fn bellman_search_selects_the_best_exact_pool_path_and_sizes_by_depth_candidates() {
         let mint_a = Pubkey::new_unique();
         let mint_b = Pubkey::new_unique();
@@ -1143,6 +1263,7 @@ mod tests {
         let dex = GraphMockDex {
             program,
             impact_threshold: None,
+            infeasible_ranges: Vec::new(),
             pools,
             boundaries: HashMap::new(),
         };
@@ -1258,6 +1379,7 @@ mod tests {
         let dex = GraphMockDex {
             program,
             impact_threshold: None,
+            infeasible_ranges: Vec::new(),
             pools: HashMap::from([
                 (first_pool, (mint_a, mint_b, 20_000, 5_000)),
                 (closing_pool, (mint_a, mint_b, 5_000, 6_000)),
@@ -1326,6 +1448,7 @@ mod tests {
         let dex = GraphMockDex {
             program,
             impact_threshold: None,
+            infeasible_ranges: Vec::new(),
             pools: HashMap::from([
                 (pool_ab, (mint_a, mint_b, 11_000, 9_000)),
                 (pool_bc, (mint_b, mint_c, 11_000, 9_000)),
@@ -1497,6 +1620,7 @@ mod tests {
         let dex = GraphMockDex {
             program,
             impact_threshold: None,
+            infeasible_ranges: Vec::new(),
             pools,
             boundaries: HashMap::new(),
         };

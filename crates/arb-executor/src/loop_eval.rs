@@ -57,6 +57,9 @@ pub struct PreparedLoop {
     pub min_out_b: u64,
     /// Profit breakdown calculated for the plan.
     pub breakdown: ProfitBreakdown,
+    /// Immutable fee snapshot behind the plan's repriced costs; composition
+    /// validates its composed transaction against this exact snapshot.
+    pub fee_snapshot: arb_strategy::FeeSnapshot,
 }
 
 /// Result of evaluating one loop without touching signers or submission transports.
@@ -305,11 +308,12 @@ impl Engine {
             raw_per_lamport,
         )?;
 
-        let quoted_priority_fee_lamports = self.resolve_priority_fee_quote(
-            &[loop_def.pool_a, loop_def.pool_b],
-            self.risk.compute_unit_limit,
-            clock.slot.0,
-        )?;
+        let (quoted_priority_fee_lamports, priority_fee_source, priority_fallback_flags) = self
+            .resolve_priority_fee_quote_detailed(
+                &[loop_def.pool_a, loop_def.pool_b],
+                self.risk.compute_unit_limit,
+                clock.slot.0,
+            )?;
         // The V1 priority fee is an absolute lamport total that does not
         // depend on the CU limit, so the quoted fee is already final in
         // both Fixed and Measured modes: sizing optimizes against the
@@ -432,6 +436,8 @@ impl Engine {
             .profit_calculated
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
+        let mut tip_source = "none";
+        let mut tip_stale_or_unavailable = false;
         let (split_priority_fee_lamports, tip_lamports) =
             if !split_send_transaction_fee && tip_bps > 0 && tip_cap >= MIN_BUNDLE_TIP_LAMPORTS {
                 // Bundle mode: align discovery tip pricing with `gate_jito_tip`
@@ -457,6 +463,12 @@ impl Engine {
                     now_ms,
                 ) {
                     crate::tip_floor::JitoTipDecision::Tip(quote) => {
+                        tip_source = if quote.data_stale {
+                            "jito-tip-floor-stale"
+                        } else {
+                            "jito-tip-floor-percentile"
+                        };
+                        tip_stale_or_unavailable = quote.data_stale;
                         (search_priority_fee_lamports, quote.tip_lamports)
                     }
                     crate::tip_floor::JitoTipDecision::Rejected(reason) => {
@@ -493,6 +505,10 @@ impl Engine {
                 )?
             };
         priority_fee_lamports = split_priority_fee_lamports;
+        if tip_lamports > 0 && tip_source == "none" {
+            // Send-transaction validator tip (70/30 split), not a Jito bundle.
+            tip_source = "profit-share-send-split";
+        }
         if tip_lamports > 0 || priority_fee_lamports != costs.priority_fee_lamports {
             let costs = ExternalCosts {
                 priority_fee_lamports,
@@ -716,6 +732,31 @@ impl Engine {
             None,
         );
 
+        // One immutable snapshot behind the repriced plan: built from the
+        // final priority/tip actually committed, so optimization, selection
+        // and composition validation all read the same fee assumptions.
+        // `bundle_enabled` also covers the send-transaction validator-tip
+        // split (no bundle dispatcher), whose tip is labeled accordingly.
+        let fee_snapshot = arb_strategy::FeeSnapshot::v1(arb_strategy::V1FeeSnapshotParams {
+            lamports_per_signature: self.lamports_per_signature,
+            billed_signature_count: 1,
+            priority_fee_lamports,
+            jito_tip_lamports: tip_lamports,
+            bundle_enabled: self.executor.bundle_dispatcher.is_some()
+                || tip_lamports == 0
+                || split_send_transaction_fee,
+            compute_unit_limit: Some(self.risk.compute_unit_limit),
+            priority_fee_source,
+            jito_tip_source: tip_source.to_string(),
+            observation_timestamp_ms: now_ms,
+            fallback_flags: arb_strategy::FeeFallbackFlags {
+                tip_stale_or_unavailable,
+                ..priority_fallback_flags
+            },
+            base_fee_defaulted: self.lamports_per_signature
+                == arb_tx::BASE_FEE_LAMPORTS_PER_SIGNATURE,
+        })?;
+
         Ok(LoopEvaluationOutcome {
             stage,
             breakdown: breakdown.clone(),
@@ -731,6 +772,7 @@ impl Engine {
                 min_out_a,
                 min_out_b,
                 breakdown,
+                fee_snapshot,
             }),
         })
     }

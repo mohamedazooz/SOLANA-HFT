@@ -8,7 +8,9 @@ use crate::{
     ExternalCosts,
 };
 use arb_errors::{ArbError, ArbResult};
-use arb_protocol_interface::{DexAdapter, FlashLoanSource};
+use arb_protocol_interface::{
+    AnalyticCurveProfile, AnalyticCurveSegment, DexAdapter, FlashLoanSource,
+};
 use arb_types::SnapshotView;
 use solana_pubkey::Pubkey;
 use std::collections::{HashMap, HashSet};
@@ -117,10 +119,127 @@ pub(super) fn cached_prefix_output(
     Some(amount)
 }
 
-/// Convert a downstream pool-input boundary back into the first pool's loan
-/// units using exact quotes through the prefix. The inverse is found by
-/// monotone integer bisection within the prefix's feasible input interval.
-/// Unquotable prefixes are rejected, never converted using marginal-rate math.
+fn checked_ceil_div(numerator: u128, denominator: u128) -> Option<u128> {
+    if denominator == 0 {
+        return None;
+    }
+    let quotient = numerator / denominator;
+    if numerator.is_multiple_of(denominator) {
+        Some(quotient)
+    } else {
+        quotient.checked_add(1)
+    }
+}
+
+fn analytic_segment_output_delta(
+    segment: &AnalyticCurveSegment,
+    input_delta: u128,
+) -> Option<u128> {
+    if input_delta > segment.input_capacity
+        || segment.marginal_rate_num == 0
+        || segment.marginal_rate_den == 0
+    {
+        return None;
+    }
+    let rate_input = input_delta.checked_mul(segment.marginal_rate_num)?;
+    if segment.virtual_input_reserve_num == 0 {
+        return Some(rate_input / segment.marginal_rate_den);
+    }
+    let reserve_delta = input_delta.checked_mul(segment.virtual_input_reserve_den)?;
+    let reserve = segment
+        .virtual_input_reserve_num
+        .checked_add(reserve_delta)?;
+    let numerator = rate_input.checked_mul(segment.virtual_input_reserve_num)?;
+    let denominator = segment.marginal_rate_den.checked_mul(reserve)?;
+    Some(numerator / denominator)
+}
+
+fn analytic_segment_input_delta(
+    segment: &AnalyticCurveSegment,
+    output_delta: u128,
+) -> Option<u128> {
+    if output_delta == 0 {
+        return Some(0);
+    }
+    if segment.marginal_rate_num == 0 || segment.marginal_rate_den == 0 {
+        return None;
+    }
+    if segment.virtual_input_reserve_num == 0 {
+        return checked_ceil_div(
+            output_delta.checked_mul(segment.marginal_rate_den)?,
+            segment.marginal_rate_num,
+        );
+    }
+    if segment.virtual_input_reserve_den == 0 {
+        return None;
+    }
+    let numerator = output_delta
+        .checked_mul(segment.marginal_rate_den)?
+        .checked_mul(segment.virtual_input_reserve_num)?;
+    let gross_rate = segment
+        .marginal_rate_num
+        .checked_mul(segment.virtual_input_reserve_num)?;
+    let output_reserve = output_delta
+        .checked_mul(segment.virtual_input_reserve_den)?
+        .checked_mul(segment.marginal_rate_den)?;
+    let denominator = gross_rate.checked_sub(output_reserve)?;
+    checked_ceil_div(numerator, denominator)
+}
+
+/// Invert exact piecewise curve segments into candidate input amounts. Every
+/// candidate is still checked with the adapter's exact quote before it can be
+/// used by the optimizer. No global monotonic-feasibility assumption is made.
+fn analytic_inverse_candidates(
+    profile: &AnalyticCurveProfile,
+    target_output: u128,
+    bounds: SizingBounds,
+) -> Vec<u64> {
+    let mut candidates = Vec::new();
+    for segment in &profile.segments {
+        if segment.input_capacity == 0 {
+            continue;
+        }
+        let Some(output_capacity) = analytic_segment_output_delta(segment, segment.input_capacity)
+        else {
+            continue;
+        };
+        let Some(segment_output_end) = segment.output_start.checked_add(output_capacity) else {
+            continue;
+        };
+        if target_output < segment.output_start || target_output > segment_output_end {
+            continue;
+        }
+        let output_delta = target_output - segment.output_start;
+        let Some(input_delta) = analytic_segment_input_delta(segment, output_delta) else {
+            continue;
+        };
+        if input_delta > segment.input_capacity {
+            continue;
+        }
+        let Some(input_raw) = segment.input_start.checked_add(input_delta) else {
+            continue;
+        };
+        let Ok(input) = u64::try_from(input_raw) else {
+            continue;
+        };
+        for candidate in [input.saturating_sub(1), input, input.saturating_add(1)] {
+            if candidate >= bounds.min_loan_amount && candidate <= bounds.max_loan_amount {
+                candidates.push(candidate);
+            }
+        }
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    candidates
+}
+
+/// Map a downstream depth boundary to a bounded loan-size candidate.
+///
+/// Exact analytical segment inversion is the fast path for one-edge prefixes.
+/// Its candidate is checked against exact prefix quotes. When the adapter
+/// cannot represent the curve faithfully, the bounded non-monotone sampling
+/// fallback remains in place. Feasibility and profitability are always
+/// re-evaluated by the complete-route optimizer.
 pub(super) fn map_depth_boundary_to_loan(
     dex: &dyn DexAdapter,
     view: &SnapshotView,
@@ -130,56 +249,128 @@ pub(super) fn map_depth_boundary_to_loan(
     bounds: SizingBounds,
     cache: &mut HashMap<u64, Option<u64>>,
 ) -> Option<u64> {
+    let analytic_profile = if prefix.len() == 1 {
+        let edge = &prefix[0];
+        dex.analytic_curve_profile(&edge.pool, view, edge.swap_for_y)
+    } else {
+        None
+    };
+    map_depth_boundary_to_loan_with_profile(
+        dex,
+        view,
+        loan_mint,
+        prefix,
+        target_input,
+        bounds,
+        analytic_profile.as_ref(),
+        cache,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn map_depth_boundary_to_loan_with_profile(
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    loan_mint: Pubkey,
+    prefix: &[PoolEdge],
+    target_input: u128,
+    bounds: SizingBounds,
+    analytic_profile: Option<&AnalyticCurveProfile>,
+    cache: &mut HashMap<u64, Option<u64>>,
+) -> Option<u64> {
+    const SCAN_POINTS: u128 = 33;
+    const SCAN_RADIUS_BPS: u128 = 100;
+
     let target = u64::try_from(target_input).ok()?;
+    if bounds.min_loan_amount > bounds.max_loan_amount {
+        return None;
+    }
     if prefix.is_empty() {
         return (target >= bounds.min_loan_amount && target <= bounds.max_loan_amount)
             .then_some(target);
     }
 
-    let probes = generate_candidates(bounds.min_loan_amount, bounds.max_loan_amount, 24);
-    let seed = probes.into_iter().find(|amount| {
-        cached_prefix_output(dex, view, loan_mint, prefix, *amount, cache).is_some()
-    })?;
-    let seed_output = cached_prefix_output(dex, view, loan_mint, prefix, seed, cache)?;
-
-    let mut feasible_high = bounds.max_loan_amount;
-    if cached_prefix_output(dex, view, loan_mint, prefix, feasible_high, cache).is_none() {
-        // Exact quotes can reject inputs beyond the finite loaded range.
-        // Find the top of the contiguous feasible interval above the seed.
-        let mut low = seed;
-        let mut high = feasible_high;
-        while low.saturating_add(1) < high {
-            let mid = low + (high - low) / 2;
-            if cached_prefix_output(dex, view, loan_mint, prefix, mid, cache).is_some() {
-                low = mid;
-            } else {
-                high = mid;
+    if let Some(profile) = analytic_profile {
+        let mut best: Option<(u64, u64)> = None;
+        for amount in analytic_inverse_candidates(profile, target_input, bounds) {
+            let Some(output) = cached_prefix_output(dex, view, loan_mint, prefix, amount, cache)
+            else {
+                continue;
+            };
+            let candidate = (output.abs_diff(target), amount);
+            if best.is_none_or(|current| candidate < current) {
+                best = Some(candidate);
             }
         }
-        feasible_high = low;
-    }
-
-    let high_output = cached_prefix_output(dex, view, loan_mint, prefix, feasible_high, cache)?;
-    if high_output < target {
-        return None;
-    }
-    if seed_output >= target {
-        return Some(seed);
-    }
-
-    let mut low = seed;
-    let mut high = feasible_high;
-    while low < high {
-        let mid = low + (high - low) / 2;
-        match cached_prefix_output(dex, view, loan_mint, prefix, mid, cache) {
-            Some(output) if output >= target => high = mid,
-            Some(_) => low = mid.saturating_add(1),
-            None => high = mid.saturating_sub(1),
+        if let Some((_, amount)) = best {
+            return Some(amount);
         }
     }
-    cached_prefix_output(dex, view, loan_mint, prefix, low, cache)
-        .filter(|output| *output >= target)
-        .map(|_| low)
+
+    // Find a coarse exact-quote seed across the bounded loan domain. This
+    // deliberately samples feasibility instead of binary-searching it.
+    let mut coarse = generate_candidates(bounds.min_loan_amount, bounds.max_loan_amount, 24);
+    let mut estimate = u128::from(target);
+    let mut valid_rate = true;
+    for edge in prefix.iter().rev() {
+        match edge.marginal_rate {
+            Some((rate_num, rate_den)) if rate_num > 0 && rate_den > 0 => {
+                let Some(next) = estimate
+                    .checked_mul(rate_den)
+                    .and_then(|value| value.checked_add(rate_num - 1))
+                else {
+                    valid_rate = false;
+                    break;
+                };
+                estimate = next / rate_num;
+            }
+            _ => {
+                valid_rate = false;
+                break;
+            }
+        }
+    }
+    if valid_rate {
+        if let Ok(amount) = u64::try_from(estimate) {
+            coarse.push(amount.clamp(bounds.min_loan_amount, bounds.max_loan_amount));
+        }
+    }
+    coarse.sort_unstable();
+    coarse.dedup();
+
+    let seed = coarse
+        .into_iter()
+        .filter_map(|amount| {
+            cached_prefix_output(dex, view, loan_mint, prefix, amount, cache)
+                .map(|output| (output.abs_diff(target), amount))
+        })
+        .min()
+        .map(|(_, amount)| amount)?;
+
+    // Refine locally with exact quotes. The closest quote is a candidate hint,
+    // not a hard feasibility boundary; the optimizer re-quotes every selected
+    // amount through the complete route.
+    let radius = u64::try_from((u128::from(seed) * SCAN_RADIUS_BPS / 10_000).max(32)).ok()?;
+    let low = seed.saturating_sub(radius).max(bounds.min_loan_amount);
+    let high = seed.saturating_add(radius).min(bounds.max_loan_amount);
+    let span = u128::from(high - low);
+
+    let mut best: Option<(u64, u64)> = None;
+    for index in 0..SCAN_POINTS {
+        let offset = span.checked_mul(index)? / (SCAN_POINTS - 1);
+        let amount = low.checked_add(u64::try_from(offset).ok()?)?;
+        let Some(output) = cached_prefix_output(dex, view, loan_mint, prefix, amount, cache) else {
+            continue;
+        };
+        let distance = output.abs_diff(target);
+        if best.is_none_or(|(best_distance, best_amount)| {
+            (distance, amount) < (best_distance, best_amount)
+        }) {
+            best = Some((distance, amount));
+        }
+    }
+
+    best.map(|(_, amount)| amount)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -198,6 +389,12 @@ fn collect_depth_candidates_recursive(
     collection: &mut DepthCandidateCollection,
 ) {
     let mut prefix_cache = HashMap::new();
+    let prefix_analytic_profile = if prefix.len() == 1 {
+        let prefix_edge = &prefix[0];
+        dex.analytic_curve_profile(&prefix_edge.pool, view, prefix_edge.swap_for_y)
+    } else {
+        None
+    };
     for edge in graph.edges_from(&current_mint) {
         if collection.path_states_visited >= max_path_states {
             collection.truncated = true;
@@ -249,13 +446,14 @@ fn collect_depth_candidates_recursive(
 
         let mut mapped = Vec::with_capacity(sampled_targets.len());
         for target in sampled_targets {
-            match map_depth_boundary_to_loan(
+            match map_depth_boundary_to_loan_with_profile(
                 dex,
                 view,
                 loan_mint,
                 prefix,
                 u128::from(target),
                 bounds,
+                prefix_analytic_profile.as_ref(),
                 &mut prefix_cache,
             ) {
                 Some(amount) => mapped.push(amount),
@@ -735,4 +933,90 @@ pub fn optimize_bellman_loan_amount(
         infeasible_inputs,
         elapsed_ns: u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
     })
+}
+
+#[cfg(test)]
+mod analytic_inverse_tests {
+    use super::*;
+
+    fn segment(
+        input_start: u128,
+        output_start: u128,
+        input_capacity: u128,
+        marginal_rate_num: u128,
+        marginal_rate_den: u128,
+        virtual_input_reserve_num: u128,
+        virtual_input_reserve_den: u128,
+    ) -> AnalyticCurveSegment {
+        AnalyticCurveSegment {
+            input_start,
+            output_start,
+            input_capacity,
+            marginal_rate_num,
+            marginal_rate_den,
+            virtual_input_reserve_num,
+            virtual_input_reserve_den,
+            fee_rate: None,
+            volatility_fee_state: None,
+        }
+    }
+
+    fn bounds() -> SizingBounds {
+        SizingBounds {
+            min_loan_amount: 1,
+            max_loan_amount: 1_000,
+        }
+    }
+
+    #[test]
+    fn analytic_inverse_maps_linear_segment_and_exact_neighbors() {
+        let profile = AnalyticCurveProfile {
+            segments: vec![segment(0, 0, 100, 2, 1, 0, 1)],
+            monotone_concave: true,
+            complete: true,
+        };
+
+        let candidates = analytic_inverse_candidates(&profile, 50, bounds());
+        assert_eq!(candidates, vec![24, 25, 26]);
+    }
+
+    #[test]
+    fn analytic_inverse_maps_constant_product_segment() {
+        // y = 2*x / (1 + x/100); x=25 produces y=40.
+        let profile = AnalyticCurveProfile {
+            segments: vec![segment(0, 0, 100, 2, 1, 100, 1)],
+            monotone_concave: true,
+            complete: true,
+        };
+
+        let candidates = analytic_inverse_candidates(&profile, 40, bounds());
+        assert_eq!(candidates, vec![24, 25, 26]);
+    }
+
+    #[test]
+    fn analytic_inverse_checks_each_segment_without_global_monotonicity() {
+        let profile = AnalyticCurveProfile {
+            segments: vec![
+                segment(0, 0, 10, 1, 1, 0, 1),
+                // A later feasible segment whose output range overlaps the first.
+                segment(20, 5, 10, 1, 1, 0, 1),
+            ],
+            monotone_concave: false,
+            complete: false,
+        };
+
+        let candidates = analytic_inverse_candidates(&profile, 7, bounds());
+        assert_eq!(candidates, vec![6, 7, 8, 21, 22, 23]);
+    }
+
+    #[test]
+    fn analytic_inverse_returns_no_candidate_outside_profile_coverage() {
+        let profile = AnalyticCurveProfile {
+            segments: vec![segment(0, 0, 10, 1, 1, 0, 1)],
+            monotone_concave: true,
+            complete: false,
+        };
+
+        assert!(analytic_inverse_candidates(&profile, 50, bounds()).is_empty());
+    }
 }

@@ -23,6 +23,21 @@ fn pinned_program_ids_match_base58() {
         (pins::TOKEN_PROGRAM_ID, pins::token_program_id()),
         (pins::TOKEN_2022_PROGRAM_ID, pins::token_2022_program_id()),
         (pins::MEMO_PROGRAM_ID, pins::memo_program_id()),
+        (pins::DAMM_V1_PROGRAM_ID, pins::damm_v1_program_id()),
+        (
+            pins::DYNAMIC_VAULT_PROGRAM_ID,
+            pins::dynamic_vault_program_id(),
+        ),
+        (pins::DLMM_PRO_PROGRAM_ID, pins::dlmm_pro_program_id()),
+        (
+            pins::RAYDIUM_AMM_V4_PROGRAM_ID,
+            pins::raydium_amm_v4_program_id(),
+        ),
+        (
+            pins::RAYDIUM_STABLE_PROGRAM_ID,
+            pins::raydium_stable_program_id(),
+        ),
+        (pins::PUMP_PROGRAM_ID, pins::pump_program_id()),
     ];
     for (s, pk) in cases {
         assert_eq!(pk, Pubkey::from_str(s).unwrap(), "mismatch for {s}");

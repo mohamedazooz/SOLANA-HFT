@@ -244,10 +244,13 @@ impl AccountStore {
                 let existing = occ.get();
                 if update.slot < existing.slot.0 {
                     let gap = existing.slot.0.saturating_sub(update.slot);
-                    // A packet a few slots behind, even if it arrives later, is a
-                    // lagging RPC response. Keep the higher slot. A deep rewind is
-                    // still a fork.
-                    if update.received_at_ns <= existing.received_at_ns
+                    // A lower slot from another provider is a lagging source,
+                    // not proof that the already-observed higher slot is a fork.
+                    // Keep the higher snapshot; source coherence is enforced when
+                    // a route bundle is assembled. Same-provider deep rewinds
+                    // remain fork signals.
+                    if update.provider != existing.provider
+                        || update.received_at_ns <= existing.received_at_ns
                         || gap <= Self::RPC_SLOT_LAG_TOLERANCE
                     {
                         return Ok(());
@@ -450,6 +453,29 @@ impl AccountStore {
         Ok(view)
     }
 
+    /// Return keys from `keys` that are missing or whose stored slot lags
+    /// `target_slot` by more than `max_slot_skew`.
+    pub fn lagging_keys(
+        &self,
+        keys: &[Pubkey],
+        target_slot: arb_types::Slot,
+        max_slot_skew: u64,
+    ) -> Vec<Pubkey> {
+        let min_acceptable_slot = target_slot.0.saturating_sub(max_slot_skew);
+        let guard = self
+            .snapshots
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut lagging = Vec::new();
+        for key in keys {
+            match guard.get(key) {
+                Some(snap) if snap.slot.0 >= min_acceptable_slot => {}
+                _ => lagging.push(*key),
+            }
+        }
+        lagging
+    }
+
     /// Reject an RPC snapshot that cannot safely represent the current live
     /// state. RPC account responses do not expose write_version, so a same-slot
     /// disagreement with a chain-provider update is ambiguous and must fail
@@ -463,21 +489,17 @@ impl AccountStore {
         self.validate_rpc_snapshot_view_with_head_lag(view, max_head_lag)
     }
 
-    /// Validate an HTTP fallback for a route whose complete dependency set
-    /// has not produced an accountNotification payload in the current WS
-    /// epoch. In that case a healthy WS Clock must not force the unrelated RPC
-    /// context to exactly equal the global live head. The configured staleness
-    /// limit bounds that global lag, while per-account checks still reject any
-    /// requested account with a newer WS update or same-slot conflict.
+    /// Validate a coherent HTTP fallback for a route. The RPC response is a
+    /// point-in-time snapshot; live WS updates that arrive after its context
+    /// slot are acceptable only inside the same configured staleness window.
+    /// Same-slot disagreement remains ambiguous (RPC has no write_version)
+    /// and is always rejected.
     pub fn validate_rpc_snapshot_view_for_route(
         &self,
         view: &SnapshotView,
         max_staleness_slots: u64,
         _route_dependencies_fully_observed: bool,
     ) -> ArbResult<()> {
-        // Global head lag may come from an unrelated WS shard/provider. The
-        // configured bound applies to that global watermark; per-account
-        // checks below still reject any route dependency with a newer update.
         self.validate_rpc_snapshot_view_with_head_lag(view, max_staleness_slots)
     }
 
@@ -509,9 +531,12 @@ impl AccountStore {
                 continue;
             };
             if live_snapshot.slot.0 > rpc_slot {
-                return Err(ArbError::Snapshot(SnapshotRejection::Stale {
-                    age_slots: live_snapshot.slot.0.saturating_sub(rpc_slot),
-                }));
+                let account_lag = live_snapshot.slot.0.saturating_sub(rpc_slot);
+                if account_lag > max_head_lag {
+                    return Err(ArbError::Snapshot(SnapshotRejection::Stale {
+                        age_slots: account_lag,
+                    }));
+                }
             }
             if live_snapshot.slot.0 == rpc_slot
                 && (live_snapshot.owner != rpc_snapshot.owner
@@ -1082,6 +1107,32 @@ mod tests {
             .unwrap();
         assert!(!store.is_uncertain());
         assert!(store.bundle(&[a], clock(41), 0, 0).is_ok());
+    }
+
+    #[test]
+    fn lower_slot_from_another_provider_is_ignored_as_lagging_data() {
+        let store = AccountStore::new();
+        let account = Pubkey::new_unique();
+        store
+            .apply(update_with_provider(account, 40, 1, "ws:primary", 7, 10))
+            .unwrap();
+
+        store
+            .apply(update_with_provider(
+                account,
+                10,
+                2,
+                "http:lagging-fallback",
+                9,
+                11,
+            ))
+            .unwrap();
+
+        assert!(!store.is_uncertain());
+        assert_eq!(store.head_slot(), 40);
+        let current = store.get(&account).expect("higher-slot snapshot remains");
+        assert_eq!(current.slot, Slot(40));
+        assert_eq!(current.data.as_ref(), &[7; 8]);
     }
 
     #[test]
@@ -1684,7 +1735,7 @@ mod tests {
     }
 
     #[test]
-    fn route_rpc_fallback_uses_configured_global_lag_but_rejects_newer_route_accounts() {
+    fn route_rpc_fallback_allows_only_bounded_global_and_account_lag() {
         let store = AccountStore::new();
         let clock_key = Pubkey::new_unique();
         let pool_key = Pubkey::new_unique();
@@ -1719,19 +1770,18 @@ mod tests {
             }))
         ));
 
-        // A newer live update for one of the requested accounts still blocks
-        // an older HTTP copy, even when the global head lag is within policy.
+        // A WS account update that arrives after the HTTP context is allowed
+        // only within the configured staleness window. The quote is from one
+        // coherent RPC slot; the transaction's closing min-out remains the
+        // on-chain guard against adverse movement after that slot.
         store
             .apply(update_with_provider(pool_key, 99, 2, "ws-pool", 9, 12))
             .unwrap();
-        let stale_account =
+        let bounded_account_lag =
             SnapshotView::new(clock(98), HashMap::from([(pool_key, rpc_snapshot(98))]));
-        assert!(matches!(
-            store.validate_rpc_snapshot_view_for_route(&stale_account, 4, false),
-            Err(ArbError::Snapshot(SnapshotRejection::Stale {
-                age_slots: 1
-            }))
-        ));
+        assert!(store
+            .validate_rpc_snapshot_view_for_route(&bounded_account_lag, 4, false)
+            .is_ok());
     }
 
     #[test]
@@ -1798,6 +1848,23 @@ mod tests {
             }))
         ));
         assert!(store.is_uncertain());
+    }
+
+    #[test]
+    fn lagging_keys_identifies_missing_and_skewed_accounts_only() {
+        let store = AccountStore::new();
+        let fresh = Pubkey::new_unique();
+        let boundary = Pubkey::new_unique();
+        let skewed = Pubkey::new_unique();
+        let missing = Pubkey::new_unique();
+
+        store.apply(update(fresh, 100, 1)).unwrap();
+        store.apply(update(boundary, 98, 2)).unwrap();
+        store.apply(update(skewed, 97, 3)).unwrap();
+
+        let lagging =
+            store.lagging_keys(&[fresh, boundary, skewed, missing], arb_types::Slot(100), 2);
+        assert_eq!(lagging, vec![skewed, missing]);
     }
 
     #[test]

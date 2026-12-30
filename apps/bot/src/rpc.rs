@@ -775,6 +775,9 @@ impl TipFloorSource for JitoTipFloorSource {
                         let read = |key: &str| entry.get(key).and_then(parse_sol_value_to_lamports);
                         let p50 = read("landed_tips_50th_percentile");
                         let p75 = read("landed_tips_75th_percentile");
+                        // Jito does not currently publish a 90th percentile;
+                        // read it if present, else selection falls back to p75.
+                        let p90 = read("landed_tips_90th_percentile");
                         let p95 = read("landed_tips_95th_percentile");
                         // Any one published percentile keeps the snapshot usable.
                         if p50.is_none() && p75.is_none() && p95.is_none() {
@@ -783,6 +786,7 @@ impl TipFloorSource for JitoTipFloorSource {
                         Some(TipFloorSnapshot {
                             p50_lamports: p50.unwrap_or(0),
                             p75_lamports: p75.or(p50).unwrap_or(0),
+                            p90_lamports: p90.unwrap_or(0),
                             p95_lamports: p95.or(p75).or(p50).unwrap_or(0),
                             ema_p50_lamports: read("ema_landed_tips_50th_percentile")
                                 .or(p50)

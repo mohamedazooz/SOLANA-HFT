@@ -5,14 +5,16 @@
 mod config;
 mod dead_pool;
 mod entry;
+mod lifecycle;
 mod quote_workers;
 mod report;
 mod route_support;
+mod scheduler;
 mod ws;
 
 #[allow(unused_imports)]
 pub(super) use dead_pool::{
-    candidate_has_active_dead_pool, dead_pool_pubkey_from_reason, is_dead_pool_rejection_code,
+    candidate_dead_pool_retry_at, dead_pool_pubkey_from_reason, is_dead_pool_rejection_code,
 };
 #[allow(unused_imports)]
 pub(super) use report::discovery_funnel_counts;
@@ -188,6 +190,20 @@ mod quote_revision_tests {
             "no_positive_size_after_modeled_costs"
         );
         assert_eq!(evaluations[0]["net_profit_raw"], "-5125");
+    }
+
+    #[test]
+    fn unknown_update_slot_zero_never_counts_as_covered() {
+        // Slot 0 means no dependency update was observed (unknown), not
+        // coverage: a coherent quote must not be preserved as "covering"
+        // an unknown update at watch cutoff.
+        let evaluation = json!({
+            "status": "no_positive_size_after_modeled_costs",
+            "quote_slot": 482_500_960,
+            "all_quote_accounts_same_slot": true
+        });
+        assert!(!route_quote_covers_update(&evaluation, 0));
+        assert!(route_quote_covers_update(&evaluation, 482_500_950));
     }
 
     #[test]
@@ -548,12 +564,13 @@ mod route_queue_tests {
     }
 
     #[test]
-    fn account_store_recovery_uses_http_after_watch_cutoff_even_if_ws_is_down() {
-        assert!(should_recover_account_store(true, false, false, true));
-        assert!(!should_recover_account_store(true, false, false, false));
-        assert!(should_recover_account_store(true, true, false, true));
-        assert!(!should_recover_account_store(false, false, false, true));
-        assert!(!should_recover_account_store(false, true, true, false));
+    fn account_store_recovery_is_gated_on_uncertainty_alone() {
+        // Partial recovery: an uncertain store attempts HTTP watermark
+        // recovery immediately, without waiting for all WS shards /
+        // subscriptions to be healthy+confirmed (the previous rule froze
+        // recovery behind the slowest reconnect during the watch window).
+        assert!(should_recover_account_store(true));
+        assert!(!should_recover_account_store(false));
     }
 
     #[test]

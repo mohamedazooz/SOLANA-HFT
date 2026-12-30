@@ -1,0 +1,477 @@
+{
+ "inventory_sources": {
+  "%TEMP%/solana-hft-multi-dex-inventory.json": {
+   "pools": 351,
+   "reserves": 306,
+   "timestamp": "2026-12-28T16:44:58.2485259Z",
+   "by_dex": {
+    "Raydium-CLMM": 146,
+    "Meteora-DLMM": 110,
+    "DLMM-Pro": 3,
+    "DAMM-V1": 5,
+    "Raydium-AMMv4": 70,
+    "Raydium-CPMM": 14,
+    "DAMM-V2": 3
+   }
+  },
+  "artifacts/mainnet-targeted-pair-inventory-20261217.json": {
+   "pools": 2,
+   "reserves": 299,
+   "timestamp": "2026-12-22T08:27:59.839143+00:00",
+   "by_dex": {
+    "Meteora-DLMM": 1,
+    "Raydium-CLMM": 1
+   }
+  },
+  "data/discovery-inventory.json": {
+   "pools": 10655,
+   "reserves": 306,
+   "timestamp": "2026-12-22T08:40:51+00:00",
+   "by_dex": {
+    "Meteora-DLMM": 4999,
+    "DAMM-V2": 3000,
+    "Raydium": 2656
+   }
+  },
+  "data/discovery-inventory.legacy-20261207.json": {
+   "pools": 6629,
+   "reserves": 299,
+   "timestamp": "2026-12-07T15:37:24.120626+00:00",
+   "by_dex": {
+    "Meteora-DLMM": 2000,
+    "DAMM-V2": 2000,
+    "Raydium-CLMM": 2000,
+    "Raydium-CPMM": 629
+   }
+  },
+  "data/dlmm-majors-targeted.json": {
+   "pools": 348,
+   "reserves": 306,
+   "timestamp": "2026-12-28T00:38:22.0680976Z",
+   "by_dex": {
+    "Meteora-DLMM": 348
+   }
+  },
+  "data/dlmm-top-deep.json": {
+   "pools": 30,
+   "reserves": 306,
+   "timestamp": "2026-12-28T00:38:22.0680976Z",
+   "by_dex": {
+    "Meteora-DLMM": 30
+   }
+  },
+  "data/dlmm-top100-targeted.json": {
+   "pools": 100,
+   "reserves": 306,
+   "timestamp": "2026-12-28T00:38:22.0680976Z",
+   "by_dex": {
+    "Meteora-DLMM": 100
+   }
+  },
+  "data/mainnet-deep-usd-2026-12-28.json": {
+   "pools": 412,
+   "reserves": 306,
+   "timestamp": "2026-12-28T00:38:22.0680976Z",
+   "by_dex": {
+    "Meteora-DLMM": 138,
+    "DAMM-V2": 23,
+    "DLMM-Pro": 3,
+    "DAMM-V1": 4,
+    "Raydium-CLMM": 153,
+    "Raydium-AMMv4": 62,
+    "Raydium-CPMM": 29
+   }
+  },
+  "data/mainnet-deeplowfee-2026-12-28.json": {
+   "pools": 7,
+   "reserves": 1,
+   "timestamp": "2026-12-28T01:32:50.245414+00:00",
+   "by_dex": {
+    "Raydium-CLMM": 5,
+    "Meteora-DLMM": 1,
+    "Raydium-AMMv4": 1
+   }
+  },
+  "data/mainnet-highvol-2026-12-28.json": {
+   "pools": 18,
+   "reserves": 1,
+   "timestamp": "2026-12-28T00:54:50.024950+00:00",
+   "by_dex": {
+    "Meteora-DLMM": 15,
+    "Raydium-CLMM": 2,
+    "DAMM-V2": 1
+   }
+  },
+  "data/mainnet-hot-wsol-2026-12-26.json": {
+   "pools": 12,
+   "reserves": 1,
+   "timestamp": "2026-12-26T13:48:10.601505+00:00",
+   "by_dex": {
+    "Meteora-DLMM": 9,
+    "Raydium-CLMM": 3
+   }
+  },
+  "data/mainnet-liquid-inventory-2026-12-26.json": {
+   "pools": 87,
+   "reserves": 94,
+   "timestamp": "2026-12-26T13:27:39.437273+00:00",
+   "by_dex": {
+    "Raydium-CLMM": 20,
+    "Meteora-DLMM": 62,
+    "DAMM-V2": 5
+   }
+  },
+  "data/mainnet-liquid-wsol-1res-2026-12-26.json": {
+   "pools": 87,
+   "reserves": 1,
+   "timestamp": "2026-12-26T13:38:04.169168+00:00",
+   "by_dex": {
+    "Raydium-CLMM": 20,
+    "Meteora-DLMM": 62,
+    "DAMM-V2": 5
+   }
+  },
+  "data/mainnet-lowfee-2026-12-28.json": {
+   "pools": 23,
+   "reserves": 1,
+   "timestamp": "2026-12-28T01:21:09.565913+00:00",
+   "by_dex": {
+    "Raydium-CLMM": 4,
+    "Meteora-DLMM": 16,
+    "Raydium-AMMv4": 2,
+    "Raydium-CPMM": 1
+   }
+  },
+  "data/mainnet-midcap-2026-12-28.json": {
+   "pools": 20,
+   "reserves": 1,
+   "timestamp": "2026-12-28T01:08:10.506830+00:00",
+   "by_dex": {
+    "Raydium-CLMM": 4,
+    "Meteora-DLMM": 14,
+    "Raydium-AMMv4": 1,
+    "DAMM-V2": 1
+   }
+  },
+  "data/measurements/non-damm-all-pairs-inventory.json": {
+   "pools": 1400,
+   "reserves": 299,
+   "timestamp": "2026-12-20T15:24:53.255544+00:00",
+   "by_dex": {
+    "Meteora-DLMM": 1090,
+    "Raydium-CLMM": 278,
+    "Raydium-CPMM": 32
+   }
+  },
+  "data/measurements/non-damm-two-pool-inventory.json": {
+   "pools": 94,
+   "reserves": 299,
+   "timestamp": "2026-12-20T15:19:14.410328+00:00",
+   "by_dex": {
+    "Meteora-DLMM": 50,
+    "Raydium-CLMM": 37,
+    "Raydium-CPMM": 7
+   }
+  },
+  "data/measurements/sol-usdc-two-pool-inventory.json": {
+   "pools": 3,
+   "reserves": 66,
+   "timestamp": "2026-12-20T15:15:49.103252+00:00",
+   "by_dex": {
+    "Meteora-DLMM": 2,
+    "Raydium-CLMM": 1
+   }
+  }
+ },
+ "aggregate_universes": {
+  "9305_universe": {
+   "total": 9305,
+   "by_dex": {
+    "Meteora-DLMM": 4757,
+    "DAMM-V2": 2946,
+    "Raydium-CLMM": 1007,
+    "Raydium-CPMM": 595
+   },
+   "source": "artifacts/shadow-2hop-targeted-20261229.stderr.log + jsonl scanner_started",
+   "enumerated_file": null,
+   "derivation": "10655 minus 1350 hygiene_mint_rejected dormant (242/54/993/61) = 4757/2946/1007/595 exact match"
+  },
+  "10655_universe": {
+   "total": 10655,
+   "by_dex": {
+    "Meteora-DLMM": 4999,
+    "DAMM-V2": 3000,
+    "Raydium-CLMM": 2000,
+    "Raydium-CPMM": 656
+   },
+   "source": "data/discovery-inventory.json (enumerated, pools=10655)",
+   "enumerated_file": "data/discovery-inventory.json"
+  }
+ },
+ "canonical": {
+  "pools_total": 13275,
+  "by_dex_first_dex": {
+   "Meteora-DLMM": 5682,
+   "DAMM-V2": 4335,
+   "Raydium-CLMM": 459,
+   "Raydium": 2656,
+   "Raydium-AMMv4": 74,
+   "DLMM-Pro": 3,
+   "Raydium-CPMM": 61,
+   "DAMM-V1": 5
+  },
+  "pairs_total": 11272,
+  "pairs_cross_dex": 516,
+  "in_10655_enumerated": 10655,
+  "pools_with_both_mint_decimals_recovered": 451,
+  "pools_with_any_liquidity_rank": 791,
+  "pools_with_raw_account_bytes": 0,
+  "replayable_pools": 0
+ },
+ "reconciliation_9305": "10655 (data/discovery-inventory.json enumerated) - 1350 hygiene_mint_rejected dormant (DLMM242 DAMM-V2 54 CLMM993 CPMM61 per Dec29 heartbeat pool_retention.dormant_by_dex) = 9305; per-DEX: 4999-242=4757, 3000-54=2946, 2000-993=1007, 656-61=595. Exact match. Identities of excluded 1350 not retained in any file.",
+ "reports_parsed": [
+  "%TEMP%/solana-hft-multi-dex-scan.json",
+  "artifacts/dlmm-2pool-scan2-20261223.json",
+  "artifacts/local-shadow-watch-full-20261223.json",
+  "artifacts/local-shadow-watch-smoke-20261223.json",
+  "artifacts/mainnet-shadow-postfix-20261227.json",
+  "artifacts/mainnet-targeted-pair-report-20261217.json",
+  "artifacts/mainnet-targeted-pair-report-diagnostics-20261217.json",
+  "artifacts/mainnet-targeted-pair-report-freshness30s-20261217.json",
+  "artifacts/mainnet-targeted-pair-report-postpatch-20261217.json",
+  "artifacts/meteora-2pool-scan-20261223.json",
+  "data/devnet-inventory.json",
+  "data/dlmm-shadow-clean-report.json",
+  "data/dlmm-shadow-report.json",
+  "data/dlmm-top-deep-report.json",
+  "data/mainnet-inventory.json",
+  "data/measurements/mainnet-10rps-2026-12-26.json",
+  "data/measurements/mainnet-cycle-net-scan-2026-12-21.json",
+  "data/measurements/mainnet-helius-live-2026-12-26.json",
+  "data/measurements/mainnet-helius-v2-2026-12-26.json",
+  "data/measurements/mainnet-optimal-borrow-2026-12-26.json",
+  "data/measurements/mainnet-optimal-borrow-v2-2026-12-26.json",
+  "data/measurements/mainnet-scan-2026-12-22.json",
+  "data/measurements/mainnet-scan-v2-2026-12-22.json",
+  "data/measurements/mainnet-scan-v3-diag-2026-12-22.json",
+  "data/measurements/mainnet-sol-optimal-2026-12-26.json",
+  "data/measurements/shadow-run-2026-12-26-live.json",
+  "data/measurements/shadow-sol10-2026-12-26-live.json",
+  "logs/scan-2hop-deep-20261228.json",
+  "logs/scan-deeplowfee-5min-20261228.json",
+  "logs/scan-final-lowfee-5min-20261228.json",
+  "logs/scan-highvol-3min-20261228.json",
+  "logs/scan-hot-after-fix-20261228.json",
+  "logs/scan-lowfee-5min-20261228.json",
+  "logs/scan-lowfee-p50-3min-20261228.json",
+  "logs/scan-midcap-5min-20261228.json",
+  "logs/scan-phase1-bench-20261228.json",
+  "logs/scan-report-20261228.json",
+  "logs/scan-sol-mainnet-bounded-2026-12-16.json",
+  "logs/scan-unified-report-20261228.json"
+ ],
+ "historical_routes_with_identity": 3701,
+ "distinct_route_keys": 1016,
+ "exact_economics_rows": 390,
+ "exact_economics_by_category": {
+  "D_rejected_proven_unprofitable": 371,
+  "B_historical": 19
+ },
+ "verified_A": 0,
+ "potential_C_pools_never_exact_evaluated": 12485,
+ "dec29_route_events_unreconstructable": 2500,
+ "dec29_scheduled_routes": 1315,
+ "best_historical_after_costs": {
+  "source_file": "logs/scan-highvol-3min-20261228.json",
+  "route_key": "So11111111111111111111111111111111111111112|3ucNos4NbumPLZNWztqGHNFFgkHeRMBQAVemeeomsUxv|5rCf1DM8LjKTw4YqhnoLcngyZYeNnQqztScTogYHAS6|So11111111111111111111111111111111111111112|EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v|Raydium-CLMM|Meteora-DLMM",
+  "borrow_mint": "So11111111111111111111111111111111111111112",
+  "borrow_mint_label": "SOL/WSOL",
+  "pool_a": "3ucNos4NbumPLZNWztqGHNFFgkHeRMBQAVemeeomsUxv",
+  "pool_a_dex": "Raydium-CLMM",
+  "pool_b": "5rCf1DM8LjKTw4YqhnoLcngyZYeNnQqztScTogYHAS6",
+  "pool_b_dex": "Meteora-DLMM",
+  "status": "no_positive_size_after_modeled_costs",
+  "quote_slot": 486804883,
+  "all_same_slot": true,
+  "best_loan_raw": 2670779015,
+  "effective_max_borrow_raw": 289363010059969,
+  "flash_reserve_available_raw": 289363010059969,
+  "leg_a_out_raw": 159414525,
+  "leg_b_out_raw": 2668689601,
+  "gross_profit_raw": "-2116122",
+  "gross_edge_bps": -7,
+  "flash_fee_raw": 26708,
+  "flash_fee_sf": 11529215046068,
+  "base_fee_lamports": 5000,
+  "network_fee_lamports": 5000,
+  "priority_fee_lamports": 25000,
+  "jito_tip_lamports": 0,
+  "net_profit_raw": "-2146122",
+  "profit_after_costs_raw": "-2146122",
+  "after_costs_edge_bps": -8,
+  "costs_complete": true,
+  "max_price_impact_bps": 0,
+  "price_impact_limit_bps": 10000,
+  "profit_currency_decimals": 9,
+  "reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs",
+  "category": "D_rejected_proven_unprofitable",
+  "gross_profit_raw_num": -2116122,
+  "net_after_costs_raw_num": -2146122,
+  "total_cost_raw_note": "flash+base/network+priority+jito as recorded per row; see fee fields (base may be null=unknown)"
+ },
+ "best_historical_gross_edge_bps": 35,
+ "pair_efficiency_top15": [
+  {
+   "pair": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v|So11111111111111111111111111111111111111112",
+   "pair_labels": "USDC|SOL/WSOL",
+   "canonical_pools": 72,
+   "dexes_present": "DAMM-V2;DLMM-Pro;Meteora-DLMM;Raydium;Raydium-AMMv4;Raydium-CLMM",
+   "cross_dex_overlap": true,
+   "exact_evaluated_routes_with_economics": 170,
+   "best_gross_edge_bps": 35,
+   "best_after_costs_edge_bps": -8
+  },
+  {
+   "pair": "CARDSccUMFKoPRZxt5vt3ksUbxEFEcnZ3H2pd3dKxYjp|EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+   "pair_labels": "CARDSccU|USDC",
+   "canonical_pools": 9,
+   "dexes_present": "DAMM-V2;Meteora-DLMM;Raydium",
+   "cross_dex_overlap": true,
+   "exact_evaluated_routes_with_economics": 1,
+   "best_gross_edge_bps": 6,
+   "best_after_costs_edge_bps": -1570
+  },
+  {
+   "pair": "METvsvVRapdj9cFLzq4Tr43xK4tAjQfwX76z3n6mWQL|So11111111111111111111111111111111111111112",
+   "pair_labels": "METvsvVR|SOL/WSOL",
+   "canonical_pools": 27,
+   "dexes_present": "DAMM-V2;Meteora-DLMM",
+   "cross_dex_overlap": true,
+   "exact_evaluated_routes_with_economics": 10,
+   "best_gross_edge_bps": 4,
+   "best_after_costs_edge_bps": -39
+  },
+  {
+   "pair": "J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn|So11111111111111111111111111111111111111112",
+   "pair_labels": "J1toso1u|SOL/WSOL",
+   "canonical_pools": 4,
+   "dexes_present": "Meteora-DLMM;Raydium",
+   "cross_dex_overlap": true,
+   "exact_evaluated_routes_with_economics": 28,
+   "best_gross_edge_bps": -4,
+   "best_after_costs_edge_bps": -700
+  },
+  {
+   "pair": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB|So11111111111111111111111111111111111111112",
+   "pair_labels": "USDT-alt-mint|SOL/WSOL",
+   "canonical_pools": 14,
+   "dexes_present": "DAMM-V2;DLMM-Pro;Meteora-DLMM;Raydium;Raydium-AMMv4",
+   "cross_dex_overlap": true,
+   "exact_evaluated_routes_with_economics": 4,
+   "best_gross_edge_bps": -4,
+   "best_after_costs_edge_bps": -19
+  },
+  {
+   "pair": "21CnrFRqvEVkQZUTFmTXjcsJTLZhRY51ohoaCPwRpump|So11111111111111111111111111111111111111112",
+   "pair_labels": "21CnrFRq|SOL/WSOL",
+   "canonical_pools": 2,
+   "dexes_present": "DAMM-V2;Meteora-DLMM",
+   "cross_dex_overlap": true,
+   "exact_evaluated_routes_with_economics": 1,
+   "best_gross_edge_bps": -5,
+   "best_after_costs_edge_bps": -10
+  },
+  {
+   "pair": "So11111111111111111111111111111111111111112|cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij",
+   "pair_labels": "SOL/WSOL|cbbtcf3a",
+   "canonical_pools": 10,
+   "dexes_present": "Meteora-DLMM;Raydium",
+   "cross_dex_overlap": true,
+   "exact_evaluated_routes_with_economics": 3,
+   "best_gross_edge_bps": -8,
+   "best_after_costs_edge_bps": -18
+  },
+  {
+   "pair": "So11111111111111111111111111111111111111112|USD1ttGY1N17NEEHLmELoaybftRBUSErhqYiQzvEmuB",
+   "pair_labels": "SOL/WSOL|USD1ttGY",
+   "canonical_pools": 3,
+   "dexes_present": "Meteora-DLMM;Raydium",
+   "cross_dex_overlap": true,
+   "exact_evaluated_routes_with_economics": 2,
+   "best_gross_edge_bps": -8,
+   "best_after_costs_edge_bps": -13
+  },
+  {
+   "pair": "J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn|jupSoLaHXQiZZTSfEWMTRRgpnyFm8f6sZdosWBjx93v",
+   "pair_labels": "J1toso1u|jupSoLaH",
+   "canonical_pools": 1,
+   "dexes_present": "Meteora-DLMM",
+   "cross_dex_overlap": false,
+   "exact_evaluated_routes_with_economics": 3,
+   "best_gross_edge_bps": -9,
+   "best_after_costs_edge_bps": -60477
+  },
+  {
+   "pair": "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263|So11111111111111111111111111111111111111112",
+   "pair_labels": "DezXAZ8z|SOL/WSOL",
+   "canonical_pools": 9,
+   "dexes_present": "Meteora-DLMM;Raydium",
+   "cross_dex_overlap": true,
+   "exact_evaluated_routes_with_economics": 1,
+   "best_gross_edge_bps": -10,
+   "best_after_costs_edge_bps": -150688
+  },
+  {
+   "pair": "5oVNBeEEQvYi1cX3ir8Dx5n1P7pdxydbGF2X4TxVusJm|jupSoLaHXQiZZTSfEWMTRRgpnyFm8f6sZdosWBjx93v",
+   "pair_labels": "5oVNBeEE|jupSoLaH",
+   "canonical_pools": 2,
+   "dexes_present": "Meteora-DLMM",
+   "cross_dex_overlap": false,
+   "exact_evaluated_routes_with_economics": 10,
+   "best_gross_edge_bps": -10,
+   "best_after_costs_edge_bps": -60565
+  },
+  {
+   "pair": "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R|EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+   "pair_labels": "4k3Dyjzv|USDC",
+   "canonical_pools": 4,
+   "dexes_present": "Meteora-DLMM;Raydium;Raydium-AMMv4",
+   "cross_dex_overlap": true,
+   "exact_evaluated_routes_with_economics": 5,
+   "best_gross_edge_bps": -15,
+   "best_after_costs_edge_bps": -417
+  },
+  {
+   "pair": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v|USD1ttGY1N17NEEHLmELoaybftRBUSErhqYiQzvEmuB",
+   "pair_labels": "USDC|USD1ttGY",
+   "canonical_pools": 3,
+   "dexes_present": "Meteora-DLMM;Raydium",
+   "cross_dex_overlap": true,
+   "exact_evaluated_routes_with_economics": 11,
+   "best_gross_edge_bps": -19,
+   "best_after_costs_edge_bps": -807
+  },
+  {
+   "pair": "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R|So11111111111111111111111111111111111111112",
+   "pair_labels": "4k3Dyjzv|SOL/WSOL",
+   "canonical_pools": 8,
+   "dexes_present": "Meteora-DLMM;Raydium;Raydium-AMMv4",
+   "cross_dex_overlap": true,
+   "exact_evaluated_routes_with_economics": 5,
+   "best_gross_edge_bps": -21,
+   "best_after_costs_edge_bps": -198
+  },
+  {
+   "pair": "So11111111111111111111111111111111111111112|mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So",
+   "pair_labels": "SOL/WSOL|mSoLzYCx",
+   "canonical_pools": 2,
+   "dexes_present": "Meteora-DLMM;Raydium",
+   "cross_dex_overlap": true,
+   "exact_evaluated_routes_with_economics": 4,
+   "best_gross_edge_bps": -21,
+   "best_after_costs_edge_bps": -45424
+  }
+ ],
+ "raw_state_search": "Searched data/**/*.json, artifacts/*.json, logs/*.json for bin_array/tick_array/account-data keys: only ws_account_update_counts[].account (32-byte addresses) and ws_*_notifications counters (0). No raw pool/bin/tick/vault/reserve bytes anywhere.",
+ "adapter_replay_feasibility": "NOT POSSIBLE on reconstructed state: arb-meteora-dlmm quote path requires decoded LbPair + HashMap<Pubkey,BinArray> built from account bytes (crates/arb-meteora-dlmm/src/lib.rs bin_arrays); Raydium CLMM requires ClmmPoolState + tick arrays + observation account; DAMM-v2/CPMM require pool+vault account bytes. None present locally. No harness was built because its inputs do not exist; building one would require RPC downloads (forbidden)."
+}
