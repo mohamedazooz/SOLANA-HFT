@@ -1,0 +1,12 @@
+﻿cargo :    Compiling arb-ingestion v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-ingestion)
+At line:1 char:122
++ ... } catch {}; cargo build --release -p bot --bin scan_multi --example a ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (   Compiling ar...\arb-ingestion):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+
+   Compiling arb-state v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-state)
+   Compiling arb-executor v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-executor)
+   Compiling notifier v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\apps\notifier)
+   Compiling bot v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\apps\bot)
+    Finished `release` profile [optimized] target(s) in 2m 40s

@@ -867,6 +867,23 @@ pub fn classify_rejection_text(raw: &str) -> ClassifiedRejection {
     }
     // Precise missing-state codes: a missing account is not the same failure
     // as a stale one, and each needs a different corrective action.
+    // Phase 6: a required account absent from the coherent snapshot is a
+    // snapshot-state failure with its own corrective action (refetch
+    // the coherent view), not an unclassified quote rejection.
+    if has("missing from coherent snapshot") {
+        return ClassifiedRejection::new(
+            RejectionStage::SnapshotState,
+            "snapshot_missing_account",
+            raw,
+        );
+    }
+    if has("coherence violation") || has("pool_snapshot_changed") {
+        return ClassifiedRejection::new(
+            RejectionStage::SnapshotState,
+            "snapshot_coherence_violation",
+            raw,
+        );
+    }
     if has("missing pool state") || (has("pool state") && (has("not found") || has("missing"))) {
         return ClassifiedRejection::new(RejectionStage::SnapshotState, "missing_pool_state", raw);
     }
@@ -1187,6 +1204,21 @@ mod tests {
                 "reserve not found: ABC",
                 RejectionStage::SnapshotState,
                 "missing_reserve_data",
+            ),
+            (
+                "required quote account missing from coherent snapshot: ABC123",
+                RejectionStage::SnapshotState,
+                "snapshot_missing_account",
+            ),
+            (
+                "Kamino reserve missing from coherent snapshot",
+                RejectionStage::SnapshotState,
+                "snapshot_missing_account",
+            ),
+            (
+                "state: coherence violation: pool_snapshot_changed",
+                RejectionStage::SnapshotState,
+                "snapshot_coherence_violation",
             ),
             (
                 "vault not found for token account",

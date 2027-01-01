@@ -1,0 +1,259 @@
+{
+  "schema_version": "phase20_execution_call_graph.v1",
+  "generated_from": "direct source inspection + static AST/regex scan",
+  "stages": [
+    {
+      "stage": "A_startup",
+      "steps": [
+        {
+          "order": 1,
+          "symbol": "main",
+          "file": "apps/bot/src/bin/scan_multi.rs",
+          "lines": "30-48",
+          "calls": [
+            "Args::parse",
+            "scanner::run"
+          ],
+          "notes": "CLI --watch / --watch-seconds sets SCAN_WATCH_SECONDS env var"
+        },
+        {
+          "order": 2,
+          "symbol": "run",
+          "file": "apps/bot/src/scanner/scan_multi/run/entry.rs",
+          "lines": "15-5253",
+          "calls": [
+            "load_dotenv",
+            "Config::load_or_default",
+            "warm_snapshot_providers",
+            "MeteoraDlmmAdapter::new",
+            "RaydiumClmmAdapter::new",
+            "RaydiumCpmmAdapter::mainnet",
+            "DammV2Adapter::new",
+            "KaminoKlendAdapter::mainnet",
+            "MultiDexRouter::new"
+          ],
+          "notes": "Single 5,253-line monolithic orchestration function; registers 9 adapters including PumpFun, DAMM-V1, DLMM-Pro, AMMv4, Stable"
+        },
+        {
+          "order": 3,
+          "symbol": "load_targeted_inventory / discover_mainnet_inventory",
+          "file": "apps/bot/src/scanner/scan_multi/run/entry.rs",
+          "lines": "224-243",
+          "calls": [
+            "load_targeted_inventory",
+            "discover_mainnet_inventory"
+          ],
+          "notes": "Phase 18/19 runs use SCAN_INVENTORY_MODE=targeted loading 10,664 local pools across 5 DEXs (0 Pump, 2 AMMv4)"
+        },
+        {
+          "order": 4,
+          "symbol": "select_active_kamino_reserves",
+          "file": "apps/bot/src/scanner/scan_multi/run/entry.rs",
+          "lines": "305-306",
+          "calls": [
+            "kamino::select_active_kamino_reserves"
+          ],
+          "notes": "Filters 10 reserves -> 8 active WSOL reserves (5 fee>0, 3 fee=0), 1 loanable mint (WSOL)"
+        },
+        {
+          "order": 5,
+          "symbol": "filter_pools_by_hygiene",
+          "file": "apps/bot/src/scanner/scan_multi/run/entry.rs",
+          "lines": "315-316",
+          "calls": [
+            "discovery::filter_pools_by_hygiene"
+          ],
+          "notes": "Drops 1,406 pools (7,899 unique mints checked, 3,210 Token-2022 extensions classified) -> 9,258 pools"
+        },
+        {
+          "order": 6,
+          "symbol": "curated_pair_pools / select_route_universe",
+          "file": "apps/bot/src/scanner/scan_multi/run/entry.rs",
+          "lines": "429-448",
+          "calls": [
+            "curated::curated_pair_pools",
+            "discovery::select_route_universe"
+          ],
+          "notes": "runA restricts to 140 curated pools; runB/runC keep 9,258 pools"
+        }
+      ]
+    },
+    {
+      "stage": "B_discovery_and_route_construction",
+      "steps": [
+        {
+          "order": 1,
+          "symbol": "build_global_candidates",
+          "file": "apps/bot/src/scanner/scan_multi/candidates.rs",
+          "lines": "166-539",
+          "calls": [
+            "filter_pareto_reserves_per_mint",
+            "RouteGraph::add_bidirectional_pool",
+            "RouteGraph::discover_cycles",
+            "two_leg_candidate_identity"
+          ],
+          "notes": "Collapses 8 WSOL reserves to 1 Pareto reserve; caps SCAN_MAX_POOLS_PER_PAIR=8 and SCAN_MAX_ROUTES_PER_PAIR=16; DFS hits two_hop_budget=308 early on first WSOL pools yielding only 265 routes from 9,258 pools (limit_reached=true)"
+        },
+        {
+          "order": 2,
+          "symbol": "prioritize_candidates_with_reserves",
+          "file": "apps/bot/src/scanner/scan_multi/candidates.rs",
+          "lines": "645-738",
+          "calls": [
+            "route_depth_key"
+          ],
+          "notes": "Ranks by liquidity depth before spot screening"
+        },
+        {
+          "order": 3,
+          "symbol": "PoolSpotTable::hydrate_and_screen_with_rejected",
+          "file": "apps/bot/src/scanner/scan_multi/run/entry.rs",
+          "lines": "556-568",
+          "calls": [
+            "spot_filter::compute_entry_from_view",
+            "spot_filter::spot_rate_from_depth_profile"
+          ],
+          "notes": "Batch-hydrates candidate pools and drops ~50% (runA 88->44, runC 265->134)"
+        }
+      ]
+    },
+    {
+      "stage": "C_ws_lifecycle_and_workers",
+      "steps": [
+        {
+          "order": 1,
+          "symbol": "OpportunityRecorder::from_env",
+          "file": "apps/bot/src/scanner/scan_multi/run/entry.rs",
+          "lines": "586",
+          "calls": [
+            "opportunity_recorder::new_file"
+          ],
+          "notes": "Phase 19 non-blocking sync_channel writer (queue=16,384, 0 dropped)"
+        },
+        {
+          "order": 2,
+          "symbol": "start_quote_workers",
+          "file": "apps/bot/src/scanner/scan_multi/run/entry.rs",
+          "lines": "714",
+          "calls": [
+            "quote_workers::start_quote_workers"
+          ],
+          "notes": "Spawns 4 parallel quote worker threads"
+        },
+        {
+          "order": 3,
+          "symbol": "connect_ws_shard",
+          "file": "apps/bot/src/scanner/scan_multi/run/entry.rs",
+          "lines": "959",
+          "calls": [
+            "ws::connect_ws_shard",
+            "ws::wait_for_ws_shard_confirmations"
+          ],
+          "notes": "Subscribes up to 800 accounts (200/shard); 9,403 keys skipped by limit in runB"
+        }
+      ]
+    },
+    {
+      "stage": "D_main_loop_fee_scheduler_harvest",
+      "steps": [
+        {
+          "order": 1,
+          "symbol": "schedule_proactive_fee_refreshes",
+          "file": "apps/bot/src/scanner/scan_multi/run/entry.rs",
+          "lines": "2071-2079",
+          "calls": [
+            "pricing::active_registered_fee_key_sets",
+            "pricing::schedule_proactive_fee_refreshes"
+          ],
+          "notes": "Phase 19: refreshes ONLY canonical key sets already registered by evaluation.rs (never before first exact quote!)"
+        },
+        {
+          "order": 2,
+          "symbol": "QuoteScheduler::enqueue",
+          "file": "apps/bot/src/scanner/scan_multi/run/entry.rs",
+          "lines": "3438-3471",
+          "calls": [
+            "scheduler::enqueue",
+            "opportunity_recorder::compute_opportunity_id"
+          ],
+          "notes": "Emits CandidateEnqueued with snapshot_slot=None"
+        },
+        {
+          "order": 3,
+          "symbol": "QuoteScheduler::sweep_expired",
+          "file": "apps/bot/src/scanner/scan_multi/run/entry.rs",
+          "lines": "3525-3554",
+          "calls": [
+            "scheduler::sweep_expired"
+          ],
+          "notes": "Proactively evicts TTL-expired entries and re-dirties them; emits OpportunityExpired with current revision"
+        },
+        {
+          "order": 4,
+          "symbol": "QuoteScheduler::pop_next",
+          "file": "apps/bot/src/scanner/scan_multi/run/entry.rs",
+          "lines": "3588-3647",
+          "calls": [
+            "scheduler::pop_next",
+            "quote_workers::try_submit"
+          ],
+          "notes": "70/30 2-hop/3-hop fair budget + failure_penalty; emits CandidateDispatched with snapshot_slot=None"
+        },
+        {
+          "order": 5,
+          "symbol": "quote_result_harvest",
+          "file": "apps/bot/src/scanner/scan_multi/run/entry.rs",
+          "lines": "2701-3063",
+          "calls": [
+            "quote_result_freshness_with_certification",
+            "harvest_accounting::note_harvested_accepted",
+            "note_route_failure_penalty",
+            "clear_route_failure_penalty"
+          ],
+          "notes": "Emits ExactQuoteCompleted with snapshot_slot=Some(slot) -> 0/44 opportunity_id join with CandidateDispatched; amount_out_raw absent"
+        }
+      ]
+    },
+    {
+      "stage": "E_snapshot_fee_sizing_profit",
+      "steps": [
+        {
+          "order": 1,
+          "symbol": "evaluate_candidate_inner",
+          "file": "apps/bot/src/scanner/scan_multi/evaluation.rs",
+          "lines": "631-1705",
+          "calls": [
+            "certify_snapshot_before_quote",
+            "canonical_fee_writable_keys",
+            "register_active_route_fee_keys",
+            "external_costs",
+            "run_sizing",
+            "check_price_impact_bps"
+          ],
+          "notes": "Certifies immutable snapshot (max_slot_skew=0), registers fee keys lazily on first quote, reads FeeOracle cache, optimizes loan in [1_000_000, 3_000_000_000], checks max_price_impact_bps=50"
+        },
+        {
+          "order": 2,
+          "symbol": "external_costs",
+          "file": "apps/bot/src/scanner/scan_multi/pricing.rs",
+          "lines": "2650-2760",
+          "calls": [
+            "priority_fee_quote",
+            "resolve_jito_tip_policy"
+          ],
+          "notes": "base_fee=5,000; priority_fee floored at V1_PRIORITY_FALLBACK_LAMPORTS=25,000 even on live low-fee samples; jito_tip=0 in shadow"
+        },
+        {
+          "order": 3,
+          "symbol": "optimize_loan_amount_fast / multi_hop_sizing",
+          "file": "crates/arb-strategy/src/graph/multi_hop_sizing.rs",
+          "lines": "1-854",
+          "calls": [
+            "evaluate_multi_hop_route"
+          ],
+          "notes": "Optimizes net_profit_raw = final_out - repayment - cost_in_loan; exact details audited by Sizing subagent"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,238 @@
+{
+  "runA-curated": {
+    "discovery_funnel": {
+      "awaiting_exact_quote": 79,
+      "cost_complete": 0,
+      "deferred": 0,
+      "discovered": 112,
+      "evaluated": 2,
+      "hydrated": null,
+      "in_flight": 6,
+      "no_positive_size_after_modeled_costs": 0,
+      "positive": 0,
+      "positive_below_minimum_net_profit_floor": 0,
+      "positive_estimate_costs_incomplete": 0,
+      "positive_requires_simulation": 0,
+      "positive_simulation_failed": 0,
+      "positive_simulation_passed": 0,
+      "price_impact_rejected": 0,
+      "price_impact_unknown": 0,
+      "queued": 73,
+      "quote_rejected": 2,
+      "quoted": 0,
+      "rejected": 2,
+      "schedulable": 81
+    },
+    "negative_account_cache": {
+      "by_class": {
+        "missing_unknown_account": 1
+      },
+      "by_reason": {
+        "missing_after_recovery": 1
+      },
+      "hit_rate_bps": 0,
+      "max_entries": 10000,
+      "missing_account_recovery_attempts_saved": 0,
+      "negative_cache_capacity_evictions": 0,
+      "negative_cache_deferred_routes": 0,
+      "negative_cache_expired": 0,
+      "negative_cache_false_invalidation_prevented": 0,
+      "negative_cache_hits": 0,
+      "negative_cache_inserted": 1,
+      "negative_cache_invalidated_by_rpc": 0,
+      "negative_cache_invalidated_by_ws": 0,
+      "negative_cache_misses": 1,
+      "negative_cache_recovery_suppressed": 0,
+      "size": 1,
+      "ttl_ms": 30000
+    },
+    "targeted_account_recovery": {
+      "by_class": {
+        "missing_unknown_account": 1
+      },
+      "by_reason": {
+        "missing_after_recovery": 1
+      },
+      "max_concurrent_recovery_fetches": 2,
+      "missing_accounts_detected": 1,
+      "recovery_account_store_updated": 0,
+      "recovery_candidate_rescued": 0,
+      "recovery_completed": 0,
+      "recovery_failed": 1,
+      "recovery_invalid_layout": 0,
+      "recovery_invalid_owner": 0,
+      "recovery_latency_p50_us": 3366752,
+      "recovery_latency_p95_us": 3366752,
+      "recovery_latency_sample_count": 1,
+      "recovery_provider_rate_limited": 0,
+      "recovery_provider_timeout": 0,
+      "recovery_queue_deduplicated": 0,
+      "recovery_queue_enqueued": 1,
+      "recovery_queue_full": 0,
+      "recovery_retry_count": 0,
+      "recovery_slot_incompatible": 0,
+      "recovery_snapshot_certified": 0,
+      "recovery_snapshot_recaptured": 0,
+      "recovery_started": 1,
+      "recovery_ws_superseded": 0
+    }
+  },
+  "runB-targeted": {
+    "discovery_funnel": {
+      "awaiting_exact_quote": 193,
+      "cost_complete": 0,
+      "deferred": 0,
+      "discovered": 427,
+      "evaluated": 42,
+      "hydrated": null,
+      "in_flight": 10,
+      "no_positive_size_after_modeled_costs": 11,
+      "positive": 0,
+      "positive_below_minimum_net_profit_floor": 0,
+      "positive_estimate_costs_incomplete": 0,
+      "positive_requires_simulation": 0,
+      "positive_simulation_failed": 0,
+      "positive_simulation_passed": 0,
+      "price_impact_rejected": 0,
+      "price_impact_unknown": 0,
+      "queued": 183,
+      "quote_rejected": 31,
+      "quoted": 11,
+      "rejected": 42,
+      "schedulable": 235
+    },
+    "negative_account_cache": {
+      "by_class": {
+        "missing_unknown_account": 60
+      },
+      "by_reason": {
+        "missing_after_recovery": 60
+      },
+      "hit_rate_bps": 2613,
+      "max_entries": 10000,
+      "missing_account_recovery_attempts_saved": 23,
+      "negative_cache_capacity_evictions": 0,
+      "negative_cache_deferred_routes": 23,
+      "negative_cache_expired": 24,
+      "negative_cache_false_invalidation_prevented": 0,
+      "negative_cache_hits": 23,
+      "negative_cache_inserted": 60,
+      "negative_cache_invalidated_by_rpc": 0,
+      "negative_cache_invalidated_by_ws": 0,
+      "negative_cache_misses": 65,
+      "negative_cache_recovery_suppressed": 23,
+      "size": 36,
+      "ttl_ms": 30000
+    },
+    "targeted_account_recovery": {
+      "by_class": {
+        "missing_unknown_account": 65
+      },
+      "by_reason": {
+        "missing_after_recovery": 58,
+        "recovery_ws_superseded": 1
+      },
+      "max_concurrent_recovery_fetches": 2,
+      "missing_accounts_detected": 65,
+      "recovery_account_store_updated": 0,
+      "recovery_candidate_rescued": 0,
+      "recovery_completed": 0,
+      "recovery_failed": 59,
+      "recovery_invalid_layout": 0,
+      "recovery_invalid_owner": 0,
+      "recovery_latency_p50_us": 257435,
+      "recovery_latency_p95_us": 2627812,
+      "recovery_latency_sample_count": 59,
+      "recovery_provider_rate_limited": 0,
+      "recovery_provider_timeout": 0,
+      "recovery_queue_deduplicated": 0,
+      "recovery_queue_enqueued": 59,
+      "recovery_queue_full": 4,
+      "recovery_retry_count": 2,
+      "recovery_slot_incompatible": 0,
+      "recovery_snapshot_certified": 0,
+      "recovery_snapshot_recaptured": 0,
+      "recovery_started": 59,
+      "recovery_ws_superseded": 1
+    }
+  },
+  "runC-targeted": {
+    "discovery_funnel": {
+      "awaiting_exact_quote": 175,
+      "cost_complete": 0,
+      "deferred": 0,
+      "discovered": 427,
+      "evaluated": 60,
+      "hydrated": null,
+      "in_flight": 12,
+      "no_positive_size_after_modeled_costs": 8,
+      "positive": 0,
+      "positive_below_minimum_net_profit_floor": 0,
+      "positive_estimate_costs_incomplete": 0,
+      "positive_requires_simulation": 0,
+      "positive_simulation_failed": 0,
+      "positive_simulation_passed": 0,
+      "price_impact_rejected": 0,
+      "price_impact_unknown": 0,
+      "queued": 163,
+      "quote_rejected": 52,
+      "quoted": 8,
+      "rejected": 60,
+      "schedulable": 235
+    },
+    "negative_account_cache": {
+      "by_class": {
+        "missing_unknown_account": 101
+      },
+      "by_reason": {
+        "missing_after_recovery": 101
+      },
+      "hit_rate_bps": 1472,
+      "max_entries": 10000,
+      "missing_account_recovery_attempts_saved": 19,
+      "negative_cache_capacity_evictions": 0,
+      "negative_cache_deferred_routes": 19,
+      "negative_cache_expired": 29,
+      "negative_cache_false_invalidation_prevented": 0,
+      "negative_cache_hits": 19,
+      "negative_cache_inserted": 101,
+      "negative_cache_invalidated_by_rpc": 0,
+      "negative_cache_invalidated_by_ws": 0,
+      "negative_cache_misses": 110,
+      "negative_cache_recovery_suppressed": 19,
+      "size": 72,
+      "ttl_ms": 30000
+    },
+    "targeted_account_recovery": {
+      "by_class": {
+        "missing_unknown_account": 110
+      },
+      "by_reason": {
+        "missing_after_recovery": 97,
+        "recovery_ws_superseded": 1
+      },
+      "max_concurrent_recovery_fetches": 2,
+      "missing_accounts_detected": 110,
+      "recovery_account_store_updated": 0,
+      "recovery_candidate_rescued": 0,
+      "recovery_completed": 0,
+      "recovery_failed": 98,
+      "recovery_invalid_layout": 0,
+      "recovery_invalid_owner": 0,
+      "recovery_latency_p50_us": 395758,
+      "recovery_latency_p95_us": 2273333,
+      "recovery_latency_sample_count": 98,
+      "recovery_provider_rate_limited": 0,
+      "recovery_provider_timeout": 0,
+      "recovery_queue_deduplicated": 0,
+      "recovery_queue_enqueued": 98,
+      "recovery_queue_full": 7,
+      "recovery_retry_count": 2,
+      "recovery_slot_incompatible": 0,
+      "recovery_snapshot_certified": 0,
+      "recovery_snapshot_recaptured": 0,
+      "recovery_started": 98,
+      "recovery_ws_superseded": 1
+    }
+  }
+}

@@ -1,0 +1,352 @@
+{
+  "schema_version": "phase20_quote_math_validation.v1",
+  "generated_date": "2026-12-31",
+  "protocols": [
+    {
+      "dex": "Meteora-DLMM",
+      "crate": "crates/arb-meteora-dlmm",
+      "program_id": "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo",
+      "upstream_pin": "https://github.com/MeteoraAg/dlmm-sdk @ 1532e540db41ac405dbf4c5bb2ddfceaa1f98ff1",
+      "in_targeted_inventory_count": 5006,
+      "monitored_count_runB": 4732,
+      "quote_entrypoint": "MeteoraDlmmAdapter::quote_exact_in (crates/arb-meteora-dlmm/src/lib.rs:2627-2866)",
+      "math_engine": "commons::quote_exact_in (1532e54/commons/src/quote.rs:543-648)",
+      "core_math_verdict": "CORRECT IMPLEMENTATION",
+      "required_accounts": [
+        "pool",
+        "token_x_mint",
+        "token_y_mint",
+        "reserve_x",
+        "reserve_y",
+        "oracle",
+        "optional bitmap_ext",
+        "active-hook ExtraAccountMetaList PDAs",
+        "traversed BinArray PDAs"
+      ],
+      "findings": [
+        {
+          "id": "DLMM-1",
+          "classification": "PROVEN BUG",
+          "severity": "Low (diagnostic)",
+          "location": "crates/arb-meteora-dlmm/src/lib.rs:2784",
+          "detail": "output_transfer_fee uses calculate_transfer_fee_included_amount inverse which disagrees on rounding plateaus; unique_gross_output (1522-1565) already documents this and price_impact_bps handles it cleanly."
+        },
+        {
+          "id": "DLMM-2",
+          "classification": "POTENTIAL BUG",
+          "severity": "Low (edge case)",
+          "location": "crates/arb-meteora-dlmm/src/lib.rs:480",
+          "detail": "clock.unix_timestamp cast to u64 before line 490 checks negative timestamp < last_update (commons/src/quote.rs:554 does same)."
+        },
+        {
+          "id": "DLMM-3",
+          "classification": "POTENTIAL BUG",
+          "severity": "Medium (perf/edge)",
+          "location": "crates/arb-meteora-dlmm/src/lib.rs:1354-1403, 2685-2694",
+          "detail": "commons_traversed_bin_arrays re-runs commons::quote_exact_in up to N times per quote. Also boundary_truncated check misses when max_bin_arrays == 1."
+        },
+        {
+          "id": "DLMM-4",
+          "classification": "CORRECT IMPLEMENTATION",
+          "severity": "None",
+          "location": "docs/knowledge/protocols/meteora-dlmm/README.md:88-92",
+          "detail": "Doc is stale regarding SwapExactInQuote.amount_left (absent in pinned 1532e54); commons loops internally and returns Err on exhausted liquidity."
+        }
+      ],
+      "external_sources": [
+        "https://github.com/MeteoraAg/dlmm-sdk (rev 1532e540db41ac405dbf4c5bb2ddfceaa1f98ff1, commons/src/quote.rs:8-12, 543-648)",
+        "docs/knowledge/protocols/meteora-dlmm/README.md"
+      ]
+    },
+    {
+      "dex": "DAMM-V2",
+      "crate": "crates/arb-damm-v2",
+      "program_id": "cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG",
+      "upstream_pin": "unpinned (matches cp-amm 0.2.5/0.2.6 Pool::INIT_SPACE=1104; RateLimiter matches 0.2.6)",
+      "in_targeted_inventory_count": 3000,
+      "monitored_count_runB": 2937,
+      "quote_entrypoint": "DammV2Adapter::quote_exact_in (crates/arb-damm-v2/src/lib.rs)",
+      "math_engine": "swap_concentrated / swap_compounding (crates/arb-damm-v2/src/swap_math.rs:44-155), fees.rs:246-497",
+      "core_math_verdict": "CORRECT IMPLEMENTATION",
+      "required_accounts": [
+        "pool",
+        "token_a_mint",
+        "token_b_mint",
+        "token_a_vault",
+        "token_b_vault"
+      ],
+      "findings": [
+        {
+          "id": "DAMM2-1",
+          "classification": "INSUFFICIENT EVIDENCE",
+          "severity": "Low",
+          "location": "crates/arb-damm-v2/src/lib.rs:11-16",
+          "detail": "No unique upstream cp-amm commit SHA pinned."
+        },
+        {
+          "id": "DAMM2-2",
+          "classification": "POTENTIAL BUG",
+          "severity": "Low (unreachable for Q64.64)",
+          "location": "crates/arb-damm-v2/src/u256.rs:156-163",
+          "detail": "div_rem_reference shifts remainder << 1 without carry bit when divisor >= 2^255."
+        },
+        {
+          "id": "DAMM2-3",
+          "classification": "CORRECT IMPLEMENTATION",
+          "severity": "None",
+          "location": "crates/arb-damm-v2/src/fees.rs:24, 246-309, 463-497",
+          "detail": "FEE_DENOMINATOR=1e9, base modes 0-4, dynamic volatility fee ceil scaling, protocol split floor, Token-2022 transfer fee ceil match cp-amm docs/repo."
+        }
+      ],
+      "external_sources": [
+        "https://github.com/MeteoraAg/damm-v2 (programs/cp-amm/src/base_fee/, state/fee.rs, curve.rs)",
+        "https://docs.meteora.ag (DAMM v2 fees & collectFeeMode)"
+      ]
+    },
+    {
+      "dex": "Raydium-CLMM",
+      "crate": "crates/arb-raydium",
+      "program_id": "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK",
+      "upstream_pin": "raydium-clmm @ 6d7a0f82d2f293c553c69aaf943377367c6c4cc6",
+      "in_targeted_inventory_count": 2000,
+      "monitored_count_runB": 993,
+      "quote_entrypoint": "RaydiumClmmAdapter::quote_exact_in (crates/arb-raydium/src/clmm.rs:1058-1225)",
+      "math_engine": "crates/arb-raydium/src/clmm_math/{swap.rs, swap_step.rs, liquidity.rs, sqrt_price.rs, tick_math.rs, tick_array.rs, traversal.rs}",
+      "core_math_verdict": "CORRECT CORE MATH WITH TWO PROVEN EDGE/VALIDATION BUGS",
+      "required_accounts": [
+        "pool",
+        "amm_config",
+        "token_mint_0",
+        "token_mint_1",
+        "token_vault_0",
+        "token_vault_1",
+        "observation_key",
+        "optional bitmap_ext",
+        "traversed TickArray PDAs"
+      ],
+      "findings": [
+        {
+          "id": "CLMM-1",
+          "classification": "PROVEN BUG",
+          "severity": "High (partial fill masking)",
+          "location": "crates/arb-raydium/src/clmm_math/swap.rs:340-342; crates/arb-raydium/src/clmm.rs:1197-1201",
+          "detail": "Loop breaks on sqrt == sqrt_price_limit_x64 even when remaining > 0; adapter unconditionally emits consumed_input: amount_in without verifying consumed == amount_pool."
+        },
+        {
+          "id": "CLMM-2",
+          "classification": "PROVEN BUG",
+          "severity": "Medium (validation/panic)",
+          "location": "crates/arb-raydium/src/clmm_math/pool_state.rs:326-352; crates/arb-raydium/src/clmm.rs:155-163",
+          "detail": "ClmmAmmConfig::decode skips Anchor discriminator check and does not validate trade_fee_rate < 1_000_000 (swap_step.rs:34 panics under overflow-checks if > 1e6 on static-fee pool) or protocol+fund <= 1e6."
+        },
+        {
+          "id": "CLMM-3",
+          "classification": "POTENTIAL BUG",
+          "severity": "Low",
+          "location": "crates/arb-raydium/src/clmm.rs:235-268",
+          "detail": "ObservationState skips Anchor discriminator check (checks owner, length, pool_id)."
+        },
+        {
+          "id": "CLMM-4",
+          "classification": "CORRECT IMPLEMENTATION",
+          "severity": "None",
+          "location": "crates/arb-raydium/src/clmm_math/swap_step.rs:23-136",
+          "detail": "FEE_DENOM=1e6, 512-bit delta math, rounding directions, dynamic fee strict < windows match pinned raydium-clmm."
+        }
+      ],
+      "external_sources": [
+        "https://github.com/raydium-io/raydium-clmm (rev 6d7a0f82d2f293c553c69aaf943377367c6c4cc6, programs/amm/src/libraries/swap_math.rs)",
+        "docs/knowledge/protocols/raydium/README.md"
+      ]
+    },
+    {
+      "dex": "Raydium-CPMM",
+      "crate": "crates/arb-raydium",
+      "program_id": "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C",
+      "upstream_pin": "raydium-cp-swap @ 3d69122790e97cd6aff24e8ba95940793773f58c",
+      "in_targeted_inventory_count": 656,
+      "monitored_count_runB": 594,
+      "quote_entrypoint": "RaydiumCpmmAdapter::quote_exact_in (crates/arb-raydium/src/cpmm.rs:815-940)",
+      "math_engine": "cpmm_swap_base_input (crates/arb-raydium/src/cpmm.rs:252-309)",
+      "core_math_verdict": "CORRECT IMPLEMENTATION (1 edge-case bug on 0-fee creator pools)",
+      "required_accounts": [
+        "amm_config",
+        "token_0_mint",
+        "token_1_mint",
+        "token_0_vault",
+        "token_1_vault",
+        "observation_key",
+        "pool"
+      ],
+      "findings": [
+        {
+          "id": "CPMM-1",
+          "classification": "PROVEN BUG",
+          "severity": "Low (0-fee edge case)",
+          "location": "crates/arb-raydium/src/cpmm.rs:229-236",
+          "detail": "split_creator_fee divides by trade_fee_rate + creator_fee_rate; returns None when both are 0 and enable_creator_fee && is_creator_fee_on_input."
+        },
+        {
+          "id": "CPMM-2",
+          "classification": "POTENTIAL BUG",
+          "severity": "Low",
+          "location": "crates/arb-raydium/src/cpmm.rs:510-520",
+          "detail": "CPMM ObservationState checks PDA and owner, omits Anchor discriminator and min length check."
+        }
+      ],
+      "external_sources": [
+        "https://github.com/raydium-io/raydium-cp-swap (rev 3d69122790e97cd6aff24e8ba95940793773f58c)",
+        "docs/knowledge/protocols/raydium/README.md"
+      ]
+    },
+    {
+      "dex": "Raydium-AMMv4",
+      "crate": "crates/arb-raydium-amm-v4",
+      "program_id": "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8",
+      "upstream_pin": "unpinned (master)",
+      "in_targeted_inventory_count": 2,
+      "monitored_count_runB": 2,
+      "quote_entrypoint": "AmmV4Adapter::quote_exact_in (crates/arb-raydium-amm-v4/src/lib.rs:454-568)",
+      "math_engine": "constant product with PnL-netted reserves, ceil fee, floor out",
+      "core_math_verdict": "CORRECT MATH (missing vault hygiene checks)",
+      "required_accounts": [
+        "pool",
+        "coin_vault_mint",
+        "pc_vault_mint",
+        "coin_vault",
+        "pc_vault"
+      ],
+      "findings": [
+        {
+          "id": "AMMV4-1",
+          "classification": "PROVEN BUG",
+          "severity": "Medium (account hygiene)",
+          "location": "crates/arb-raydium-amm-v4/src/lib.rs:202-227, 284-295",
+          "detail": "token_account_amount accepts len >= 72, skips vault authority == amm_authority PDA and frozen state (data[108]); load_classic_mint skips len == 82."
+        },
+        {
+          "id": "AMMV4-2",
+          "classification": "POTENTIAL BUG",
+          "severity": "Low",
+          "location": "crates/arb-raydium-amm-v4/src/lib.rs:297-335 vs 662",
+          "detail": "state.nonce == canonical_bump checked only in build_swap_instruction, not quote path."
+        }
+      ],
+      "external_sources": [
+        "https://github.com/raydium-io/raydium-amm (program/src/state.rs, program/src/processor.rs)"
+      ]
+    },
+    {
+      "dex": "Pump.fun Bonding Curve (NOT PumpSwap AMM)",
+      "crate": "crates/arb-pump",
+      "program_id": "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P",
+      "upstream_pin": "https://github.com/pump-fun/pump-public-docs @ e244b35ba70864c029411e81ed1bbd4dee4d2926 (idl/pump.json)",
+      "in_targeted_inventory_count": 0,
+      "monitored_count_runB": 0,
+      "quote_entrypoint": "PumpFunAdapter::quote_exact_in (crates/arb-pump/src/lib.rs:834-976)",
+      "math_engine": "quote_buy_exact_sol_in_components (625-672), quote_sell_tokens_components (693-720)",
+      "core_math_verdict": "MULTIPLE PROVEN BUGS (inactive in P18/P19 runs \u2014 0 pools in targeted inventory)",
+      "required_accounts": [
+        "pool",
+        "global_pda",
+        "mint",
+        "fee_config_pda"
+      ],
+      "findings": [
+        {
+          "id": "PUMP-1",
+          "classification": "PROVEN BUG",
+          "severity": "High (contract violation)",
+          "location": "crates/arb-pump/src/lib.rs:970-976",
+          "detail": "ProtocolQuote.fee sets protocol_fee + creator_fee while also populating protocol_fee and creator_fee separately (violates arb-protocol-interface/src/lib.rs:60-74)."
+        },
+        {
+          "id": "PUMP-2",
+          "classification": "PROVEN BUG",
+          "severity": "Medium",
+          "location": "crates/arb-pump/src/lib.rs:956-962, 1148-1182",
+          "detail": "pump_price_impact_bps uses fee-inclusive amounts on both BUY and SELL."
+        },
+        {
+          "id": "PUMP-3",
+          "classification": "PROVEN BUG",
+          "severity": "High (fail-open Token-2022)",
+          "location": "crates/arb-pump/src/lib.rs:514-565",
+          "detail": "Manual TLV parser ignores TransferHook, PermanentDelegate, ConfidentialTransfer*, Pausable, DefaultAccountState, NonTransferable, and unknown extensions."
+        },
+        {
+          "id": "PUMP-4",
+          "classification": "POTENTIAL BUG",
+          "severity": "Medium",
+          "location": "crates/arb-pump/src/lib.rs:124-149, 215-247",
+          "detail": "BUY does not decode or enforce real_token_reserves graduation cap."
+        }
+      ],
+      "external_sources": [
+        "https://github.com/pump-fun/pump-public-docs (idl/pump.json @ e244b35ba70864c029411e81ed1bbd4dee4d2926)",
+        "docs/knowledge/protocols/pump/README.md"
+      ]
+    },
+    {
+      "dex": "PumpSwap AMM",
+      "crate": null,
+      "program_id": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+      "core_math_verdict": "NOT IMPLEMENTED",
+      "in_targeted_inventory_count": 0,
+      "monitored_count_runB": 0,
+      "findings": [
+        {
+          "id": "PUMPSWAP-1",
+          "classification": "MISSING PROTOCOL",
+          "severity": "High (coverage gap)",
+          "location": "crates/ (absent)",
+          "detail": "No PumpSwap AMM adapter exists; arb-pump covers only the pre-graduation bonding curve. Also note PumpSwap v2 deferred fees make virtual_quote_reserves signed (i128)."
+        }
+      ],
+      "external_sources": [
+        "https://github.com/pump-fun/pump-public-docs"
+      ]
+    },
+    {
+      "dex": "Orca CLMM (Whirlpool)",
+      "crate": null,
+      "program_id": "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc",
+      "core_math_verdict": "NOT IMPLEMENTED",
+      "in_targeted_inventory_count": 0,
+      "monitored_count_runB": 0,
+      "findings": [
+        {
+          "id": "ORCA-1",
+          "classification": "MISSING PROTOCOL",
+          "severity": "High (coverage gap)",
+          "location": "crates/ (absent)",
+          "detail": "No Orca Whirlpool adapter crate exists; only enum/metadata references in arb-pool-filter and an error string in arb-errors/src/lib.rs:1134."
+        }
+      ],
+      "external_sources": []
+    }
+  ],
+  "secondary_wired_adapters_not_in_p18_p19_inventory": [
+    {
+      "dex": "DAMM-V1",
+      "crate": "crates/arb-meteora-damm-v1",
+      "status": "ReferenceTested",
+      "wired_at": "entry.rs:172, 204-206",
+      "inventory_count": 0
+    },
+    {
+      "dex": "DLMM-Pro",
+      "crate": "crates/arb-meteora-dlmm-pro",
+      "status": "ReferenceTested",
+      "wired_at": "entry.rs:177-184, 207-209",
+      "inventory_count": 0
+    },
+    {
+      "dex": "Raydium-Stable",
+      "crate": "crates/arb-raydium-stable",
+      "status": "Unverified",
+      "wired_at": "entry.rs:193, 213-215",
+      "inventory_count": 0
+    }
+  ]
+}

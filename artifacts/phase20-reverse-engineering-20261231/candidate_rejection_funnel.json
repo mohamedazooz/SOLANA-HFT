@@ -1,0 +1,2115 @@
+{
+  "phase18": {
+    "runA-curated": {
+      "discovered_pools": 10664,
+      "discovered_pools_by_dex": {
+        "DAMM-V2": 3000,
+        "Meteora-DLMM": 5006,
+        "Raydium-AMMv4": 2,
+        "Raydium-CLMM": 2000,
+        "Raydium-CPMM": 656
+      },
+      "dormant_hygiene_dropped_pools": 1406,
+      "monitored_pools": 140,
+      "mint_pairs_with_multiple_pools": 8,
+      "route_candidate_limit_reached": true,
+      "spot_screen": {
+        "elapsed_us": 245136,
+        "hydrated_pools": 38,
+        "pass": 58,
+        "reject_negative_spread": 30,
+        "routes_total": 88,
+        "unique_pools_considered": 38,
+        "unknown": 0
+      },
+      "candidate_routes_scheduled": 58,
+      "route_funnel_by_hop_count": {
+        "2_hop": {
+          "discovered": 56
+        },
+        "3_hop": {
+          "discovered": 2
+        }
+      },
+      "events_by_kind": {
+        "exact_quote_rejected": 27,
+        "opportunity_expired": 8,
+        "exact_quote_completed": 19
+      },
+      "unique_routes": {
+        "all_seen_in_events": 27,
+        "enqueued": 0,
+        "dispatched": 0,
+        "never_dispatched": 0,
+        "dispatched_no_terminal": 0,
+        "exact_quote_completed": 11,
+        "exact_quote_rejected": 14,
+        "opportunity_expired": 4
+      },
+      "opportunity_id_overlap": {
+        "enq_total": 0,
+        "disp_total": 0,
+        "eq_total": 19,
+        "eq_rej_total": 27,
+        "exp_total": 8,
+        "disp_and_enq": 0,
+        "eq_and_disp": 0,
+        "eq_rej_and_disp": 0,
+        "exp_and_enq": 0
+      },
+      "harvest_accounting": {
+        "accepted": 46,
+        "accounting_invariant_holds": true,
+        "cancelled": 0,
+        "duplicate_completion_detected": 0,
+        "exact_quote_completed": 19,
+        "fee_incomplete": 19,
+        "fee_incomplete_reasons": {
+          "priority_fee_cache_expired": 7,
+          "priority_fee_cache_miss": 12
+        },
+        "gross_positive": 0,
+        "gross_unprofitable": 19,
+        "harvested": 54,
+        "invalid_transition_detected": 0,
+        "net_positive": 0,
+        "net_unprofitable": 0,
+        "queue_expired": 0,
+        "snapshot_rejected": 27,
+        "stale_discard_reasons": {
+          "snapshot_coherence_violation": 1,
+          "snapshot_missing_account": 4,
+          "unclassified": 3
+        },
+        "stale_discarded": 8,
+        "terminal_reasons": {
+          "fee_incomplete": 19,
+          "insufficient_liquidity": 11,
+          "marginal_spread": 5,
+          "price_impact_limit_exceeded": 10,
+          "stale_discarded": 8,
+          "unclassified": 1
+        },
+        "worker_completed": 54,
+        "worker_started": 58
+      },
+      "eq_completed_total": 19,
+      "eq_fee_complete": 0,
+      "eq_fee_incomplete": 19,
+      "eq_gross_positive": 0,
+      "eq_net_positive": 0,
+      "eq_loan_raw_eq_1_000_000": 10,
+      "eq_missing_exact_output_raw": 19,
+      "eq_rejection_reasons": {
+        "insufficient_liquidity": 11,
+        "price_impact_limit_exceeded": 10,
+        "marginal_spread": 5,
+        "unclassified": 1
+      },
+      "expired_reasons": {
+        "unclassified": 3,
+        "snapshot_missing_account": 4,
+        "snapshot_coherence_violation": 1
+      },
+      "fee_incomplete_reasons": {
+        "priority_fee_cache_miss": 12,
+        "priority_fee_cache_expired": 7
+      },
+      "final_unique_route_status_counts": {
+        "awaiting_exact_quote": 54,
+        "no_positive_size_after_modeled_costs": 1,
+        "quote_rejected": 3
+      },
+      "final_unique_route_rejection_reason_counts": {
+        "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 1,
+        "optimizer: no feasible multi-hop loan amount in [1000000, 3000000000]: evaluated 0, infeasible 1, impact_rejected 0, impact_unknown 0; first failure: amount 1000000: protocol: dlmm quote_exact": 2,
+        "optimizer: no feasible multi-hop loan amount in [1000000, 3000000000]: evaluated 36, infeasible 36, impact_rejected 36, impact_unknown 0; first failure: amount 1000000: price impact limit exce": 1
+      },
+      "scheduler_summary": {
+        "capacity": 256,
+        "pending": 17,
+        "in_flight": 4,
+        "dispatched_total": 58,
+        "coalesced_total": 241,
+        "expired_total": 0,
+        "evicted_expired_total": null,
+        "obsolete_total": 89,
+        "full_total": 0,
+        "penalized_routes_count": null,
+        "wait_p50_us": 1339134,
+        "wait_p95_us": 36558097,
+        "wait_p99_us": 39785404,
+        "wait_by_hop_us": null,
+        "execution_p50_us": 1221203,
+        "execution_p95_us": 16109123
+      },
+      "ws_summary": {
+        "subscribed": 713,
+        "budget": 800,
+        "skipped_by_limit": 108,
+        "confirmed_acked": 610,
+        "healthy_first_notification": 103,
+        "account_notifications": 2288,
+        "clock_notifications": 1128,
+        "pool_notifications": 359,
+        "vault_notifications": 396,
+        "bin_array_notifications": 43,
+        "tick_array_notifications": 87,
+        "registry": {
+          "feed_state_counts": {
+            "confirmed": 610,
+            "healthy": 103
+          },
+          "total_registered": 713,
+          "wire_subscription_id_note": "solana_client::nonblocking::pubsub_client hides raw JSON-RPC wire subscription ids; local monotonic session_binding_id tracks each ACKed subscription per session epoch",
+          "with_session_binding_id": 713,
+          "with_wire_subscription_id": 0
+        }
+      },
+      "recovery_summary": {
+        "by_class": {
+          "missing_unknown_account": 3
+        },
+        "by_reason": {
+          "missing_after_recovery": 3
+        },
+        "max_concurrent_recovery_fetches": 2,
+        "missing_accounts_detected": 3,
+        "recovery_account_store_updated": 0,
+        "recovery_candidate_rescued": 0,
+        "recovery_completed": 0,
+        "recovery_failed": 3,
+        "recovery_invalid_layout": 0,
+        "recovery_invalid_owner": 0,
+        "recovery_latency_p50_us": 1395024,
+        "recovery_latency_p95_us": 1395024,
+        "recovery_latency_sample_count": 3,
+        "recovery_provider_rate_limited": 0,
+        "recovery_provider_timeout": 0,
+        "recovery_queue_deduplicated": 0,
+        "recovery_queue_enqueued": 3,
+        "recovery_queue_full": 0,
+        "recovery_retry_count": 0,
+        "recovery_slot_incompatible": 0,
+        "recovery_snapshot_certified": 0,
+        "recovery_snapshot_recaptured": 0,
+        "recovery_started": 3,
+        "recovery_ws_superseded": 0
+      },
+      "negative_cache_summary": {
+        "by_class": {
+          "missing_unknown_account": 3
+        },
+        "by_reason": {
+          "missing_after_recovery": 3
+        },
+        "hit_rate_bps": 2500,
+        "max_entries": 10000,
+        "missing_account_recovery_attempts_saved": 1,
+        "negative_cache_capacity_evictions": 0,
+        "negative_cache_deferred_routes": 1,
+        "negative_cache_expired": 2,
+        "negative_cache_false_invalidation_prevented": 0,
+        "negative_cache_hits": 1,
+        "negative_cache_inserted": 3,
+        "negative_cache_invalidated_by_rpc": 0,
+        "negative_cache_invalidated_by_ws": 0,
+        "negative_cache_misses": 3,
+        "negative_cache_recovery_suppressed": 1,
+        "size": 1,
+        "ttl_ms": 30000
+      },
+      "snapshot_coherence": {
+        "exact_quote_span_guard": {
+          "funnel": {
+            "candidates_exact_quote_completed": 48,
+            "candidates_exact_quote_started": 48,
+            "candidates_gross_positive": 0,
+            "candidates_net_positive": 0,
+            "candidates_snapshot_captured": 49,
+            "candidates_snapshot_certified": 48
+          },
+          "quote": {
+            "best_gross_profit_lamports": "-436",
+            "best_net_profit_lamports": null,
+            "exact_quote_failure": 29,
+            "exact_quote_latency_us": {
+              "count": 48,
+              "max": 1473694,
+              "p50": 59339,
+              "p90": 816231,
+              "p95": 852015,
+              "p99": 962396
+            },
+            "exact_quote_success": 19,
+            "three_hop_quote_count": 3,
+            "two_hop_quote_count": 45
+          },
+          "rejections": {
+            "account_integrity_invalid": 0,
+            "account_integrity_unknown": 0,
+            "account_missing": 0,
+            "candidate_queue_expired": 0,
+            "provider_conflict": 1,
+            "quote_deadline_exceeded": 0,
+            "slot_incoherent": 0,
+            "snapshot_capture_race": 0,
+            "snapshot_certification_failed": 0,
+            "snapshot_too_old": 0,
+            "subscription_unhealthy": 0
+          },
+          "snapshot": {
+            "snapshot_account_count": {
+              "count": 49,
+              "max": 151,
+              "p50": 39,
+              "p90": 96,
+              "p95": 96,
+              "p99": 147
+            },
+            "snapshot_age_at_capture_ms": {
+              "count": 49,
+              "max": 0,
+              "p50": 0,
+              "p90": 0,
+              "p95": 0,
+              "p99": 0
+            },
+            "snapshot_age_at_quote_end_ms": {
+              "count": 48,
+              "max": 1473,
+              "p50": 59,
+              "p90": 816,
+              "p95": 852,
+              "p99": 962
+            },
+            "snapshot_age_at_quote_start_ms": {
+              "count": 48,
+              "max": 0,
+              "p50": 0,
+              "p90": 0,
+              "p95": 0,
+              "p99": 0
+            },
+            "snapshot_capture_latency_us": {
+              "count": 49,
+              "max": 3390,
+              "p50": 605,
+              "p90": 1818,
+              "p95": 2136,
+              "p99": 3070
+            },
+            "snapshot_certification_latency_us": {
+              "count": 48,
+              "max": 42,
+              "p50": 9,
+              "p90": 23,
+              "p95": 26,
+              "p99": 30
+            },
+            "snapshot_memory_bytes": {
+              "count": 49,
+              "max": 1413730,
+              "p50": 263698,
+              "p90": 834274,
+              "p95": 834274,
+              "p99": 1364674
+            },
+            "snapshot_memory_bytes_total": 19156454,
+            "snapshot_missing_accounts_total": 0,
+            "snapshot_revision_advanced_after_capture": 60,
+            "snapshot_slot_skew": {
+              "count": 49,
+              "max": 0,
+              "p50": 0,
+              "p90": 0,
+              "p95": 0,
+              "p99": 0
+            }
+          }
+        },
+        "route_checks_atomic": 4,
+        "route_checks_atomic_exact_quote": 1,
+        "route_checks_atomic_unchecked": 0
+      }
+    },
+    "runB-targeted": {
+      "discovered_pools": 10664,
+      "discovered_pools_by_dex": {
+        "DAMM-V2": 3000,
+        "Meteora-DLMM": 5006,
+        "Raydium-AMMv4": 2,
+        "Raydium-CLMM": 2000,
+        "Raydium-CPMM": 656
+      },
+      "dormant_hygiene_dropped_pools": 1406,
+      "monitored_pools": 9258,
+      "mint_pairs_with_multiple_pools": 680,
+      "route_candidate_limit_reached": true,
+      "spot_screen": {
+        "elapsed_us": 1129882,
+        "hydrated_pools": 269,
+        "pass": 153,
+        "reject_negative_spread": 111,
+        "routes_total": 265,
+        "unique_pools_considered": 270,
+        "unknown": 1
+      },
+      "candidate_routes_scheduled": 154,
+      "route_funnel_by_hop_count": {
+        "2_hop": {
+          "discovered": 148
+        },
+        "3_hop": {
+          "discovered": 6
+        }
+      },
+      "events_by_kind": {
+        "opportunity_expired": 65,
+        "exact_quote_rejected": 133,
+        "exact_quote_completed": 51
+      },
+      "unique_routes": {
+        "all_seen_in_events": 97,
+        "enqueued": 0,
+        "dispatched": 0,
+        "never_dispatched": 0,
+        "dispatched_no_terminal": 0,
+        "exact_quote_completed": 26,
+        "exact_quote_rejected": 66,
+        "opportunity_expired": 25
+      },
+      "opportunity_id_overlap": {
+        "enq_total": 0,
+        "disp_total": 0,
+        "eq_total": 51,
+        "eq_rej_total": 133,
+        "exp_total": 65,
+        "disp_and_enq": 0,
+        "eq_and_disp": 0,
+        "eq_rej_and_disp": 0,
+        "exp_and_enq": 0
+      },
+      "harvest_accounting": {
+        "accepted": 184,
+        "accounting_invariant_holds": true,
+        "cancelled": 0,
+        "duplicate_completion_detected": 0,
+        "exact_quote_completed": 51,
+        "fee_incomplete": 51,
+        "fee_incomplete_reasons": {
+          "priority_fee_cache_expired": 15,
+          "priority_fee_cache_miss": 36
+        },
+        "gross_positive": 0,
+        "gross_unprofitable": 51,
+        "harvested": 249,
+        "invalid_transition_detected": 0,
+        "net_positive": 0,
+        "net_unprofitable": 0,
+        "queue_expired": 0,
+        "snapshot_rejected": 133,
+        "stale_discard_reasons": {
+          "snapshot_missing_account": 56,
+          "stale_or_incoherent_state": 5,
+          "unclassified": 4
+        },
+        "stale_discarded": 65,
+        "terminal_reasons": {
+          "fee_incomplete": 51,
+          "insufficient_bin_array_coverage": 1,
+          "insufficient_liquidity": 10,
+          "invalid_price": 1,
+          "marginal_spread": 44,
+          "no_initialized_tick_in_range": 4,
+          "price_impact_limit_exceeded": 30,
+          "snapshot_missing_account": 43,
+          "stale_discarded": 65
+        },
+        "worker_completed": 249,
+        "worker_started": 249
+      },
+      "eq_completed_total": 51,
+      "eq_fee_complete": 0,
+      "eq_fee_incomplete": 51,
+      "eq_gross_positive": 0,
+      "eq_net_positive": 0,
+      "eq_loan_raw_eq_1_000_000": 48,
+      "eq_missing_exact_output_raw": 51,
+      "eq_rejection_reasons": {
+        "marginal_spread": 44,
+        "insufficient_liquidity": 10,
+        "price_impact_limit_exceeded": 30,
+        "no_initialized_tick_in_range": 4,
+        "snapshot_missing_account": 43,
+        "invalid_price": 1,
+        "insufficient_bin_array_coverage": 1
+      },
+      "expired_reasons": {
+        "snapshot_missing_account": 56,
+        "stale_or_incoherent_state": 5,
+        "unclassified": 4
+      },
+      "fee_incomplete_reasons": {
+        "priority_fee_cache_miss": 36,
+        "priority_fee_cache_expired": 15
+      },
+      "final_unique_route_status_counts": {
+        "awaiting_exact_quote": 79,
+        "no_positive_size_after_modeled_costs": 20,
+        "quote_rejected": 55
+      },
+      "final_unique_route_rejection_reason_counts": {
+        "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 20,
+        "optimizer: no feasible loan amount in [1000000, 3000000000]: evaluated 0, infeasible 0; marginal spread rejects the route before sizing; bounded exact multi-hop sizing failed closed; priority_": 15,
+        "optimizer: no feasible multi-hop loan amount in [1000000, 3000000000]: evaluated 0, infeasible 1, impact_rejected 0, impact_unknown 0; first failure: amount 1000000: protocol: dlmm quote_exact": 1,
+        "optimizer: no feasible multi-hop loan amount in [1000000, 3000000000]: evaluated 0, infeasible 36, impact_rejected 0, impact_unknown 0; first failure: amount 1000000: protocol: clmm: no initia": 1,
+        "optimizer: no feasible multi-hop loan amount in [1000000, 3000000000]: evaluated 0, infeasible 36, impact_rejected 0, impact_unknown 0; first failure: amount 1000000: risk rejection: pool inac": 1,
+        "optimizer: no feasible multi-hop loan amount in [1000000, 3000000000]: evaluated 33, infeasible 36, impact_rejected 33, impact_unknown 0; first failure: amount 1000000: price impact limit exce": 1,
+        "optimizer: no feasible multi-hop loan amount in [1000000, 3000000000]: evaluated 34, infeasible 34, impact_rejected 34, impact_unknown 0; first failure: amount 1000000: price impact limit exce": 1,
+        "optimizer: no feasible multi-hop loan amount in [1000000, 3000000000]: evaluated 35, infeasible 36, impact_rejected 35, impact_unknown 0; first failure: amount 1000000: price impact limit exce": 1,
+        "optimizer: no feasible multi-hop loan amount in [1000000, 3000000000]: evaluated 36, infeasible 36, impact_rejected 36, impact_unknown 0; first failure: amount 1000000: price impact limit exce": 10,
+        "required quote account missing from coherent snapshot (missing_after_recovery): 3XopyDWYimrQZZzguZeunLG9upXS8m3hP8q6FZtKNLJC": 1,
+        "required quote account missing from coherent snapshot (missing_after_recovery): 3fywwvzc66Vx7vtQubxoW3RXQAZkMHuSZcoAc7wcFDM9": 1,
+        "required quote account missing from coherent snapshot (missing_after_recovery): 4vhQnuqkzA3uk4bdUm2nr2Ea9BfWT4RaS8XrPyneG4aY": 1,
+        "required quote account missing from coherent snapshot (missing_after_recovery): 7aawAmGBxkY3ntfYDGQxQWq5wKcqbQL5C9pVAKqZuCZe": 1,
+        "required quote account missing from coherent snapshot (missing_after_recovery): 7dXVaeUYYX9fFcpxezQ7xMeYQ9pjeaZ8Fs7Hi4FDCfqr": 1,
+        "required quote account missing from coherent snapshot (missing_after_recovery): 8V6XJoYMQbgKwDmL2DUBWRNGfZUUCNxtj6gFzfjqe61V": 1,
+        "required quote account missing from coherent snapshot (missing_after_recovery): ACKPobgcEWyxbd8DhfyKKTirVuzKd1tHXF2iAuufrH1q": 1,
+        "required quote account missing from coherent snapshot (missing_after_recovery): C8C7xMvzrPhWmmQ3pYZEJ2MoKQPbhMyfgqnBykCnZvW4": 1,
+        "required quote account missing from coherent snapshot (missing_after_recovery): G85e7yDsssx6nfN9XjM7UmoUaSWL9T6z8ktRbi3YZB9b": 1,
+        "required quote account missing from coherent snapshot (missing_after_recovery): GsExjyb1RxrgvrjeU6kgVckeT2s9DBuUeUvy4EcbqMgU": 1,
+        "required quote account missing from coherent snapshot (missing_after_recovery): H5Wx6WtWxyPRhv1JB4ULQtChBJGnC9akJryVcupxV7ea": 1,
+        "required quote account missing from coherent snapshot (missing_after_recovery): feWkUL4c1aDhhmVUycoc9E2wtJKusHh9HacFR6mNMLr": 1,
+        "required quote account missing from coherent snapshot (negative_cache_quarantined:missing_after_recovery): 3FKWmuoxU19aooVCyYtDeRU1ZAjy1UhDumAi9q4xbPHm": 1,
+        "required quote account missing from coherent snapshot (negative_cache_quarantined:missing_after_recovery): 4vhQnuqkzA3uk4bdUm2nr2Ea9BfWT4RaS8XrPyneG4aY": 1,
+        "required quote account missing from coherent snapshot (negative_cache_quarantined:missing_after_recovery): 8xfNbVuCnPLYMgE4cp1eFwNXG7T19rqyt1z9U248Hnxh": 1,
+        "required quote account missing from coherent snapshot (negative_cache_quarantined:missing_after_recovery): B1Whu6WTXfs6bBUPZPpZwtz7s43zTFdRERGUBxPwUFt6": 1,
+        "required quote account missing from coherent snapshot (negative_cache_quarantined:missing_after_recovery): BtLiA934NW4cpG41ETzr1T2SVhKA6W1sun4hL39SiiwZ": 1,
+        "required quote account missing from coherent snapshot (negative_cache_quarantined:missing_after_recovery): DyubkhvCVbyB9UAcqAKAMNpEW5d3VovsDnXxwnh8p6oG": 1,
+        "required quote account missing from coherent snapshot (negative_cache_quarantined:missing_after_recovery): EMnnhGJ6Uhr4vR1XDokg7WdYmNi2itSKbhHXpXYPkNdm": 1,
+        "required quote account missing from coherent snapshot (negative_cache_quarantined:missing_after_recovery): y7na7a1hrTXEcm1Bi4RUwt8L4vmJUpGDBcdcdz2asEK": 1,
+        "required quote account missing from coherent snapshot (recovery_ws_superseded): 9VFC5F1EdwLEUVJvxuytbS7ejAwGHU9soUDWsaePpUxU": 1,
+        "required quote account missing from coherent snapshot (recovery_ws_superseded): Ah6r5TjGpYs1cLxqLqX72LunbDTHrPefzitgxF4DWSc": 1,
+        "required quote account missing from coherent snapshot (recovery_ws_superseded): DyXTgKToqcmpXaC9r8ZN5nCxcpsBqZiqe5yG57WwsKPi": 1,
+        "risk rejection: pool inactive or incompatible: pool FcXwEoNGD4wLReAWCDD79iFrvi3suX7XT7qsmDpQ8SKb: no bin array with liquidity within take range 48": 1
+      },
+      "scheduler_summary": {
+        "capacity": 256,
+        "pending": 6,
+        "in_flight": 0,
+        "dispatched_total": 249,
+        "coalesced_total": 1568,
+        "expired_total": 0,
+        "evicted_expired_total": null,
+        "obsolete_total": 726,
+        "full_total": 0,
+        "penalized_routes_count": null,
+        "wait_p50_us": 6038468,
+        "wait_p95_us": 45329070,
+        "wait_p99_us": 69967942,
+        "wait_by_hop_us": null,
+        "execution_p50_us": 789546,
+        "execution_p95_us": 4805650
+      },
+      "ws_summary": {
+        "subscribed": 799,
+        "budget": 800,
+        "skipped_by_limit": 9918,
+        "confirmed_acked": 679,
+        "healthy_first_notification": 120,
+        "account_notifications": 3320,
+        "clock_notifications": 1464,
+        "pool_notifications": 855,
+        "vault_notifications": 504,
+        "bin_array_notifications": 25,
+        "tick_array_notifications": 123,
+        "registry": {
+          "feed_state_counts": {
+            "confirmed": 679,
+            "healthy": 120
+          },
+          "total_registered": 799,
+          "wire_subscription_id_note": "solana_client::nonblocking::pubsub_client hides raw JSON-RPC wire subscription ids; local monotonic session_binding_id tracks each ACKed subscription per session epoch",
+          "with_session_binding_id": 799,
+          "with_wire_subscription_id": 0
+        }
+      },
+      "recovery_summary": {
+        "by_class": {
+          "missing_unknown_account": 64
+        },
+        "by_reason": {
+          "missing_after_recovery": 43,
+          "recovery_ws_superseded": 17
+        },
+        "max_concurrent_recovery_fetches": 2,
+        "missing_accounts_detected": 64,
+        "recovery_account_store_updated": 0,
+        "recovery_candidate_rescued": 0,
+        "recovery_completed": 0,
+        "recovery_failed": 60,
+        "recovery_invalid_layout": 0,
+        "recovery_invalid_owner": 0,
+        "recovery_latency_p50_us": 162246,
+        "recovery_latency_p95_us": 2418436,
+        "recovery_latency_sample_count": 60,
+        "recovery_provider_rate_limited": 0,
+        "recovery_provider_timeout": 0,
+        "recovery_queue_deduplicated": 2,
+        "recovery_queue_enqueued": 60,
+        "recovery_queue_full": 2,
+        "recovery_retry_count": 1,
+        "recovery_slot_incompatible": 0,
+        "recovery_snapshot_certified": 0,
+        "recovery_snapshot_recaptured": 0,
+        "recovery_started": 60,
+        "recovery_ws_superseded": 17
+      },
+      "negative_cache_summary": {
+        "by_class": {
+          "missing_unknown_account": 43
+        },
+        "by_reason": {
+          "missing_after_recovery": 43
+        },
+        "hit_rate_bps": 3535,
+        "max_entries": 10000,
+        "missing_account_recovery_attempts_saved": 35,
+        "negative_cache_capacity_evictions": 0,
+        "negative_cache_deferred_routes": 35,
+        "negative_cache_expired": 23,
+        "negative_cache_false_invalidation_prevented": 0,
+        "negative_cache_hits": 35,
+        "negative_cache_inserted": 43,
+        "negative_cache_invalidated_by_rpc": 0,
+        "negative_cache_invalidated_by_ws": 0,
+        "negative_cache_misses": 64,
+        "negative_cache_recovery_suppressed": 35,
+        "size": 20,
+        "ttl_ms": 30000
+      },
+      "snapshot_coherence": {
+        "exact_quote_span_guard": {
+          "funnel": {
+            "candidates_exact_quote_completed": 144,
+            "candidates_exact_quote_started": 144,
+            "candidates_gross_positive": 0,
+            "candidates_net_positive": 0,
+            "candidates_snapshot_captured": 144,
+            "candidates_snapshot_certified": 144
+          },
+          "quote": {
+            "best_gross_profit_lamports": "-145",
+            "best_net_profit_lamports": null,
+            "exact_quote_failure": 93,
+            "exact_quote_latency_us": {
+              "count": 144,
+              "max": 1742556,
+              "p50": 42362,
+              "p90": 229488,
+              "p95": 355769,
+              "p99": 509676
+            },
+            "exact_quote_success": 51,
+            "three_hop_quote_count": 4,
+            "two_hop_quote_count": 140
+          },
+          "rejections": {
+            "account_integrity_invalid": 0,
+            "account_integrity_unknown": 0,
+            "account_missing": 0,
+            "candidate_queue_expired": 0,
+            "provider_conflict": 0,
+            "quote_deadline_exceeded": 0,
+            "slot_incoherent": 0,
+            "snapshot_capture_race": 0,
+            "snapshot_certification_failed": 0,
+            "snapshot_too_old": 0,
+            "subscription_unhealthy": 0
+          },
+          "snapshot": {
+            "snapshot_account_count": {
+              "count": 144,
+              "max": 189,
+              "p50": 22,
+              "p90": 59,
+              "p95": 70,
+              "p99": 151
+            },
+            "snapshot_age_at_capture_ms": {
+              "count": 144,
+              "max": 0,
+              "p50": 0,
+              "p90": 0,
+              "p95": 0,
+              "p99": 0
+            },
+            "snapshot_age_at_quote_end_ms": {
+              "count": 144,
+              "max": 1742,
+              "p50": 42,
+              "p90": 229,
+              "p95": 355,
+              "p99": 509
+            },
+            "snapshot_age_at_quote_start_ms": {
+              "count": 144,
+              "max": 0,
+              "p50": 0,
+              "p90": 0,
+              "p95": 0,
+              "p99": 0
+            },
+            "snapshot_capture_latency_us": {
+              "count": 144,
+              "max": 4402,
+              "p50": 200,
+              "p90": 726,
+              "p95": 1347,
+              "p99": 3794
+            },
+            "snapshot_certification_latency_us": {
+              "count": 144,
+              "max": 78,
+              "p50": 7,
+              "p90": 11,
+              "p95": 20,
+              "p99": 32
+            },
+            "snapshot_memory_bytes": {
+              "count": 144,
+              "max": 1753681,
+              "p50": 88666,
+              "p90": 457346,
+              "p95": 571330,
+              "p99": 1413730
+            },
+            "snapshot_memory_bytes_total": 25837002,
+            "snapshot_missing_accounts_total": 0,
+            "snapshot_revision_advanced_after_capture": 123,
+            "snapshot_slot_skew": {
+              "count": 144,
+              "max": 0,
+              "p50": 0,
+              "p90": 0,
+              "p95": 0,
+              "p99": 0
+            }
+          }
+        },
+        "route_checks_atomic": 51,
+        "route_checks_atomic_exact_quote": 20,
+        "route_checks_atomic_unchecked": 24
+      }
+    },
+    "runC-targeted": {
+      "discovered_pools": 10664,
+      "discovered_pools_by_dex": {
+        "DAMM-V2": 3000,
+        "Meteora-DLMM": 5006,
+        "Raydium-AMMv4": 2,
+        "Raydium-CLMM": 2000,
+        "Raydium-CPMM": 656
+      },
+      "dormant_hygiene_dropped_pools": 1406,
+      "monitored_pools": 9258,
+      "mint_pairs_with_multiple_pools": 680,
+      "route_candidate_limit_reached": true,
+      "spot_screen": {
+        "elapsed_us": 985107,
+        "hydrated_pools": 269,
+        "pass": 150,
+        "reject_negative_spread": 114,
+        "routes_total": 265,
+        "unique_pools_considered": 270,
+        "unknown": 1
+      },
+      "candidate_routes_scheduled": 151,
+      "route_funnel_by_hop_count": {
+        "2_hop": {
+          "discovered": 145
+        },
+        "3_hop": {
+          "discovered": 6
+        }
+      },
+      "events_by_kind": {
+        "exact_quote_rejected": 104,
+        "opportunity_expired": 41,
+        "exact_quote_completed": 35
+      },
+      "unique_routes": {
+        "all_seen_in_events": 71,
+        "enqueued": 0,
+        "dispatched": 0,
+        "never_dispatched": 0,
+        "dispatched_no_terminal": 0,
+        "exact_quote_completed": 17,
+        "exact_quote_rejected": 49,
+        "opportunity_expired": 16
+      },
+      "opportunity_id_overlap": {
+        "enq_total": 0,
+        "disp_total": 0,
+        "eq_total": 35,
+        "eq_rej_total": 104,
+        "exp_total": 41,
+        "disp_and_enq": 0,
+        "eq_and_disp": 0,
+        "eq_rej_and_disp": 0,
+        "exp_and_enq": 0
+      },
+      "harvest_accounting": {
+        "accepted": 139,
+        "accounting_invariant_holds": true,
+        "cancelled": 0,
+        "duplicate_completion_detected": 0,
+        "exact_quote_completed": 35,
+        "fee_incomplete": 35,
+        "fee_incomplete_reasons": {
+          "priority_fee_cache_expired": 12,
+          "priority_fee_cache_miss": 23
+        },
+        "gross_positive": 0,
+        "gross_unprofitable": 35,
+        "harvested": 180,
+        "invalid_transition_detected": 0,
+        "net_positive": 0,
+        "net_unprofitable": 0,
+        "queue_expired": 0,
+        "snapshot_rejected": 104,
+        "stale_discard_reasons": {
+          "snapshot_coherence_violation": 1,
+          "snapshot_missing_account": 37,
+          "stale_or_incoherent_state": 2,
+          "unclassified": 1
+        },
+        "stale_discarded": 41,
+        "terminal_reasons": {
+          "fee_incomplete": 35,
+          "insufficient_liquidity": 12,
+          "marginal_spread": 31,
+          "no_initialized_tick_in_range": 5,
+          "price_impact_limit_exceeded": 28,
+          "snapshot_missing_account": 27,
+          "stale_discarded": 41,
+          "unclassified": 1
+        },
+        "worker_completed": 180,
+        "worker_started": 180
+      },
+      "eq_completed_total": 35,
+      "eq_fee_complete": 0,
+      "eq_fee_incomplete": 35,
+      "eq_gross_positive": 0,
+      "eq_net_positive": 0,
+      "eq_loan_raw_eq_1_000_000": 26,
+      "eq_missing_exact_output_raw": 35,
+      "eq_rejection_reasons": {
+        "marginal_spread": 31,
+        "insufficient_liquidity": 12,
+        "price_impact_limit_exceeded": 28,
+        "no_initialized_tick_in_range": 5,
+        "snapshot_missing_account": 27,
+        "unclassified": 1
+      },
+      "expired_reasons": {
+        "snapshot_missing_account": 37,
+        "snapshot_coherence_violation": 1,
+        "stale_or_incoherent_state": 2,
+        "unclassified": 1
+      },
+      "fee_incomplete_reasons": {
+        "priority_fee_cache_miss": 23,
+        "priority_fee_cache_expired": 12
+      },
+      "final_unique_route_status_counts": {
+        "awaiting_exact_quote": 99,
+        "no_positive_size_after_modeled_costs": 10,
+        "quote_rejected": 42
+      },
+      "final_unique_route_rejection_reason_counts": {
+        "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 10,
+        "optimizer: no feasible loan amount in [1000000, 3000000000]: evaluated 0, infeasible 0; marginal spread rejects the route before sizing; bounded exact multi-hop sizing failed closed; priority_": 12,
+        "optimizer: no feasible multi-hop loan amount in [1000000, 3000000000]: evaluated 0, infeasible 1, impact_rejected 0, impact_unknown 0; first failure: amount 1000000: protocol: dlmm quote_exact": 1,
+        "optimizer: no feasible multi-hop loan amount in [1000000, 3000000000]: evaluated 0, infeasible 36, impact_rejected 0, impact_unknown 0; first failure: amount 1000000: protocol: clmm: no initia": 1,
+        "optimizer: no feasible multi-hop loan amount in [1000000, 3000000000]: evaluated 33, infeasible 36, impact_rejected 33, impact_unknown 0; first failure: amount 1000000: price impact limit exce": 2,
+        "optimizer: no feasible multi-hop loan amount in [1000000, 3000000000]: evaluated 35, infeasible 36, impact_rejected 35, impact_unknown 0; first failure: amount 1000000: price impact limit exce": 1,
+        "optimizer: no feasible multi-hop loan amount in [1000000, 3000000000]: evaluated 36, infeasible 36, impact_rejected 36, impact_unknown 0; first failure: amount 1000000: price impact limit exce": 9,
+        "required quote account missing from coherent snapshot (missing_after_recovery): 3fywwvzc66Vx7vtQubxoW3RXQAZkMHuSZcoAc7wcFDM9": 1,
+        "required quote account missing from coherent snapshot (missing_after_recovery): 4vhQnuqkzA3uk4bdUm2nr2Ea9BfWT4RaS8XrPyneG4aY": 1,
+        "required quote account missing from coherent snapshot (missing_after_recovery): 8V6XJoYMQbgKwDmL2DUBWRNGfZUUCNxtj6gFzfjqe61V": 1,
+        "required quote account missing from coherent snapshot (missing_after_recovery): 8xfNbVuCnPLYMgE4cp1eFwNXG7T19rqyt1z9U248Hnxh": 1,
+        "required quote account missing from coherent snapshot (missing_after_recovery): 9bRLELbXdvtRBgtX7kifnPtaSyL6miqVENgtBNtPgc1j": 1,
+        "required quote account missing from coherent snapshot (missing_after_recovery): A4frEYKPic7urS6Kb4RN2N4v3PzZLos5CTJqFMY1F82d": 1,
+        "required quote account missing from coherent snapshot (missing_after_recovery): C8C7xMvzrPhWmmQ3pYZEJ2MoKQPbhMyfgqnBykCnZvW4": 1,
+        "required quote account missing from coherent snapshot (missing_after_recovery): G85e7yDsssx6nfN9XjM7UmoUaSWL9T6z8ktRbi3YZB9b": 1,
+        "required quote account missing from coherent snapshot (missing_after_recovery): H5Wx6WtWxyPRhv1JB4ULQtChBJGnC9akJryVcupxV7ea": 1,
+        "required quote account missing from coherent snapshot (missing_after_recovery): feWkUL4c1aDhhmVUycoc9E2wtJKusHh9HacFR6mNMLr": 1,
+        "required quote account missing from coherent snapshot (missing_after_recovery): y7na7a1hrTXEcm1Bi4RUwt8L4vmJUpGDBcdcdz2asEK": 1,
+        "required quote account missing from coherent snapshot (negative_cache_quarantined:missing_after_recovery): 3FKWmuoxU19aooVCyYtDeRU1ZAjy1UhDumAi9q4xbPHm": 1,
+        "required quote account missing from coherent snapshot (negative_cache_quarantined:missing_after_recovery): 3XopyDWYimrQZZzguZeunLG9upXS8m3hP8q6FZtKNLJC": 1,
+        "required quote account missing from coherent snapshot (negative_cache_quarantined:missing_after_recovery): 4vhQnuqkzA3uk4bdUm2nr2Ea9BfWT4RaS8XrPyneG4aY": 1,
+        "required quote account missing from coherent snapshot (negative_cache_quarantined:missing_after_recovery): 7aawAmGBxkY3ntfYDGQxQWq5wKcqbQL5C9pVAKqZuCZe": 1,
+        "required quote account missing from coherent snapshot (recovery_ws_superseded): Ah6r5TjGpYs1cLxqLqX72LunbDTHrPefzitgxF4DWSc": 1
+      },
+      "scheduler_summary": {
+        "capacity": 256,
+        "pending": 0,
+        "in_flight": 0,
+        "dispatched_total": 180,
+        "coalesced_total": 604,
+        "expired_total": 0,
+        "evicted_expired_total": null,
+        "obsolete_total": 291,
+        "full_total": 0,
+        "penalized_routes_count": null,
+        "wait_p50_us": 3552149,
+        "wait_p95_us": 25129647,
+        "wait_p99_us": 34365667,
+        "wait_by_hop_us": null,
+        "execution_p50_us": 934153,
+        "execution_p95_us": 4178334
+      },
+      "ws_summary": {
+        "subscribed": 799,
+        "budget": 800,
+        "skipped_by_limit": 9541,
+        "confirmed_acked": 631,
+        "healthy_first_notification": 168,
+        "account_notifications": 3496,
+        "clock_notifications": 1388,
+        "pool_notifications": 1028,
+        "vault_notifications": 547,
+        "bin_array_notifications": 44,
+        "tick_array_notifications": 99,
+        "registry": {
+          "feed_state_counts": {
+            "confirmed": 631,
+            "healthy": 168
+          },
+          "total_registered": 799,
+          "wire_subscription_id_note": "solana_client::nonblocking::pubsub_client hides raw JSON-RPC wire subscription ids; local monotonic session_binding_id tracks each ACKed subscription per session epoch",
+          "with_session_binding_id": 799,
+          "with_wire_subscription_id": 0
+        }
+      },
+      "recovery_summary": {
+        "by_class": {
+          "missing_unknown_account": 42
+        },
+        "by_reason": {
+          "missing_after_recovery": 33,
+          "recovery_ws_superseded": 6
+        },
+        "max_concurrent_recovery_fetches": 2,
+        "missing_accounts_detected": 42,
+        "recovery_account_store_updated": 0,
+        "recovery_candidate_rescued": 0,
+        "recovery_completed": 0,
+        "recovery_failed": 39,
+        "recovery_invalid_layout": 0,
+        "recovery_invalid_owner": 0,
+        "recovery_latency_p50_us": 165689,
+        "recovery_latency_p95_us": 1518437,
+        "recovery_latency_sample_count": 39,
+        "recovery_provider_rate_limited": 0,
+        "recovery_provider_timeout": 0,
+        "recovery_queue_deduplicated": 1,
+        "recovery_queue_enqueued": 39,
+        "recovery_queue_full": 2,
+        "recovery_retry_count": 0,
+        "recovery_slot_incompatible": 0,
+        "recovery_snapshot_certified": 0,
+        "recovery_snapshot_recaptured": 0,
+        "recovery_started": 39,
+        "recovery_ws_superseded": 6
+      },
+      "negative_cache_summary": {
+        "by_class": {
+          "missing_unknown_account": 33
+        },
+        "by_reason": {
+          "missing_after_recovery": 33
+        },
+        "hit_rate_bps": 3437,
+        "max_entries": 10000,
+        "missing_account_recovery_attempts_saved": 22,
+        "negative_cache_capacity_evictions": 0,
+        "negative_cache_deferred_routes": 22,
+        "negative_cache_expired": 16,
+        "negative_cache_false_invalidation_prevented": 0,
+        "negative_cache_hits": 22,
+        "negative_cache_inserted": 33,
+        "negative_cache_invalidated_by_rpc": 0,
+        "negative_cache_invalidated_by_ws": 0,
+        "negative_cache_misses": 42,
+        "negative_cache_recovery_suppressed": 22,
+        "size": 17,
+        "ttl_ms": 30000
+      },
+      "snapshot_coherence": {
+        "exact_quote_span_guard": {
+          "funnel": {
+            "candidates_exact_quote_completed": 112,
+            "candidates_exact_quote_started": 112,
+            "candidates_gross_positive": 0,
+            "candidates_net_positive": 0,
+            "candidates_snapshot_captured": 113,
+            "candidates_snapshot_certified": 112
+          },
+          "quote": {
+            "best_gross_profit_lamports": "-264",
+            "best_net_profit_lamports": null,
+            "exact_quote_failure": 77,
+            "exact_quote_latency_us": {
+              "count": 112,
+              "max": 799325,
+              "p50": 58884,
+              "p90": 371197,
+              "p95": 442133,
+              "p99": 649068
+            },
+            "exact_quote_success": 35,
+            "three_hop_quote_count": 1,
+            "two_hop_quote_count": 111
+          },
+          "rejections": {
+            "account_integrity_invalid": 0,
+            "account_integrity_unknown": 0,
+            "account_missing": 0,
+            "candidate_queue_expired": 0,
+            "provider_conflict": 1,
+            "quote_deadline_exceeded": 0,
+            "slot_incoherent": 0,
+            "snapshot_capture_race": 0,
+            "snapshot_certification_failed": 0,
+            "snapshot_too_old": 0,
+            "subscription_unhealthy": 0
+          },
+          "snapshot": {
+            "snapshot_account_count": {
+              "count": 113,
+              "max": 159,
+              "p50": 22,
+              "p90": 36,
+              "p95": 65,
+              "p99": 70
+            },
+            "snapshot_age_at_capture_ms": {
+              "count": 113,
+              "max": 0,
+              "p50": 0,
+              "p90": 0,
+              "p95": 0,
+              "p99": 0
+            },
+            "snapshot_age_at_quote_end_ms": {
+              "count": 112,
+              "max": 799,
+              "p50": 58,
+              "p90": 371,
+              "p95": 442,
+              "p99": 649
+            },
+            "snapshot_age_at_quote_start_ms": {
+              "count": 112,
+              "max": 0,
+              "p50": 0,
+              "p90": 0,
+              "p95": 0,
+              "p99": 0
+            },
+            "snapshot_capture_latency_us": {
+              "count": 113,
+              "max": 3946,
+              "p50": 151,
+              "p90": 497,
+              "p95": 742,
+              "p99": 1272
+            },
+            "snapshot_certification_latency_us": {
+              "count": 112,
+              "max": 37,
+              "p50": 5,
+              "p90": 11,
+              "p95": 14,
+              "p99": 28
+            },
+            "snapshot_memory_bytes": {
+              "count": 113,
+              "max": 1499490,
+              "p50": 72442,
+              "p90": 232810,
+              "p95": 498010,
+              "p99": 571330
+            },
+            "snapshot_memory_bytes_total": 15216281,
+            "snapshot_missing_accounts_total": 0,
+            "snapshot_revision_advanced_after_capture": 92,
+            "snapshot_slot_skew": {
+              "count": 113,
+              "max": 0,
+              "p50": 0,
+              "p90": 0,
+              "p95": 0,
+              "p99": 0
+            }
+          }
+        },
+        "route_checks_atomic": 36,
+        "route_checks_atomic_exact_quote": 10,
+        "route_checks_atomic_unchecked": 16
+      }
+    }
+  },
+  "phase19": {
+    "runA-curated": {
+      "discovered_pools": 10664,
+      "discovered_pools_by_dex": {
+        "DAMM-V2": 3000,
+        "Meteora-DLMM": 5006,
+        "Raydium-AMMv4": 2,
+        "Raydium-CLMM": 2000,
+        "Raydium-CPMM": 656
+      },
+      "dormant_hygiene_dropped_pools": 1406,
+      "monitored_pools": 140,
+      "mint_pairs_with_multiple_pools": 8,
+      "route_candidate_limit_reached": true,
+      "spot_screen": {
+        "elapsed_us": 213260,
+        "hydrated_pools": 38,
+        "pass": 44,
+        "reject_negative_spread": 44,
+        "routes_total": 88,
+        "unique_pools_considered": 38,
+        "unknown": 0
+      },
+      "candidate_routes_scheduled": 44,
+      "route_funnel_by_hop_count": {
+        "2_hop": {
+          "discovered": 42
+        },
+        "3_hop": {
+          "discovered": 2
+        }
+      },
+      "events_by_kind": {
+        "candidate_enqueued": 598,
+        "candidate_dispatched": 32,
+        "opportunity_expired": 5,
+        "exact_quote_rejected": 12,
+        "exact_quote_completed": 7
+      },
+      "unique_routes": {
+        "all_seen_in_events": 43,
+        "enqueued": 43,
+        "dispatched": 21,
+        "never_dispatched": 22,
+        "dispatched_no_terminal": 4,
+        "exact_quote_completed": 6,
+        "exact_quote_rejected": 8,
+        "opportunity_expired": 3
+      },
+      "opportunity_id_overlap": {
+        "enq_total": 581,
+        "disp_total": 32,
+        "eq_total": 7,
+        "eq_rej_total": 12,
+        "exp_total": 5,
+        "disp_and_enq": 32,
+        "eq_and_disp": 0,
+        "eq_rej_and_disp": 12,
+        "exp_and_enq": 5
+      },
+      "harvest_accounting": {
+        "accepted": 19,
+        "accounting_invariant_holds": true,
+        "cancelled": 0,
+        "duplicate_completion_detected": 0,
+        "exact_quote_completed": 7,
+        "fee_incomplete": 6,
+        "fee_incomplete_reasons": {
+          "priority_fee_cache_miss": 6
+        },
+        "gross_positive": 0,
+        "gross_unprofitable": 7,
+        "harvested": 24,
+        "invalid_transition_detected": 0,
+        "net_positive": 0,
+        "net_unprofitable": 1,
+        "queue_expired": 0,
+        "snapshot_rejected": 12,
+        "stale_discard_reasons": {
+          "snapshot_missing_account": 3,
+          "unclassified": 2
+        },
+        "stale_discarded": 5,
+        "terminal_reasons": {
+          "fee_incomplete": 6,
+          "insufficient_liquidity": 3,
+          "marginal_spread": 1,
+          "net_unprofitable": 1,
+          "price_impact_limit_exceeded": 8,
+          "stale_discarded": 5
+        },
+        "worker_completed": 32,
+        "worker_started": 32
+      },
+      "eq_completed_total": 7,
+      "eq_fee_complete": 1,
+      "eq_fee_incomplete": 6,
+      "eq_gross_positive": 0,
+      "eq_net_positive": 0,
+      "eq_loan_raw_eq_1_000_000": 5,
+      "eq_missing_exact_output_raw": 7,
+      "eq_rejection_reasons": {
+        "insufficient_liquidity": 3,
+        "marginal_spread": 1,
+        "price_impact_limit_exceeded": 8
+      },
+      "expired_reasons": {
+        "unclassified": 2,
+        "snapshot_missing_account": 3
+      },
+      "fee_incomplete_reasons": {
+        "priority_fee_cache_miss": 6
+      },
+      "final_unique_route_status_counts": {
+        "awaiting_exact_quote": 43,
+        "no_positive_size_after_modeled_costs": 1
+      },
+      "final_unique_route_rejection_reason_counts": {
+        "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 1
+      },
+      "scheduler_summary": {
+        "capacity": 256,
+        "pending": 20,
+        "in_flight": 8,
+        "dispatched_total": 32,
+        "coalesced_total": 511,
+        "expired_total": 0,
+        "evicted_expired_total": 0,
+        "obsolete_total": 35,
+        "full_total": 0,
+        "penalized_routes_count": 2,
+        "wait_p50_us": 50,
+        "wait_p95_us": 10281322,
+        "wait_p99_us": 15026378,
+        "wait_by_hop_us": {
+          "2_hop": {
+            "p50": 84,
+            "p95": 15026378,
+            "p99": 15072117
+          },
+          "3_hop": {
+            "p50": 9,
+            "p95": 9,
+            "p99": 9
+          }
+        },
+        "execution_p50_us": 6231656,
+        "execution_p95_us": 16074282
+      },
+      "ws_summary": {
+        "subscribed": 619,
+        "budget": 800,
+        "skipped_by_limit": 114,
+        "confirmed_acked": 528,
+        "healthy_first_notification": 47,
+        "account_notifications": 1963,
+        "clock_notifications": 1134,
+        "pool_notifications": 298,
+        "vault_notifications": 280,
+        "bin_array_notifications": 15,
+        "tick_array_notifications": 56,
+        "registry": {
+          "feed_state_counts": {
+            "confirmed": 533,
+            "healthy": 47,
+            "pending": 39
+          },
+          "total_registered": 619,
+          "wire_subscription_id_note": "solana_client::nonblocking::pubsub_client hides raw JSON-RPC wire subscription ids; local monotonic session_binding_id tracks each ACKed subscription per session epoch",
+          "with_session_binding_id": 580,
+          "with_wire_subscription_id": 0
+        }
+      },
+      "recovery_summary": {
+        "by_class": {
+          "missing_unknown_account": 3
+        },
+        "by_reason": {
+          "missing_after_recovery": 3
+        },
+        "max_concurrent_recovery_fetches": 2,
+        "missing_accounts_detected": 3,
+        "recovery_account_store_updated": 0,
+        "recovery_candidate_rescued": 0,
+        "recovery_completed": 0,
+        "recovery_failed": 3,
+        "recovery_invalid_layout": 0,
+        "recovery_invalid_owner": 0,
+        "recovery_latency_p50_us": 821561,
+        "recovery_latency_p95_us": 821561,
+        "recovery_latency_sample_count": 3,
+        "recovery_provider_rate_limited": 0,
+        "recovery_provider_timeout": 0,
+        "recovery_queue_deduplicated": 0,
+        "recovery_queue_enqueued": 3,
+        "recovery_queue_full": 0,
+        "recovery_retry_count": 0,
+        "recovery_slot_incompatible": 0,
+        "recovery_snapshot_certified": 0,
+        "recovery_snapshot_recaptured": 0,
+        "recovery_started": 3,
+        "recovery_ws_superseded": 0
+      },
+      "negative_cache_summary": {
+        "by_class": {
+          "missing_unknown_account": 3
+        },
+        "by_reason": {
+          "missing_after_recovery": 3
+        },
+        "hit_rate_bps": 0,
+        "max_entries": 10000,
+        "missing_account_recovery_attempts_saved": 0,
+        "negative_cache_capacity_evictions": 0,
+        "negative_cache_deferred_routes": 0,
+        "negative_cache_expired": 2,
+        "negative_cache_false_invalidation_prevented": 0,
+        "negative_cache_hits": 0,
+        "negative_cache_inserted": 3,
+        "negative_cache_invalidated_by_rpc": 0,
+        "negative_cache_invalidated_by_ws": 0,
+        "negative_cache_misses": 3,
+        "negative_cache_recovery_suppressed": 0,
+        "size": 1,
+        "ttl_ms": 30000
+      },
+      "snapshot_coherence": {
+        "exact_quote_span_guard": {
+          "funnel": {
+            "candidates_exact_quote_completed": 26,
+            "candidates_exact_quote_started": 26,
+            "candidates_gross_positive": 0,
+            "candidates_net_positive": 0,
+            "candidates_snapshot_captured": 26,
+            "candidates_snapshot_certified": 26
+          },
+          "quote": {
+            "best_gross_profit_lamports": "-164",
+            "best_net_profit_lamports": "-714458",
+            "exact_quote_failure": 17,
+            "exact_quote_latency_us": {
+              "count": 26,
+              "max": 619227,
+              "p50": 213715,
+              "p90": 470770,
+              "p95": 501310,
+              "p99": 617206
+            },
+            "exact_quote_success": 9,
+            "three_hop_quote_count": 2,
+            "two_hop_quote_count": 24
+          },
+          "rejections": {
+            "account_integrity_invalid": 0,
+            "account_integrity_unknown": 0,
+            "account_missing": 0,
+            "candidate_queue_expired": 0,
+            "provider_conflict": 0,
+            "quote_deadline_exceeded": 0,
+            "slot_incoherent": 0,
+            "snapshot_capture_race": 0,
+            "snapshot_certification_failed": 0,
+            "snapshot_too_old": 0,
+            "subscription_unhealthy": 0
+          },
+          "snapshot": {
+            "snapshot_account_count": {
+              "count": 26,
+              "max": 173,
+              "p50": 31,
+              "p90": 126,
+              "p95": 150,
+              "p99": 159
+            },
+            "snapshot_age_at_capture_ms": {
+              "count": 26,
+              "max": 0,
+              "p50": 0,
+              "p90": 0,
+              "p95": 0,
+              "p99": 0
+            },
+            "snapshot_age_at_quote_end_ms": {
+              "count": 26,
+              "max": 619,
+              "p50": 213,
+              "p90": 470,
+              "p95": 501,
+              "p99": 617
+            },
+            "snapshot_age_at_quote_start_ms": {
+              "count": 26,
+              "max": 0,
+              "p50": 0,
+              "p90": 0,
+              "p95": 0,
+              "p99": 0
+            },
+            "snapshot_capture_latency_us": {
+              "count": 26,
+              "max": 4646,
+              "p50": 312,
+              "p90": 2073,
+              "p95": 2816,
+              "p99": 2944
+            },
+            "snapshot_certification_latency_us": {
+              "count": 26,
+              "max": 48,
+              "p50": 8,
+              "p90": 31,
+              "p95": 40,
+              "p99": 46
+            },
+            "snapshot_memory_bytes": {
+              "count": 26,
+              "max": 1635074,
+              "p50": 165938,
+              "p90": 1154146,
+              "p95": 1403434,
+              "p99": 1499490
+            },
+            "snapshot_memory_bytes_total": 11792476,
+            "snapshot_missing_accounts_total": 0,
+            "snapshot_revision_advanced_after_capture": 35,
+            "snapshot_slot_skew": {
+              "count": 26,
+              "max": 0,
+              "p50": 0,
+              "p90": 0,
+              "p95": 0,
+              "p99": 0
+            }
+          }
+        },
+        "route_checks_atomic": 1,
+        "route_checks_atomic_exact_quote": 1,
+        "route_checks_atomic_unchecked": 0
+      }
+    },
+    "runB-targeted": {
+      "discovered_pools": 10664,
+      "discovered_pools_by_dex": {
+        "DAMM-V2": 3000,
+        "Meteora-DLMM": 5006,
+        "Raydium-AMMv4": 2,
+        "Raydium-CLMM": 2000,
+        "Raydium-CPMM": 656
+      },
+      "dormant_hygiene_dropped_pools": 1406,
+      "monitored_pools": 9258,
+      "mint_pairs_with_multiple_pools": 680,
+      "route_candidate_limit_reached": true,
+      "spot_screen": {
+        "elapsed_us": 849447,
+        "hydrated_pools": 269,
+        "pass": 142,
+        "reject_negative_spread": 122,
+        "routes_total": 265,
+        "unique_pools_considered": 270,
+        "unknown": 1
+      },
+      "candidate_routes_scheduled": 143,
+      "route_funnel_by_hop_count": {
+        "2_hop": {
+          "discovered": 136
+        },
+        "3_hop": {
+          "discovered": 7
+        }
+      },
+      "events_by_kind": {
+        "candidate_enqueued": 1184,
+        "candidate_dispatched": 111,
+        "exact_quote_rejected": 53,
+        "opportunity_expired": 39,
+        "exact_quote_completed": 19
+      },
+      "unique_routes": {
+        "all_seen_in_events": 122,
+        "enqueued": 122,
+        "dispatched": 47,
+        "never_dispatched": 75,
+        "dispatched_no_terminal": 0,
+        "exact_quote_completed": 9,
+        "exact_quote_rejected": 29,
+        "opportunity_expired": 20
+      },
+      "opportunity_id_overlap": {
+        "enq_total": 1163,
+        "disp_total": 111,
+        "eq_total": 19,
+        "eq_rej_total": 53,
+        "exp_total": 39,
+        "disp_and_enq": 111,
+        "eq_and_disp": 0,
+        "eq_rej_and_disp": 53,
+        "exp_and_enq": 39
+      },
+      "harvest_accounting": {
+        "accepted": 72,
+        "accounting_invariant_holds": true,
+        "cancelled": 0,
+        "duplicate_completion_detected": 0,
+        "exact_quote_completed": 19,
+        "fee_incomplete": 12,
+        "fee_incomplete_reasons": {
+          "priority_fee_cache_expired": 3,
+          "priority_fee_cache_miss": 9
+        },
+        "gross_positive": 0,
+        "gross_unprofitable": 19,
+        "harvested": 111,
+        "invalid_transition_detected": 0,
+        "net_positive": 0,
+        "net_unprofitable": 7,
+        "queue_expired": 0,
+        "snapshot_rejected": 53,
+        "stale_discard_reasons": {
+          "insufficient_bin_array_coverage": 1,
+          "snapshot_missing_account": 26,
+          "stale_or_incoherent_state": 8,
+          "unclassified": 4
+        },
+        "stale_discarded": 39,
+        "terminal_reasons": {
+          "fee_incomplete": 12,
+          "insufficient_liquidity": 7,
+          "marginal_spread": 18,
+          "net_unprofitable": 7,
+          "no_initialized_tick_in_range": 1,
+          "price_impact_limit_exceeded": 10,
+          "snapshot_missing_account": 13,
+          "stale_discarded": 39,
+          "stale_or_incoherent_state": 1,
+          "unclassified": 3
+        },
+        "worker_completed": 111,
+        "worker_started": 111
+      },
+      "eq_completed_total": 19,
+      "eq_fee_complete": 7,
+      "eq_fee_incomplete": 12,
+      "eq_gross_positive": 0,
+      "eq_net_positive": 0,
+      "eq_loan_raw_eq_1_000_000": 18,
+      "eq_missing_exact_output_raw": 19,
+      "eq_rejection_reasons": {
+        "marginal_spread": 18,
+        "insufficient_liquidity": 7,
+        "snapshot_missing_account": 13,
+        "no_initialized_tick_in_range": 1,
+        "price_impact_limit_exceeded": 10,
+        "unclassified": 3,
+        "stale_or_incoherent_state": 1
+      },
+      "expired_reasons": {
+        "snapshot_missing_account": 26,
+        "unclassified": 4,
+        "insufficient_bin_array_coverage": 1,
+        "stale_or_incoherent_state": 8
+      },
+      "fee_incomplete_reasons": {
+        "priority_fee_cache_miss": 9,
+        "priority_fee_cache_expired": 3
+      },
+      "final_unique_route_status_counts": {
+        "awaiting_exact_quote": 132,
+        "no_positive_size_after_modeled_costs": 3,
+        "quote_rejected": 8
+      },
+      "final_unique_route_rejection_reason_counts": {
+        "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 3,
+        "optimizer: no feasible loan amount in [1000000, 3000000000]: evaluated 0, infeasible 0; marginal spread rejects the route before sizing; bounded exact multi-hop sizing failed closed; priority_": 3,
+        "optimizer: no feasible multi-hop loan amount in [1000000, 3000000000]: evaluated 0, infeasible 1, impact_rejected 0, impact_unknown 0; first failure: amount 1000000: protocol: dlmm quote_exact": 1,
+        "optimizer: no feasible multi-hop loan amount in [1000000, 3000000000]: evaluated 36, infeasible 36, impact_rejected 36, impact_unknown 0; first failure: amount 1000000: price impact limit exce": 3,
+        "required quote account missing from coherent snapshot (missing_after_recovery): C8C7xMvzrPhWmmQ3pYZEJ2MoKQPbhMyfgqnBykCnZvW4": 1
+      },
+      "scheduler_summary": {
+        "capacity": 256,
+        "pending": 0,
+        "in_flight": 0,
+        "dispatched_total": 111,
+        "coalesced_total": 544,
+        "expired_total": 0,
+        "evicted_expired_total": 0,
+        "obsolete_total": 529,
+        "full_total": 0,
+        "penalized_routes_count": 14,
+        "wait_p50_us": 2270281,
+        "wait_p95_us": 17808389,
+        "wait_p99_us": 45138323,
+        "wait_by_hop_us": {
+          "2_hop": {
+            "p50": 2354258,
+            "p95": 17808389,
+            "p99": 45138323
+          },
+          "3_hop": {
+            "p50": 1982457,
+            "p95": 1982457,
+            "p99": 1982457
+          }
+        },
+        "execution_p50_us": 735973,
+        "execution_p95_us": 11826164
+      },
+      "ws_summary": {
+        "subscribed": 586,
+        "budget": 800,
+        "skipped_by_limit": 9403,
+        "confirmed_acked": 500,
+        "healthy_first_notification": 86,
+        "account_notifications": 2215,
+        "clock_notifications": 1401,
+        "pool_notifications": 633,
+        "vault_notifications": 50,
+        "bin_array_notifications": 2,
+        "tick_array_notifications": 5,
+        "registry": {
+          "feed_state_counts": {
+            "confirmed": 500,
+            "healthy": 86
+          },
+          "total_registered": 586,
+          "wire_subscription_id_note": "solana_client::nonblocking::pubsub_client hides raw JSON-RPC wire subscription ids; local monotonic session_binding_id tracks each ACKed subscription per session epoch",
+          "with_session_binding_id": 586,
+          "with_wire_subscription_id": 0
+        }
+      },
+      "recovery_summary": {
+        "by_class": {
+          "missing_unknown_account": 27
+        },
+        "by_reason": {
+          "missing_after_recovery": 19,
+          "recovery_ws_superseded": 5
+        },
+        "max_concurrent_recovery_fetches": 2,
+        "missing_accounts_detected": 27,
+        "recovery_account_store_updated": 0,
+        "recovery_candidate_rescued": 0,
+        "recovery_completed": 0,
+        "recovery_failed": 24,
+        "recovery_invalid_layout": 0,
+        "recovery_invalid_owner": 0,
+        "recovery_latency_p50_us": 163013,
+        "recovery_latency_p95_us": 465221,
+        "recovery_latency_sample_count": 24,
+        "recovery_provider_rate_limited": 0,
+        "recovery_provider_timeout": 0,
+        "recovery_queue_deduplicated": 0,
+        "recovery_queue_enqueued": 24,
+        "recovery_queue_full": 3,
+        "recovery_retry_count": 0,
+        "recovery_slot_incompatible": 0,
+        "recovery_snapshot_certified": 0,
+        "recovery_snapshot_recaptured": 0,
+        "recovery_started": 24,
+        "recovery_ws_superseded": 5
+      },
+      "negative_cache_summary": {
+        "by_class": {
+          "missing_unknown_account": 19
+        },
+        "by_reason": {
+          "missing_after_recovery": 19
+        },
+        "hit_rate_bps": 3076,
+        "max_entries": 10000,
+        "missing_account_recovery_attempts_saved": 12,
+        "negative_cache_capacity_evictions": 0,
+        "negative_cache_deferred_routes": 12,
+        "negative_cache_expired": 10,
+        "negative_cache_false_invalidation_prevented": 0,
+        "negative_cache_hits": 12,
+        "negative_cache_inserted": 19,
+        "negative_cache_invalidated_by_rpc": 0,
+        "negative_cache_invalidated_by_ws": 0,
+        "negative_cache_misses": 27,
+        "negative_cache_recovery_suppressed": 12,
+        "size": 9,
+        "ttl_ms": 30000
+      },
+      "snapshot_coherence": {
+        "exact_quote_span_guard": {
+          "funnel": {
+            "candidates_exact_quote_completed": 58,
+            "candidates_exact_quote_started": 58,
+            "candidates_gross_positive": 0,
+            "candidates_net_positive": 0,
+            "candidates_snapshot_captured": 59,
+            "candidates_snapshot_certified": 58
+          },
+          "quote": {
+            "best_gross_profit_lamports": "-284",
+            "best_net_profit_lamports": "-105292",
+            "exact_quote_failure": 39,
+            "exact_quote_latency_us": {
+              "count": 58,
+              "max": 1016175,
+              "p50": 18140,
+              "p90": 382933,
+              "p95": 474677,
+              "p99": 784509
+            },
+            "exact_quote_success": 19,
+            "three_hop_quote_count": 3,
+            "two_hop_quote_count": 55
+          },
+          "rejections": {
+            "account_integrity_invalid": 0,
+            "account_integrity_unknown": 0,
+            "account_missing": 0,
+            "candidate_queue_expired": 0,
+            "provider_conflict": 1,
+            "quote_deadline_exceeded": 0,
+            "slot_incoherent": 0,
+            "snapshot_capture_race": 0,
+            "snapshot_certification_failed": 0,
+            "snapshot_too_old": 0,
+            "subscription_unhealthy": 0
+          },
+          "snapshot": {
+            "snapshot_account_count": {
+              "count": 59,
+              "max": 96,
+              "p50": 22,
+              "p90": 45,
+              "p95": 59,
+              "p99": 63
+            },
+            "snapshot_age_at_capture_ms": {
+              "count": 59,
+              "max": 0,
+              "p50": 0,
+              "p90": 0,
+              "p95": 0,
+              "p99": 0
+            },
+            "snapshot_age_at_quote_end_ms": {
+              "count": 58,
+              "max": 1016,
+              "p50": 18,
+              "p90": 382,
+              "p95": 474,
+              "p99": 784
+            },
+            "snapshot_age_at_quote_start_ms": {
+              "count": 58,
+              "max": 0,
+              "p50": 0,
+              "p90": 0,
+              "p95": 0,
+              "p99": 0
+            },
+            "snapshot_capture_latency_us": {
+              "count": 59,
+              "max": 2001,
+              "p50": 136,
+              "p90": 526,
+              "p95": 773,
+              "p99": 1240
+            },
+            "snapshot_certification_latency_us": {
+              "count": 58,
+              "max": 19,
+              "p50": 7,
+              "p90": 11,
+              "p95": 14,
+              "p99": 15
+            },
+            "snapshot_memory_bytes": {
+              "count": 59,
+              "max": 834274,
+              "p50": 72442,
+              "p90": 296322,
+              "p95": 457346,
+              "p99": 457346
+            },
+            "snapshot_memory_bytes_total": 7292751,
+            "snapshot_missing_accounts_total": 0,
+            "snapshot_revision_advanced_after_capture": 45,
+            "snapshot_slot_skew": {
+              "count": 59,
+              "max": 0,
+              "p50": 0,
+              "p90": 0,
+              "p95": 0,
+              "p99": 0
+            }
+          }
+        },
+        "route_checks_atomic": 10,
+        "route_checks_atomic_exact_quote": 3,
+        "route_checks_atomic_unchecked": 1
+      }
+    },
+    "runC-targeted": {
+      "discovered_pools": 10664,
+      "discovered_pools_by_dex": {
+        "DAMM-V2": 3000,
+        "Meteora-DLMM": 5006,
+        "Raydium-AMMv4": 2,
+        "Raydium-CLMM": 2000,
+        "Raydium-CPMM": 656
+      },
+      "dormant_hygiene_dropped_pools": 1406,
+      "monitored_pools": 9258,
+      "mint_pairs_with_multiple_pools": 680,
+      "route_candidate_limit_reached": true,
+      "spot_screen": {
+        "elapsed_us": 724838,
+        "hydrated_pools": 269,
+        "pass": 133,
+        "reject_negative_spread": 131,
+        "routes_total": 265,
+        "unique_pools_considered": 270,
+        "unknown": 1
+      },
+      "candidate_routes_scheduled": 134,
+      "route_funnel_by_hop_count": {
+        "2_hop": {
+          "discovered": 127
+        },
+        "3_hop": {
+          "discovered": 7
+        }
+      },
+      "events_by_kind": {
+        "candidate_enqueued": 705,
+        "candidate_dispatched": 100,
+        "opportunity_expired": 44,
+        "exact_quote_rejected": 38,
+        "exact_quote_completed": 18
+      },
+      "unique_routes": {
+        "all_seen_in_events": 123,
+        "enqueued": 123,
+        "dispatched": 41,
+        "never_dispatched": 82,
+        "dispatched_no_terminal": 0,
+        "exact_quote_completed": 10,
+        "exact_quote_rejected": 24,
+        "opportunity_expired": 14
+      },
+      "opportunity_id_overlap": {
+        "enq_total": 705,
+        "disp_total": 100,
+        "eq_total": 18,
+        "eq_rej_total": 38,
+        "exp_total": 44,
+        "disp_and_enq": 100,
+        "eq_and_disp": 0,
+        "eq_rej_and_disp": 38,
+        "exp_and_enq": 44
+      },
+      "harvest_accounting": {
+        "accepted": 56,
+        "accounting_invariant_holds": true,
+        "cancelled": 0,
+        "duplicate_completion_detected": 0,
+        "exact_quote_completed": 18,
+        "fee_incomplete": 11,
+        "fee_incomplete_reasons": {
+          "priority_fee_cache_expired": 1,
+          "priority_fee_cache_miss": 10
+        },
+        "gross_positive": 0,
+        "gross_unprofitable": 18,
+        "harvested": 100,
+        "invalid_transition_detected": 0,
+        "net_positive": 0,
+        "net_unprofitable": 7,
+        "queue_expired": 0,
+        "snapshot_rejected": 38,
+        "stale_discard_reasons": {
+          "snapshot_missing_account": 42,
+          "unclassified": 2
+        },
+        "stale_discarded": 44,
+        "terminal_reasons": {
+          "fee_incomplete": 11,
+          "insufficient_liquidity": 6,
+          "marginal_spread": 11,
+          "net_unprofitable": 7,
+          "no_initialized_tick_in_range": 1,
+          "price_impact_limit_exceeded": 7,
+          "snapshot_missing_account": 13,
+          "stale_discarded": 44
+        },
+        "worker_completed": 100,
+        "worker_started": 100
+      },
+      "eq_completed_total": 18,
+      "eq_fee_complete": 7,
+      "eq_fee_incomplete": 11,
+      "eq_gross_positive": 0,
+      "eq_net_positive": 0,
+      "eq_loan_raw_eq_1_000_000": 17,
+      "eq_missing_exact_output_raw": 18,
+      "eq_rejection_reasons": {
+        "marginal_spread": 11,
+        "insufficient_liquidity": 6,
+        "snapshot_missing_account": 13,
+        "no_initialized_tick_in_range": 1,
+        "price_impact_limit_exceeded": 7
+      },
+      "expired_reasons": {
+        "snapshot_missing_account": 42,
+        "unclassified": 2
+      },
+      "fee_incomplete_reasons": {
+        "priority_fee_cache_miss": 10,
+        "priority_fee_cache_expired": 1
+      },
+      "final_unique_route_status_counts": {
+        "awaiting_exact_quote": 122,
+        "no_positive_size_after_modeled_costs": 5,
+        "quote_rejected": 7
+      },
+      "final_unique_route_rejection_reason_counts": {
+        "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 5,
+        "optimizer: no feasible loan amount in [1000000, 3000000000]: evaluated 0, infeasible 0; marginal spread rejects the route before sizing; bounded exact multi-hop sizing failed closed; priority_": 2,
+        "optimizer: no feasible multi-hop loan amount in [1000000, 3000000000]: evaluated 36, infeasible 36, impact_rejected 36, impact_unknown 0; first failure: amount 1000000: price impact limit exce": 4,
+        "required quote account missing from coherent snapshot (missing_after_recovery): y7na7a1hrTXEcm1Bi4RUwt8L4vmJUpGDBcdcdz2asEK": 1
+      },
+      "scheduler_summary": {
+        "capacity": 256,
+        "pending": 0,
+        "in_flight": 0,
+        "dispatched_total": 100,
+        "coalesced_total": 163,
+        "expired_total": 0,
+        "evicted_expired_total": 0,
+        "obsolete_total": 442,
+        "full_total": 0,
+        "penalized_routes_count": 13,
+        "wait_p50_us": 1510,
+        "wait_p95_us": 3036785,
+        "wait_p99_us": 9877556,
+        "wait_by_hop_us": {
+          "2_hop": {
+            "p50": 1304,
+            "p95": 3036785,
+            "p99": 9877556
+          },
+          "3_hop": {
+            "p50": 340076,
+            "p95": 340076,
+            "p99": 340076
+          }
+        },
+        "execution_p50_us": 669520,
+        "execution_p95_us": 1879525
+      },
+      "ws_summary": {
+        "subscribed": 769,
+        "budget": 800,
+        "skipped_by_limit": 9097,
+        "confirmed_acked": 647,
+        "healthy_first_notification": 122,
+        "account_notifications": 2688,
+        "clock_notifications": 1364,
+        "pool_notifications": 905,
+        "vault_notifications": 188,
+        "bin_array_notifications": 6,
+        "tick_array_notifications": 36,
+        "registry": {
+          "feed_state_counts": {
+            "confirmed": 647,
+            "healthy": 122
+          },
+          "total_registered": 769,
+          "wire_subscription_id_note": "solana_client::nonblocking::pubsub_client hides raw JSON-RPC wire subscription ids; local monotonic session_binding_id tracks each ACKed subscription per session epoch",
+          "with_session_binding_id": 769,
+          "with_wire_subscription_id": 0
+        }
+      },
+      "recovery_summary": {
+        "by_class": {
+          "missing_unknown_account": 43
+        },
+        "by_reason": {
+          "missing_after_recovery": 23,
+          "recovery_ws_superseded": 11
+        },
+        "max_concurrent_recovery_fetches": 2,
+        "missing_accounts_detected": 43,
+        "recovery_account_store_updated": 0,
+        "recovery_candidate_rescued": 0,
+        "recovery_completed": 0,
+        "recovery_failed": 34,
+        "recovery_invalid_layout": 0,
+        "recovery_invalid_owner": 0,
+        "recovery_latency_p50_us": 181263,
+        "recovery_latency_p95_us": 947112,
+        "recovery_latency_sample_count": 34,
+        "recovery_provider_rate_limited": 0,
+        "recovery_provider_timeout": 0,
+        "recovery_queue_deduplicated": 2,
+        "recovery_queue_enqueued": 34,
+        "recovery_queue_full": 7,
+        "recovery_retry_count": 0,
+        "recovery_slot_incompatible": 0,
+        "recovery_snapshot_certified": 0,
+        "recovery_snapshot_recaptured": 0,
+        "recovery_started": 34,
+        "recovery_ws_superseded": 11
+      },
+      "negative_cache_summary": {
+        "by_class": {
+          "missing_unknown_account": 23
+        },
+        "by_reason": {
+          "missing_after_recovery": 23
+        },
+        "hit_rate_bps": 2181,
+        "max_entries": 10000,
+        "missing_account_recovery_attempts_saved": 12,
+        "negative_cache_capacity_evictions": 0,
+        "negative_cache_deferred_routes": 12,
+        "negative_cache_expired": 14,
+        "negative_cache_false_invalidation_prevented": 0,
+        "negative_cache_hits": 12,
+        "negative_cache_inserted": 23,
+        "negative_cache_invalidated_by_rpc": 0,
+        "negative_cache_invalidated_by_ws": 0,
+        "negative_cache_misses": 43,
+        "negative_cache_recovery_suppressed": 12,
+        "size": 9,
+        "ttl_ms": 30000
+      },
+      "snapshot_coherence": {
+        "exact_quote_span_guard": {
+          "funnel": {
+            "candidates_exact_quote_completed": 45,
+            "candidates_exact_quote_started": 45,
+            "candidates_gross_positive": 0,
+            "candidates_net_positive": 0,
+            "candidates_snapshot_captured": 45,
+            "candidates_snapshot_certified": 45
+          },
+          "quote": {
+            "best_gross_profit_lamports": "-287",
+            "best_net_profit_lamports": "-36423",
+            "exact_quote_failure": 27,
+            "exact_quote_latency_us": {
+              "count": 45,
+              "max": 714472,
+              "p50": 29747,
+              "p90": 477314,
+              "p95": 540344,
+              "p99": 649715
+            },
+            "exact_quote_success": 18,
+            "three_hop_quote_count": 2,
+            "two_hop_quote_count": 43
+          },
+          "rejections": {
+            "account_integrity_invalid": 0,
+            "account_integrity_unknown": 0,
+            "account_missing": 0,
+            "candidate_queue_expired": 0,
+            "provider_conflict": 0,
+            "quote_deadline_exceeded": 0,
+            "slot_incoherent": 0,
+            "snapshot_capture_race": 0,
+            "snapshot_certification_failed": 0,
+            "snapshot_too_old": 0,
+            "subscription_unhealthy": 0
+          },
+          "snapshot": {
+            "snapshot_account_count": {
+              "count": 45,
+              "max": 70,
+              "p50": 22,
+              "p90": 62,
+              "p95": 70,
+              "p99": 70
+            },
+            "snapshot_age_at_capture_ms": {
+              "count": 45,
+              "max": 0,
+              "p50": 0,
+              "p90": 0,
+              "p95": 0,
+              "p99": 0
+            },
+            "snapshot_age_at_quote_end_ms": {
+              "count": 45,
+              "max": 714,
+              "p50": 29,
+              "p90": 477,
+              "p95": 540,
+              "p99": 649
+            },
+            "snapshot_age_at_quote_start_ms": {
+              "count": 45,
+              "max": 0,
+              "p50": 0,
+              "p90": 0,
+              "p95": 0,
+              "p99": 0
+            },
+            "snapshot_capture_latency_us": {
+              "count": 45,
+              "max": 1549,
+              "p50": 189,
+              "p90": 739,
+              "p95": 1199,
+              "p99": 1448
+            },
+            "snapshot_certification_latency_us": {
+              "count": 45,
+              "max": 21,
+              "p50": 7,
+              "p90": 13,
+              "p95": 13,
+              "p99": 15
+            },
+            "snapshot_memory_bytes": {
+              "count": 45,
+              "max": 571330,
+              "p50": 72442,
+              "p90": 457346,
+              "p95": 571330,
+              "p99": 571330
+            },
+            "snapshot_memory_bytes_total": 7340918,
+            "snapshot_missing_accounts_total": 0,
+            "snapshot_revision_advanced_after_capture": 54,
+            "snapshot_slot_skew": {
+              "count": 45,
+              "max": 0,
+              "p50": 0,
+              "p90": 0,
+              "p95": 0,
+              "p99": 0
+            }
+          }
+        },
+        "route_checks_atomic": 11,
+        "route_checks_atomic_exact_quote": 5,
+        "route_checks_atomic_unchecked": 1
+      }
+    }
+  }
+}

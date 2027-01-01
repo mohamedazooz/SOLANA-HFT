@@ -1,0 +1,32 @@
+{
+  "runA-curated": {
+    "routes_2hop_raw": 140,
+    "routes_3hop_raw": 372,
+    "candidates_output": 112,
+    "candidate_route_count_after_screen": 81,
+    "limit_reached": true,
+    "truncation_reasons": [
+      "per_reserve_route_budget"
+    ]
+  },
+  "runB-targeted": {
+    "routes_2hop_raw": 308,
+    "routes_3hop_raw": 204,
+    "candidates_output": 427,
+    "candidate_route_count_after_screen": 235,
+    "limit_reached": true,
+    "truncation_reasons": [
+      "per_reserve_route_budget"
+    ]
+  },
+  "runC-targeted": {
+    "routes_2hop_raw": 308,
+    "routes_3hop_raw": 204,
+    "candidates_output": 427,
+    "candidate_route_count_after_screen": 235,
+    "limit_reached": true,
+    "truncation_reasons": [
+      "per_reserve_route_budget"
+    ]
+  }
+}

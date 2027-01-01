@@ -8,8 +8,8 @@ use solana_pubkey::Pubkey;
 use super::bitmap::Bitmap1024;
 use super::{FEE_ON_FROM_INPUT, FEE_ON_TOKEN0_ONLY, FEE_ON_TOKEN1_ONLY, STATUS_SWAP_BIT};
 use crate::{
-    read_i32, read_pubkey, read_u128, read_u64, require_discriminator, CLMM_AMM_CONFIG_LEN,
-    CLMM_POOL_DISC, CLMM_POOL_STATE_LEN,
+    read_i32, read_pubkey, read_u128, read_u64, require_discriminator, CLMM_AMM_CONFIG_DISC,
+    CLMM_AMM_CONFIG_LEN, CLMM_POOL_DISC, CLMM_POOL_STATE_LEN,
 };
 // ---------------------------------------------------------------------------
 // PoolState
@@ -332,6 +332,9 @@ impl ClmmAmmConfig {
     /// index@9, owner@11, protocol_fee_rate@43, trade_fee_rate@47,
     /// tick_spacing@51, fund_fee_rate@53.
     pub fn decode(data: &[u8]) -> ArbResult<Self> {
+        // RC-07: the Anchor discriminator is part of account validation;
+        // rate bytes from a foreign account must never be trusted.
+        require_discriminator(data, CLMM_AMM_CONFIG_DISC)?;
         if data.len() < CLMM_AMM_CONFIG_LEN {
             return Err(ArbError::Decode(DecodeError::TooShort {
                 need: CLMM_AMM_CONFIG_LEN,
@@ -352,11 +355,27 @@ impl ClmmAmmConfig {
                 })
             })?))
         };
-        Ok(Self {
+        let config = Self {
             protocol_fee_rate: rate(43)?,
             trade_fee_rate: rate(47)?,
             fund_fee_rate: rate(53)?,
-        })
+        };
+        // RC-07: rates are denominated in 1e6. `trade_fee_rate >= 1e6`
+        // underflows `FEE_DENOM - fee_rate` in the swap step (panic under
+        // overflow-checks), and protocol+fund shares above 1e6 are corrupt.
+        if config.trade_fee_rate >= 1_000_000 {
+            return Err(ArbError::Decode(DecodeError::Malformed {
+                field: "amm_config.trade_fee_rate",
+                reason: "trade fee rate must be < 1_000_000 (1e6 denomination)".to_string(),
+            }));
+        }
+        if u64::from(config.protocol_fee_rate) + u64::from(config.fund_fee_rate) > 1_000_000 {
+            return Err(ArbError::Decode(DecodeError::Malformed {
+                field: "amm_config.protocol+fund_fee_rate",
+                reason: "protocol + fund fee rates exceed 1_000_000 (1e6 denomination)".to_string(),
+            }));
+        }
+        Ok(config)
     }
 }
 

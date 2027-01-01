@@ -1,0 +1,29 @@
+﻿cargo :    Compiling arb-errors v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-errors)
+At line:1 char:692
++ ... STEXITCODE; cargo build --release -p bot --bin scan_multi 2>&1 | Out- ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (   Compiling ar...tes\arb-errors):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+
+   Compiling arb-protocol-interface v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-protocol-interface)
+   Compiling arb-math v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-math)
+   Compiling arb-config v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-config)
+   Compiling arb-provider v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-provider)
+   Compiling arb-pool-filter v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-pool-filter)
+   Compiling arb-raydium v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-raydium)
+   Compiling arb-meteora-dlmm v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-meteora-dlmm)
+   Compiling arb-damm-v2 v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-damm-v2)
+   Compiling arb-pump v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-pump)
+   Compiling arb-meteora-damm-v1 v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-meteora-damm-v1)
+   Compiling arb-ingestion v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-ingestion)
+   Compiling arb-strategy v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-strategy)
+   Compiling arb-raydium-amm-v4 v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-raydium-amm-v4)
+   Compiling arb-meteora-dlmm-pro v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-meteora-dlmm-pro)
+   Compiling arb-kamino-klend v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-kamino-klend)
+   Compiling arb-raydium-stable v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-raydium-stable)
+   Compiling arb-tx v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-tx)
+   Compiling arb-state v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-state)
+   Compiling arb-executor v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-executor)
+   Compiling notifier v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\apps\notifier)
+   Compiling bot v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\apps\bot)
+    Finished `release` profile [optimized] target(s) in 6m 03s

@@ -526,14 +526,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     // Route discovery is graph-based for every loan mint. The same path
     // handles WSOL and non-WSOL reserves; non-WSOL candidates are admitted only
     // when both their Kamino price and the WSOL cost anchor are fresh.
-    let (mut candidates, route_candidate_limit_reached) = build_global_candidates(
-        &pools,
-        &strategy_reserves,
-        wsol_reserve,
-        max_route_hops,
-        max_route_candidates,
-        max_cycles_per_reserve,
-    );
+    let (mut candidates, route_candidate_limit_reached, route_discovery_accounting) =
+        build_global_candidates_with_accounting(
+            &pools,
+            &strategy_reserves,
+            wsol_reserve,
+            max_route_hops,
+            max_route_candidates,
+            max_cycles_per_reserve,
+        );
 
     let discovered_route_candidate_count = candidates.len();
     // Every discovered candidate is eligible for exact evaluation. There is
@@ -577,6 +578,51 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         spot_summary.elapsed_us
     );
     let mut spot_summary_state = spot_summary;
+    // Phase 21 P0-4: pre-register the exact canonical Fee Oracle writable
+    // sets for this candidate universe BEFORE first dispatch, closing the
+    // Phase 19/20 cold-miss gap (25/44 first quotes missed because keys
+    // were registered lazily inside evaluation). One bounded snapshot of
+    // the few flash reserves yields the identical flash-account derivation
+    // evaluation uses (`FlashLoanSource::required_accounts`); registration
+    // runs lowest-priority-first so the bounded registry retains the
+    // highest-priority sets.
+    {
+        let reserve_keys: Vec<Pubkey> = strategy_reserves.keys().copied().collect();
+        if !reserve_keys.is_empty() && !candidates.is_empty() {
+            if let Ok(reserve_view) =
+                super::super::snapshot::fetch_snapshot_view(&rpc_urls, &reserve_keys)
+            {
+                let mut registered = 0usize;
+                for candidate in candidates.iter().rev() {
+                    if let Ok(flash_keys) =
+                        flash_source.required_accounts(&candidate.flash_reserve, &reserve_view)
+                    {
+                        let pool_keys: Vec<Pubkey> =
+                            candidate.route_hops.iter().map(|hop| hop.pool).collect();
+                        let keys = super::super::pricing::canonical_fee_writable_keys(
+                            &pool_keys,
+                            &flash_keys,
+                            candidate.loan_mint,
+                        );
+                        super::super::pricing::register_active_route_fee_keys(&keys);
+                        registered += 1;
+                    }
+                }
+                eprintln!(
+                    "Phase21 fee preregistration: candidates={}, registered_sets={}",
+                    candidates.len(),
+                    registered
+                );
+            }
+        }
+    }
+    // Phase 19: Do NOT pre-warm incomplete `[pool_a, pool_b, flash_reserve]`
+    // key sets that exact quoting never queries (Phase 18 proved 1,249 refreshes
+    // warmed unqueryable keys while 0/105 exact quotes hit cache). Proactive
+    // refresh now pulls ONLY the canonical `route_pool_keys` registered by
+    // `evaluation.rs` via `active_registered_fee_key_sets()`.
+    let mut last_proactive_fee_refresh = Instant::now();
+    let opportunity_recorder = super::super::opportunity_recorder::OpportunityRecorder::from_env();
     let mut schedulable_route_count = candidates.len();
     let route_build_elapsed_us =
         u64::try_from(route_build_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -1240,6 +1286,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let mut stale_quote_results = 0usize;
     let mut quote_results_accepted_by_revision = 0usize;
     let mut quote_results_accepted_by_newer_snapshot_slot = 0usize;
+    let mut quote_results_accepted_by_certified_snapshot = 0usize;
     let mut quote_jobs_submitted = 0usize;
     let mut stale_quote_routes = BTreeSet::<usize>::new();
     let mut post_deadline_retry_routes = BTreeSet::<usize>::new();
@@ -1501,17 +1548,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         // own timeout outcome, when it lands, overwrites this consistently).
         for feed in &feeds {
             feed.expire_overdue_pending_subscriptions();
-        }
-        let slot_stall_elapsed = last_slot_advance_at.elapsed();
-        if (watch_seconds == 0 || Instant::now() < deadline)
-            && !slot_stall_warned
-            && slot_stall_elapsed >= Duration::from_secs(SLOT_STALL_WARN_SECS)
-        {
-            slot_stall_warned = true;
-            eprintln!(
-                "WebSocket slot stall detected during active watch: head_slot={ws_head_slot} stalled_secs={} feed_healthy={feed_healthy}",
-                slot_stall_elapsed.as_secs()
-            );
         }
         if !targeted_mainnet_inventory
             && (watch_seconds == 0 || Instant::now() < deadline)
@@ -2071,22 +2107,48 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 }
             }
         }
+        if last_proactive_fee_refresh.elapsed() >= Duration::from_millis(1_000) {
+            let active_fee_sets = crate::scanner::pricing::active_registered_fee_key_sets(32);
+            if !active_fee_sets.is_empty() {
+                let _ = crate::scanner::pricing::schedule_proactive_fee_refreshes(
+                    &rpc_urls,
+                    &active_fee_sets,
+                );
+            }
+            last_proactive_fee_refresh = Instant::now();
+        }
         for (shard_index, event) in events {
             match event {
                 FeedEvent::Account(update) => {
-                    if let Err(error) = account_store.apply(update.clone()) {
-                        account_store.mark_uncertain_external(format!(
-                            "WebSocket account update rejected: {error}"
-                        ));
-                    } else {
-                        // A subscription ACK is not an account snapshot. Mark a
-                        // key as WS-observed only after its actual payload was
-                        // accepted by AccountStore.
-                        observed_ws_account_keys
-                            .write()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .insert(update.pubkey);
-                    }
+                    let applied_ok = match account_store.apply(update.clone()) {
+                        Ok(()) => {
+                            // A subscription ACK is not an account snapshot. Mark a
+                            // key as WS-observed only after its actual payload was
+                            // accepted by AccountStore.
+                            super::super::recovery::global_negative_cache()
+                                .invalidate_by_ws(&update.pubkey, update.slot);
+                            observed_ws_account_keys
+                                .write()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .insert(update.pubkey);
+                            true
+                        }
+                        Err(error) => {
+                            account_store.mark_uncertain_external(format!(
+                                "WebSocket account update rejected: {error}"
+                            ));
+                            false
+                        }
+                    };
+                    super::super::integrity::global_auditor().record_ws_observation(
+                        update.pubkey,
+                        update.slot,
+                        update.owner,
+                        update.data.len(),
+                        super::super::evaluation::raw_account_digest(&update.owner, &update.data),
+                        &update.provider.0,
+                        applied_ok,
+                    );
                     ws_notifications += 1;
                     *ws_account_update_counts.entry(update.pubkey).or_default() += 1;
                     if let Some(head) = shard_slot_heads.get_mut(shard_index) {
@@ -2168,12 +2230,28 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     if batch_applied {
                         // Only actual, successfully applied account payloads
                         // qualify a dependency for the live snapshot path.
+                        let neg_cache = super::super::recovery::global_negative_cache();
+                        for update in &updates {
+                            neg_cache.invalidate_by_ws(&update.pubkey, update.slot);
+                        }
                         let mut observed = observed_ws_account_keys
                             .write()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         observed.extend(updates.iter().map(|update| update.pubkey));
                     }
                     for update in updates {
+                        super::super::integrity::global_auditor().record_ws_observation(
+                            update.pubkey,
+                            update.slot,
+                            update.owner,
+                            update.data.len(),
+                            super::super::evaluation::raw_account_digest(
+                                &update.owner,
+                                &update.data,
+                            ),
+                            &update.provider.0,
+                            batch_applied,
+                        );
                         ws_notifications += 1;
                         *ws_account_update_counts.entry(update.pubkey).or_default() += 1;
                         if let Some(head) = shard_slot_heads.get_mut(shard_index) {
@@ -2251,6 +2329,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     // the global head is the max over healthy shards, so a
                     // dead shard's slotSubscribe stream cannot freeze it.
                     ws_slot_notifications += 1;
+                    super::super::integrity::global_auditor().record_slot_heartbeat(slot);
                     if let Some(bridge) = &filter_bridge {
                         bridge.on_slot(slot);
                     }
@@ -2366,6 +2445,19 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 last_slot_advance_at = Instant::now();
                 slot_stall_warned = false;
             }
+        }
+        // Check slot stall AFTER draining queued WS events so a healthy
+        // stream with pending slot updates is not falsely reported stalled.
+        let slot_stall_elapsed = last_slot_advance_at.elapsed();
+        if (watch_seconds == 0 || Instant::now() < deadline)
+            && !slot_stall_warned
+            && slot_stall_elapsed >= Duration::from_secs(SLOT_STALL_WARN_SECS)
+        {
+            slot_stall_warned = true;
+            eprintln!(
+                "WebSocket slot stall detected during active watch: head_slot={ws_head_slot} stalled_secs={} feed_healthy={feed_healthy}",
+                slot_stall_elapsed.as_secs()
+            );
         }
         let shard_confirmation = feeds
             .iter()
@@ -2684,13 +2776,19 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 .evaluation
                 .get("all_quote_accounts_same_slot")
                 .and_then(Value::as_bool);
-            let result_freshness = quote_result_freshness(
+            let result_snapshot_certified = result
+                .evaluation
+                .get("snapshot_certified")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let result_freshness = quote_result_freshness_with_certification(
                 &route_revisions,
                 &route_latest_update_slots,
                 result.route_index,
                 result.revision,
                 result_quote_slot,
                 result_accounts_same_slot,
+                result_snapshot_certified,
             );
             if let Some(freshness) = result_freshness {
                 match freshness {
@@ -2702,11 +2800,21 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         quote_results_accepted_by_newer_snapshot_slot =
                             quote_results_accepted_by_newer_snapshot_slot.saturating_add(1);
                     }
+                    QuoteResultFreshness::CertifiedImmutableSnapshot => {
+                        quote_results_accepted_by_certified_snapshot =
+                            quote_results_accepted_by_certified_snapshot.saturating_add(1);
+                        super::super::immutable_snapshot::global_phase8_metrics()
+                            .record_revision_advanced_after_capture();
+                    }
                 }
                 // A changed revision is accepted only after a strictly newer
                 // coherent HTTP snapshot includes the latest WS dependency state.
                 dirty_routes.remove(&result.route_index);
                 stale_quote_routes.remove(&result.route_index);
+                if result_snapshot_certified {
+                    candidate_lifecycle.note_snapshot_captured(result.route_index);
+                    candidate_lifecycle.note_snapshot_certified(result.route_index);
+                }
                 candidate_lifecycle.note_phase(
                     result.route_index,
                     lifecycle_phase_for_evaluation(&result.evaluation),
@@ -2716,6 +2824,209 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     result.revision,
                     &result.evaluation,
                 );
+                // Phase 19 route outcome feedback: gently deprioritize routes
+                // hitting structural/data blockers so healthy candidates quote
+                // first; clear penalty once an exact quote succeeds.
+                match result
+                    .evaluation
+                    .get("rejection_code")
+                    .and_then(Value::as_str)
+                {
+                    Some(
+                        "snapshot_missing_account"
+                        | "insufficient_liquidity"
+                        | "no_initialized_tick_in_range"
+                        | "insufficient_bin_array_coverage",
+                    ) => {
+                        quote_scheduler.note_route_failure_penalty(result.route_index);
+                    }
+                    _ if result
+                        .evaluation
+                        .get("gross_profit_raw")
+                        .is_some_and(|v| !v.is_null()) =>
+                    {
+                        quote_scheduler.clear_route_failure_penalty(result.route_index);
+                    }
+                    _ => {}
+                }
+                if opportunity_recorder.is_enabled() {
+                    if let Some(candidate) = candidates.get(result.route_index) {
+                        let dex_seq: Vec<String> = candidate
+                            .route_dexes
+                            .iter()
+                            .map(|d| (*d).to_string())
+                            .collect();
+                        let pool_seq: Vec<Pubkey> =
+                            candidate.route_hops.iter().map(|h| h.pool).collect();
+                        let route_id = super::super::opportunity_recorder::compute_route_id(
+                            &dex_seq,
+                            &pool_seq,
+                            &candidate.flash_reserve,
+                            candidate.route_hops.len(),
+                        );
+                        let snap_slot = result
+                            .evaluation
+                            .get("snapshot_slot")
+                            .and_then(Value::as_u64);
+                        let opp_id = super::super::opportunity_recorder::compute_opportunity_id(
+                            &route_id,
+                            Some(result.revision),
+                            snap_slot,
+                        );
+                        let status = result
+                            .evaluation
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let gross = result.evaluation.get("gross_profit_raw").and_then(|v| {
+                            v.as_str()
+                                .and_then(|s| s.parse::<i128>().ok())
+                                .or_else(|| v.as_i64().map(i128::from))
+                        });
+                        let net = result.evaluation.get("net_profit_raw").and_then(|v| {
+                            v.as_str()
+                                .and_then(|s| s.parse::<i128>().ok())
+                                .or_else(|| v.as_i64().map(i128::from))
+                        });
+                        let costs_complete = result
+                            .evaluation
+                            .get("costs_complete")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let incomplete_reasons: Vec<String> = result
+                            .evaluation
+                            .get("typed_costs_incomplete_reasons")
+                            .or_else(|| result.evaluation.get("costs_incomplete_reasons"))
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(ToOwned::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let kind = if net.is_some_and(|n| n > 0) && costs_complete {
+                            super::super::opportunity_recorder::OpportunityEventKind::OpportunityQualified
+                        } else if status == "quoted" || gross.is_some() {
+                            super::super::opportunity_recorder::OpportunityEventKind::ExactQuoteCompleted
+                        } else {
+                            super::super::opportunity_recorder::OpportunityEventKind::ExactQuoteRejected
+                        };
+                        let rejection_reason = result
+                            .evaluation
+                            .get("rejection_code")
+                            .and_then(Value::as_str)
+                            .or_else(|| result.evaluation.get("reason").and_then(Value::as_str))
+                            .map(ToOwned::to_owned);
+                        opportunity_recorder.record(
+                            super::super::opportunity_recorder::OpportunityEvent {
+                                schema_version: String::new(),
+                                seq: 0,
+                                unix_ns: 0,
+                                kind,
+                                route_id,
+                                opportunity_id: opp_id,
+                                hop_count: candidate.route_hops.len(),
+                                dex_sequence: dex_seq,
+                                pool_sequence: pool_seq.iter().map(ToString::to_string).collect(),
+                                // Phase 21 P1-7: populate the token path from
+                                // the route hops (was always empty).
+                                token_path: {
+                                    let mut path =
+                                        Vec::with_capacity(candidate.route_hops.len() + 1);
+                                    if let Some(first) = candidate.route_hops.first() {
+                                        path.push(first.direction.input_mint.to_string());
+                                    }
+                                    for hop in &candidate.route_hops {
+                                        path.push(hop.direction.output_mint.to_string());
+                                    }
+                                    path
+                                },
+                                snapshot_slot: snap_slot,
+                                route_revision: Some(result.revision),
+                                candidate_input_raw: result
+                                    .evaluation
+                                    .get("loan_amount_raw")
+                                    .and_then(|v| {
+                                        v.as_u64()
+                                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                                    }),
+                                // Phase 21 P1-7: read the keys evaluation
+                                // actually emits (`optimal_loan_amount_raw` /
+                                // `selected_candidate_loan_amount_raw`,
+                                // `output_raw`, `route_price_impact_bps`).
+                                // The optimized amount must NOT silently fall
+                                // back to `loan_amount_raw` (the evaluated
+                                // plan amount) — the two fields stay distinct.
+                                optimized_loan_raw: result
+                                    .evaluation
+                                    .get("optimal_loan_amount_raw")
+                                    .or_else(|| {
+                                        result.evaluation.get("selected_candidate_loan_amount_raw")
+                                    })
+                                    .and_then(|v| {
+                                        v.as_u64()
+                                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                                    }),
+                                exact_output_raw: result
+                                    .evaluation
+                                    .get("output_raw")
+                                    .or_else(|| result.evaluation.get("amount_out_raw"))
+                                    .and_then(|v| {
+                                        v.as_u64()
+                                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                                    }),
+                                gross_profit_raw: gross,
+                                net_profit_raw: net,
+                                price_impact_bps: result
+                                    .evaluation
+                                    .get("route_price_impact_bps")
+                                    .or_else(|| result.evaluation.get("max_price_impact_bps"))
+                                    .and_then(Value::as_u64)
+                                    .and_then(|v| u32::try_from(v).ok()),
+                                fee_breakdown: Some(
+                                    super::super::opportunity_recorder::FeeBreakdownRecord {
+                                        costs_complete,
+                                        incomplete_reasons,
+                                        base_fee_lamports: result
+                                            .evaluation
+                                            .get("base_fee_lamports")
+                                            .and_then(Value::as_u64),
+                                        priority_fee_lamports: result
+                                            .evaluation
+                                            .get("priority_fee_lamports")
+                                            .and_then(Value::as_u64),
+                                        jito_tip_lamports: result
+                                            .evaluation
+                                            .get("jito_tip_lamports")
+                                            .and_then(Value::as_u64),
+                                        kamino_fee_raw: result
+                                            .evaluation
+                                            .get("flash_loan_fee_raw")
+                                            .and_then(Value::as_u64),
+                                        // Phase 21 P1-7: evaluation emits the
+                                        // total inside `fee_snapshot`.
+                                        total_costs_lamports: result
+                                            .evaluation
+                                            .get("fee_snapshot")
+                                            .and_then(|snapshot| snapshot.get("total_lamports"))
+                                            .and_then(Value::as_u64)
+                                            .or_else(|| {
+                                                result
+                                                    .evaluation
+                                                    .get("total_costs_lamports")
+                                                    .and_then(Value::as_u64)
+                                            }),
+                                    },
+                                ),
+                                stage_latency_us: Some(result.duration_us),
+                                rejection_reason,
+                                stale_classification: None,
+                                source: Some("scan_multi".to_string()),
+                            },
+                        );
+                    }
+                }
                 // Retention: pools in any positive-net accepted route are
                 // previously-profitable (survives later invalidation).
                 if result
@@ -2734,7 +3045,79 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 evaluated_batch.push((result.route_index, result.evaluation, result.duration_us));
             } else {
                 stale_quote_results = stale_quote_results.saturating_add(1);
-                harvest_accounting.note_harvested_stale(result.route_index, result.revision);
+                let stale_reason_code = result
+                    .evaluation
+                    .get("rejection_code")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        result
+                            .evaluation
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .map(|r| arb_errors::classify_rejection_text(r).code)
+                    })
+                    .unwrap_or("revision_advanced");
+                harvest_accounting.note_harvested_stale_with_reason(
+                    result.route_index,
+                    result.revision,
+                    stale_reason_code,
+                );
+                if opportunity_recorder.is_enabled() {
+                    if let Some(candidate) = candidates.get(result.route_index) {
+                        let dex_seq: Vec<String> = candidate
+                            .route_dexes
+                            .iter()
+                            .map(|d| (*d).to_string())
+                            .collect();
+                        let pool_seq: Vec<Pubkey> =
+                            candidate.route_hops.iter().map(|h| h.pool).collect();
+                        let route_id = super::super::opportunity_recorder::compute_route_id(
+                            &dex_seq,
+                            &pool_seq,
+                            &candidate.flash_reserve,
+                            candidate.route_hops.len(),
+                        );
+                        let opp_id = super::super::opportunity_recorder::compute_opportunity_id(
+                            &route_id,
+                            Some(result.revision),
+                            result
+                                .evaluation
+                                .get("snapshot_slot")
+                                .and_then(Value::as_u64),
+                        );
+                        opportunity_recorder.record(
+                            super::super::opportunity_recorder::OpportunityEvent {
+                                schema_version: String::new(),
+                                seq: 0,
+                                unix_ns: 0,
+                                kind: super::super::opportunity_recorder::OpportunityEventKind::OpportunityExpired,
+                                route_id,
+                                opportunity_id: opp_id,
+                                hop_count: candidate.route_hops.len(),
+                                dex_sequence: dex_seq,
+                                pool_sequence: pool_seq.iter().map(ToString::to_string).collect(),
+                                token_path: Vec::new(),
+                                snapshot_slot: result
+                                    .evaluation
+                                    .get("snapshot_slot")
+                                    .and_then(Value::as_u64),
+                                route_revision: Some(result.revision),
+                                candidate_input_raw: None,
+                                optimized_loan_raw: None,
+                                exact_output_raw: None,
+                                gross_profit_raw: None,
+                                net_profit_raw: None,
+                                price_impact_bps: None,
+                                fee_breakdown: None,
+                                stage_latency_us: Some(result.duration_us),
+                                rejection_reason: Some(stale_reason_code.to_string()),
+                                stale_classification: Some(stale_reason_code.to_string()),
+                                source: Some("scan_multi".to_string()),
+                            },
+                        );
+                    }
+                }
                 let latest_update_slot = route_latest_update_slots
                     .get(result.route_index)
                     .copied()
@@ -3111,6 +3494,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     .get(route_index)
                     .copied()
                     .unwrap_or(0);
+                let task_candidate_snapshot = if opportunity_recorder.is_enabled() {
+                    Some(candidate.clone())
+                } else {
+                    None
+                };
                 let task = QuoteTask {
                     route_index,
                     revision,
@@ -3128,6 +3516,53 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     EnqueueOutcome::Queued | EnqueueOutcome::Coalesced => {
                         curated_queued_routes.insert(route_index);
                         candidate_lifecycle.note_queued(route_index);
+                        if let Some(cand_snap) = task_candidate_snapshot {
+                            let dex_seq: Vec<String> = cand_snap
+                                .route_dexes
+                                .iter()
+                                .map(|d| (*d).to_string())
+                                .collect();
+                            let pool_seq: Vec<Pubkey> =
+                                cand_snap.route_hops.iter().map(|h| h.pool).collect();
+                            let route_id = super::super::opportunity_recorder::compute_route_id(
+                                &dex_seq,
+                                &pool_seq,
+                                &cand_snap.flash_reserve,
+                                cand_snap.route_hops.len(),
+                            );
+                            let opp_id = super::super::opportunity_recorder::compute_opportunity_id(
+                                &route_id,
+                                Some(revision),
+                                None,
+                            );
+                            opportunity_recorder.record(
+                                super::super::opportunity_recorder::OpportunityEvent {
+                                    schema_version: String::new(),
+                                    seq: 0,
+                                    unix_ns: 0,
+                                    kind: super::super::opportunity_recorder::OpportunityEventKind::CandidateEnqueued,
+                                    route_id,
+                                    opportunity_id: opp_id,
+                                    hop_count: cand_snap.route_hops.len(),
+                                    dex_sequence: dex_seq,
+                                    pool_sequence: pool_seq.iter().map(ToString::to_string).collect(),
+                                    token_path: Vec::new(),
+                                    snapshot_slot: None,
+                                    route_revision: Some(revision),
+                                    candidate_input_raw: None,
+                                    optimized_loan_raw: None,
+                                    exact_output_raw: None,
+                                    gross_profit_raw: None,
+                                    net_profit_raw: None,
+                                    price_impact_bps: None,
+                                    fee_breakdown: None,
+                                    stage_latency_us: None,
+                                    rejection_reason: None,
+                                    stale_classification: None,
+                                    source: Some("scheduler_enqueue".to_string()),
+                                },
+                            );
+                        }
                     }
                     EnqueueOutcome::Full => {
                         quote_queue_full_events = quote_queue_full_events.saturating_add(1);
@@ -3157,6 +3592,70 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             *shared_route_revisions
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = route_revisions.clone();
+            // Phase 19: proactively evict TTL-expired entries before dispatch so
+            // dead candidates never occupy scheduler capacity or distort wait p95.
+            for expired_route in quote_scheduler.sweep_expired(Instant::now()) {
+                candidate_lifecycle.note_phase(expired_route, CandidatePhase::QueueExpired);
+                harvest_accounting.note_queue_expired();
+                if opportunity_recorder.is_enabled() {
+                    if let Some(cand_snap) = candidates.get(expired_route) {
+                        let dex_seq: Vec<String> = cand_snap
+                            .route_dexes
+                            .iter()
+                            .map(|d| (*d).to_string())
+                            .collect();
+                        let pool_seq: Vec<Pubkey> =
+                            cand_snap.route_hops.iter().map(|h| h.pool).collect();
+                        let route_id = super::super::opportunity_recorder::compute_route_id(
+                            &dex_seq,
+                            &pool_seq,
+                            &cand_snap.flash_reserve,
+                            cand_snap.route_hops.len(),
+                        );
+                        let rev = route_revisions.get(expired_route).copied().unwrap_or(0);
+                        let opp_id = super::super::opportunity_recorder::compute_opportunity_id(
+                            &route_id,
+                            Some(rev),
+                            None,
+                        );
+                        opportunity_recorder.record(
+                            super::super::opportunity_recorder::OpportunityEvent {
+                                schema_version: String::new(),
+                                seq: 0,
+                                unix_ns: 0,
+                                kind: super::super::opportunity_recorder::OpportunityEventKind::OpportunityExpired,
+                                route_id,
+                                opportunity_id: opp_id,
+                                hop_count: cand_snap.route_hops.len(),
+                                dex_sequence: dex_seq,
+                                pool_sequence: pool_seq.iter().map(ToString::to_string).collect(),
+                                token_path: Vec::new(),
+                                snapshot_slot: None,
+                                route_revision: Some(rev),
+                                candidate_input_raw: None,
+                                optimized_loan_raw: None,
+                                exact_output_raw: None,
+                                gross_profit_raw: None,
+                                net_profit_raw: None,
+                                price_impact_bps: None,
+                                fee_breakdown: None,
+                                stage_latency_us: None,
+                                rejection_reason: Some("scheduler_ttl_expired".to_string()),
+                                stale_classification: Some("queue_expired".to_string()),
+                                source: Some("scheduler_sweep".to_string()),
+                            },
+                        );
+                    }
+                }
+                if accepting_live_work {
+                    dirty_routes.insert(expired_route);
+                    dirty_since
+                        .entry(expired_route)
+                        .or_insert_with(Instant::now);
+                } else {
+                    post_deadline_retry_routes.insert(expired_route);
+                }
+            }
             while quote_scheduler.can_dispatch() {
                 match quote_scheduler.pop_next(Instant::now(), &route_revisions, &in_flight_routes)
                 {
@@ -3190,6 +3689,59 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         match quote_workers.try_submit(submission) {
                             Ok(()) => {
                                 harvest_accounting.note_dispatched(route_index, dispatch_revision);
+                                if opportunity_recorder.is_enabled() {
+                                    let cand_snap = &dispatch.task.candidate;
+                                    let dex_seq: Vec<String> = cand_snap
+                                        .route_dexes
+                                        .iter()
+                                        .map(|d| (*d).to_string())
+                                        .collect();
+                                    let pool_seq: Vec<Pubkey> =
+                                        cand_snap.route_hops.iter().map(|h| h.pool).collect();
+                                    let route_id =
+                                        super::super::opportunity_recorder::compute_route_id(
+                                            &dex_seq,
+                                            &pool_seq,
+                                            &cand_snap.flash_reserve,
+                                            cand_snap.route_hops.len(),
+                                        );
+                                    let opp_id =
+                                        super::super::opportunity_recorder::compute_opportunity_id(
+                                            &route_id,
+                                            Some(dispatch_revision),
+                                            None,
+                                        );
+                                    opportunity_recorder.record(
+                                        super::super::opportunity_recorder::OpportunityEvent {
+                                            schema_version: String::new(),
+                                            seq: 0,
+                                            unix_ns: 0,
+                                            kind: super::super::opportunity_recorder::OpportunityEventKind::CandidateDispatched,
+                                            route_id,
+                                            opportunity_id: opp_id,
+                                            hop_count: cand_snap.route_hops.len(),
+                                            dex_sequence: dex_seq,
+                                            pool_sequence: pool_seq
+                                                .iter()
+                                                .map(ToString::to_string)
+                                                .collect(),
+                                            token_path: Vec::new(),
+                                            snapshot_slot: None,
+                                            route_revision: Some(dispatch_revision),
+                                            candidate_input_raw: None,
+                                            optimized_loan_raw: None,
+                                            exact_output_raw: None,
+                                            gross_profit_raw: None,
+                                            net_profit_raw: None,
+                                            price_impact_bps: None,
+                                            fee_breakdown: None,
+                                            stage_latency_us: Some(dispatch.task.scheduler_wait_us),
+                                            rejection_reason: None,
+                                            stale_classification: None,
+                                            source: Some("scheduler_dispatch".to_string()),
+                                        },
+                                    );
+                                }
                                 let was_awaiting_exact_quote = exact_evaluations
                                     .get(route_index)
                                     .and_then(|value| value.get("status"))
@@ -3795,6 +4347,26 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         "route_candidate_limit_reached",
         route_candidate_limit_reached
     );
+    put!(
+        "route_discovery_accounting",
+        serde_json::json!({
+            "pools_input": route_discovery_accounting.pools_input,
+            "pools_in_graph": route_discovery_accounting.pools_in_graph,
+            "pairs_in_graph": route_discovery_accounting.pairs_in_graph,
+            "routes_2hop_raw": route_discovery_accounting.routes_2hop_raw,
+            "routes_3hop_raw": route_discovery_accounting.routes_3hop_raw,
+            "candidates_output": route_discovery_accounting.candidates_output,
+            "limit_reached": route_discovery_accounting.limit_reached,
+            "truncation_reasons": route_discovery_accounting.truncation_reasons,
+            "distinct_first_pairs": route_discovery_accounting.routes_per_first_pair.len(),
+            "top_first_pair_route_counts": route_discovery_accounting
+                .routes_per_first_pair
+                .values()
+                .copied()
+                .collect::<Vec<usize>>(),
+            "hop_dex_appearances": route_discovery_accounting.hop_dex_appearances,
+        })
+    );
     put!("exact_evaluated_route_count", evaluated_exact_route_count);
     put!("route_checks_atomic", route_checks_atomic);
     put!(
@@ -3935,6 +4507,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!(
         "quote_results_accepted_by_newer_snapshot_slot",
         quote_results_accepted_by_newer_snapshot_slot
+    );
+    put!(
+        "quote_results_accepted_by_certified_snapshot",
+        quote_results_accepted_by_certified_snapshot
+    );
+    put!(
+        "phase8_immutable_snapshot_metrics",
+        super::super::immutable_snapshot::global_phase8_metrics().summary()
     );
     put!("stale_quote_results_discarded", stale_quote_results);
     put!("stale_quote_routes_remaining", stale_quote_routes.len());
@@ -4414,6 +4994,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         "quote_results_accepted_by_newer_snapshot_slot",
         quote_results_accepted_by_newer_snapshot_slot
     );
+    put!(
+        "quote_results_accepted_by_certified_snapshot",
+        quote_results_accepted_by_certified_snapshot
+    );
+    put!(
+        "phase8_immutable_snapshot_metrics",
+        super::super::immutable_snapshot::global_phase8_metrics().summary()
+    );
     put!("stale_quote_results_discarded", stale_quote_results);
     put!(
         "quote_worker_in_flight_routes_at_shutdown",
@@ -4504,6 +5092,97 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             crate::scanner::pricing::run_fee_diagnostic_probe(&rpc_urls, &probe_sets)
         );
     }
+    // Phase 6: independent fee telemetry is always observable in the report,
+    // even when the diagnostic probe itself is disabled.
+    put!(
+        "priority_fee_telemetry",
+        crate::scanner::pricing::priority_fee_telemetry_summary()
+    );
+    put!(
+        "targeted_account_recovery",
+        super::super::recovery::global_recovery_telemetry().summary()
+    );
+    put!(
+        "negative_account_cache",
+        super::super::recovery::global_negative_cache().summary()
+    );
+    let recorder_path = opportunity_recorder
+        .output_path()
+        .map(std::path::PathBuf::from);
+    let recorder_summary = opportunity_recorder.flush_and_shutdown();
+    put!("opportunity_recorder", recorder_summary);
+    if let Some(ref rec_path) = recorder_path {
+        if let Ok(events) = super::super::opportunity_recorder::read_events_jsonl(rec_path) {
+            let replay = super::super::opportunity_recorder::replay_events(&events);
+            put!("opportunity_replay", serde_json::json!(replay));
+        }
+    }
+    {
+        let discovered_2hop = candidates
+            .iter()
+            .filter(|c| c.route_hops.len() == 2)
+            .count();
+        let discovered_3hop = candidates
+            .iter()
+            .filter(|c| c.route_hops.len() >= 3)
+            .count();
+        put!(
+            "route_funnel_by_hop_count",
+            serde_json::json!({
+                "2_hop": {
+                    "discovered": discovered_2hop,
+                },
+                "3_hop": {
+                    "discovered": discovered_3hop,
+                }
+            })
+        );
+    }
+    // Final Phase: independent Account Integrity Auditor, Snapshot Certification,
+    // AccountStore ordering stats, and WS subscription registry summary.
+    let ordering_stats = account_store.ordering_stats();
+    put!(
+        "account_store_ordering",
+        serde_json::json!({
+            "applied_updates": ordering_stats.applied_updates,
+            "duplicate_updates_ignored": ordering_stats.duplicate_updates_ignored,
+            "out_of_order_updates_ignored": ordering_stats.out_of_order_updates_ignored,
+            "fork_rejections": ordering_stats.fork_rejections,
+            "cross_provider_conflicts": ordering_stats.cross_provider_conflicts,
+        })
+    );
+    {
+        let mut reg_total = 0usize;
+        let mut reg_with_binding_id = 0usize;
+        let mut reg_with_wire_id = 0usize;
+        let mut reg_by_state = std::collections::BTreeMap::<&'static str, usize>::new();
+        for feed in &feeds {
+            for entry in feed.subscription_registry_entries() {
+                reg_total += 1;
+                if entry.session_binding_id.is_some() {
+                    reg_with_binding_id += 1;
+                }
+                if entry.wire_subscription_id.is_some() {
+                    reg_with_wire_id += 1;
+                }
+                *reg_by_state.entry(entry.feed_state.as_str()).or_insert(0) += 1;
+            }
+        }
+        put!(
+            "ws_subscription_registry_summary",
+            serde_json::json!({
+                "total_registered": reg_total,
+                "with_session_binding_id": reg_with_binding_id,
+                "with_wire_subscription_id": reg_with_wire_id,
+                "wire_subscription_id_note": "solana_client::nonblocking::pubsub_client hides raw JSON-RPC wire subscription ids; local monotonic session_binding_id tracks each ACKed subscription per session epoch",
+                "feed_state_counts": reg_by_state,
+            })
+        );
+    }
+    put!(
+        "account_integrity_audit",
+        super::super::integrity::global_auditor().summary_json()
+    );
     put!("positive_candidate_count", positive_candidate_count);
     put!(
         "positive_selected_route_identity_count",

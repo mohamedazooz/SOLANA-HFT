@@ -1133,6 +1133,20 @@ impl DexAdapter for RaydiumClmmAdapter {
         )
         .map_err(ArbError::from)?;
 
+        // RC-07: the walk may stop at the sqrt-price limit with input
+        // unconsumed. Exact-in quotes must fail closed on a partial fill
+        // instead of reporting the full requested input as consumed.
+        let consumed_pool = if zero_for_one {
+            outcome.amount_0
+        } else {
+            outcome.amount_1
+        };
+        if consumed_pool != amount_pool {
+            return Err(ArbError::Protocol(format!(
+                "pool {pool}: CLMM exact-in partial fill consumed {consumed_pool} of {amount_pool} pool input units at price limit"
+            )));
+        }
+
         let gross_out = if zero_for_one {
             outcome.amount_1
         } else {

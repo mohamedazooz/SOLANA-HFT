@@ -1,0 +1,122 @@
+{
+  "runA-curated": {
+    "monitored_pools": 140,
+    "candidates_discovered": 58,
+    "discovered_by_hop": {
+      "2_hop": {
+        "discovered": 56
+      },
+      "3_hop": {
+        "discovered": 2
+      }
+    },
+    "harvested": 54,
+    "accepted": 46,
+    "stale_discarded": 8,
+    "exact_quotes_completed": 19,
+    "snapshot_rejected": 27,
+    "guard_captured": 49,
+    "guard_certified": 48,
+    "guard_eq_started": 48,
+    "guard_eq_completed": 48,
+    "two_hop_certified": 45,
+    "three_hop_certified": 3,
+    "scheduler_enqueued_by_hop": {
+      "2_hop": 161,
+      "3_hop": 3
+    },
+    "scheduler_consumed_by_hop": {
+      "2_hop": 55,
+      "3_hop": 3
+    },
+    "scheduler_borrowed_by_hop": {
+      "2_hop": 55,
+      "3_hop": 0
+    },
+    "fee_complete_events": 0,
+    "fee_incomplete_events": 46,
+    "gross_positive": 0,
+    "net_positive": 0,
+    "qualified": 0
+  },
+  "runB-targeted": {
+    "monitored_pools": 9258,
+    "candidates_discovered": 154,
+    "discovered_by_hop": {
+      "2_hop": {
+        "discovered": 148
+      },
+      "3_hop": {
+        "discovered": 6
+      }
+    },
+    "harvested": 249,
+    "accepted": 184,
+    "stale_discarded": 65,
+    "exact_quotes_completed": 51,
+    "snapshot_rejected": 133,
+    "guard_captured": 144,
+    "guard_certified": 144,
+    "guard_eq_started": 144,
+    "guard_eq_completed": 144,
+    "two_hop_certified": 140,
+    "three_hop_certified": 4,
+    "scheduler_enqueued_by_hop": {
+      "2_hop": 971,
+      "3_hop": 10
+    },
+    "scheduler_consumed_by_hop": {
+      "2_hop": 245,
+      "3_hop": 4
+    },
+    "scheduler_borrowed_by_hop": {
+      "2_hop": 245,
+      "3_hop": 0
+    },
+    "fee_complete_events": 0,
+    "fee_incomplete_events": 184,
+    "gross_positive": 0,
+    "net_positive": 0,
+    "qualified": 0
+  },
+  "runC-targeted": {
+    "monitored_pools": 9258,
+    "candidates_discovered": 151,
+    "discovered_by_hop": {
+      "2_hop": {
+        "discovered": 145
+      },
+      "3_hop": {
+        "discovered": 6
+      }
+    },
+    "harvested": 180,
+    "accepted": 139,
+    "stale_discarded": 41,
+    "exact_quotes_completed": 35,
+    "snapshot_rejected": 104,
+    "guard_captured": 113,
+    "guard_certified": 112,
+    "guard_eq_started": 112,
+    "guard_eq_completed": 112,
+    "two_hop_certified": 111,
+    "three_hop_certified": 1,
+    "scheduler_enqueued_by_hop": {
+      "2_hop": 469,
+      "3_hop": 2
+    },
+    "scheduler_consumed_by_hop": {
+      "2_hop": 179,
+      "3_hop": 1
+    },
+    "scheduler_borrowed_by_hop": {
+      "2_hop": 179,
+      "3_hop": 0
+    },
+    "fee_complete_events": 0,
+    "fee_incomplete_events": 139,
+    "gross_positive": 0,
+    "net_positive": 0,
+    "qualified": 0
+  }
+}

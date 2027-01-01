@@ -1,0 +1,146 @@
+{
+  "method": "offline admission analysis of recorded Phase 19 completed evaluations; MAX_PRICE_IMPACT_BPS unchanged (50)",
+  "caveats": [
+    "Recorded quotes were sized under the live 50 bps cap; thresholds above 50 bps cannot admit unrecorded candidates in this dataset (live re-sizing would shrink loan amounts and change outputs).",
+    "Phase 19 recorder dropped price_impact/output on event records (fixed Phase 21); impacts here come from run-report latest-per-route evaluations only.",
+    "Phase 20 verified all 44 Phase 19 completed quotes were gross-negative, so no threshold admits a gross-positive recorded quote."
+  ],
+  "recorded_completed_evaluations": [
+    {
+      "run": "runA-curated",
+      "status": "no_positive_size_after_modeled_costs",
+      "route_price_impact_bps": 14,
+      "max_price_impact_bps": 0,
+      "gross_profit_raw": -1338,
+      "net_profit_raw": null,
+      "costs_complete": false,
+      "loan_amount_raw": "1000000",
+      "output_raw": "998672"
+    },
+    {
+      "run": "runB-targeted",
+      "status": "no_positive_size_after_modeled_costs",
+      "route_price_impact_bps": 135,
+      "max_price_impact_bps": 12,
+      "gross_profit_raw": -6423,
+      "net_profit_raw": null,
+      "costs_complete": false,
+      "loan_amount_raw": "1000000",
+      "output_raw": "993587"
+    },
+    {
+      "run": "runB-targeted",
+      "status": "no_positive_size_after_modeled_costs",
+      "route_price_impact_bps": 3,
+      "max_price_impact_bps": 0,
+      "gross_profit_raw": -292,
+      "net_profit_raw": null,
+      "costs_complete": false,
+      "loan_amount_raw": "1000000",
+      "output_raw": "999718"
+    },
+    {
+      "run": "runB-targeted",
+      "status": "no_positive_size_after_modeled_costs",
+      "route_price_impact_bps": 49,
+      "max_price_impact_bps": 0,
+      "gross_profit_raw": -4531,
+      "net_profit_raw": -109531,
+      "costs_complete": true,
+      "loan_amount_raw": "1000000",
+      "output_raw": "995479"
+    },
+    {
+      "run": "runC-targeted",
+      "status": "no_positive_size_after_modeled_costs",
+      "route_price_impact_bps": 5,
+      "max_price_impact_bps": 0,
+      "gross_profit_raw": -684332,
+      "net_profit_raw": -789332,
+      "costs_complete": true,
+      "loan_amount_raw": "1000000",
+      "output_raw": "315678"
+    },
+    {
+      "run": "runC-targeted",
+      "status": "no_positive_size_after_modeled_costs",
+      "route_price_impact_bps": 135,
+      "max_price_impact_bps": 12,
+      "gross_profit_raw": -6423,
+      "net_profit_raw": -36423,
+      "costs_complete": true,
+      "loan_amount_raw": "1000000",
+      "output_raw": "993587"
+    },
+    {
+      "run": "runC-targeted",
+      "status": "no_positive_size_after_modeled_costs",
+      "route_price_impact_bps": 3,
+      "max_price_impact_bps": 0,
+      "gross_profit_raw": -292,
+      "net_profit_raw": -105292,
+      "costs_complete": true,
+      "loan_amount_raw": "1000000",
+      "output_raw": "999718"
+    },
+    {
+      "run": "runC-targeted",
+      "status": "no_positive_size_after_modeled_costs",
+      "route_price_impact_bps": 16,
+      "max_price_impact_bps": 4,
+      "gross_profit_raw": -515627,
+      "net_profit_raw": null,
+      "costs_complete": false,
+      "loan_amount_raw": "9242383",
+      "output_raw": "8726848"
+    },
+    {
+      "run": "runC-targeted",
+      "status": "no_positive_size_after_modeled_costs",
+      "route_price_impact_bps": 281,
+      "max_price_impact_bps": 0,
+      "gross_profit_raw": -1154,
+      "net_profit_raw": -106154,
+      "costs_complete": true,
+      "loan_amount_raw": "1000000",
+      "output_raw": "998856"
+    }
+  ],
+  "sensitivity": [
+    {
+      "max_price_impact_bps": 25,
+      "recorded_quotes_admitted": 5,
+      "gross_positive": 0,
+      "fee_complete": 2,
+      "fee_complete_net_positive": 0,
+      "best_gross_raw": -292
+    },
+    {
+      "max_price_impact_bps": 50,
+      "recorded_quotes_admitted": 6,
+      "gross_positive": 0,
+      "fee_complete": 3,
+      "fee_complete_net_positive": 0,
+      "best_gross_raw": -292
+    },
+    {
+      "max_price_impact_bps": 75,
+      "recorded_quotes_admitted": 6,
+      "gross_positive": 0,
+      "fee_complete": 3,
+      "fee_complete_net_positive": 0,
+      "best_gross_raw": -292
+    },
+    {
+      "max_price_impact_bps": 100,
+      "recorded_quotes_admitted": 6,
+      "gross_positive": 0,
+      "fee_complete": 3,
+      "fee_complete_net_positive": 0,
+      "best_gross_raw": -292
+    }
+  ],
+  "phase19_aggregate_completed_quotes": 44,
+  "phase19_aggregate_gross_positive": 0,
+  "phase19_aggregate_fee_complete": 15
+}

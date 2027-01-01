@@ -18,6 +18,21 @@ const CLOCK_SYSVAR_ID: Pubkey =
 
 pub mod reconcile;
 
+/// Ordering telemetry counters recorded by [`AccountStore`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AccountStoreOrderingStats {
+    /// Updates accepted and applied to the store.
+    pub applied_updates: u64,
+    /// Same-slot identical or older-version updates safely ignored.
+    pub duplicate_updates_ignored: u64,
+    /// Out-of-order (lower-slot) updates safely ignored without overwriting newer state.
+    pub out_of_order_updates_ignored: u64,
+    /// Same-provider deep rewind fork rejections.
+    pub fork_rejections: u64,
+    /// Same-slot cross-provider byte/owner conflicts.
+    pub cross_provider_conflicts: u64,
+}
+
 /// Canonical store of account snapshots with fork guard and uncertainty flag.
 pub struct AccountStore {
     snapshots: RwLock<HashMap<Pubkey, AccountSnapshot>>,
@@ -25,11 +40,22 @@ pub struct AccountStore {
     uncertain_reason: Mutex<Option<String>>,
     head_slot: AtomicU64,
     live_feed_active: AtomicBool,
+    applied_updates: AtomicU64,
+    duplicate_updates_ignored: AtomicU64,
+    out_of_order_updates_ignored: AtomicU64,
+    fork_rejections: AtomicU64,
+    cross_provider_conflicts: AtomicU64,
 }
 
 enum ApplyRejection {
     Fork { key: Pubkey, from: u64, to: u64 },
     CrossProviderConflict { key: Pubkey, slot: u64 },
+}
+
+enum ApplyOutcome {
+    Applied,
+    DuplicateIgnored,
+    OutOfOrderIgnored,
 }
 
 impl Default for AccountStore {
@@ -56,6 +82,22 @@ impl AccountStore {
             uncertain_reason: Mutex::new(None),
             head_slot: AtomicU64::new(0),
             live_feed_active: AtomicBool::new(false),
+            applied_updates: AtomicU64::new(0),
+            duplicate_updates_ignored: AtomicU64::new(0),
+            out_of_order_updates_ignored: AtomicU64::new(0),
+            fork_rejections: AtomicU64::new(0),
+            cross_provider_conflicts: AtomicU64::new(0),
+        }
+    }
+
+    /// Snapshot of monotonic update-ordering telemetry counters.
+    pub fn ordering_stats(&self) -> AccountStoreOrderingStats {
+        AccountStoreOrderingStats {
+            applied_updates: self.applied_updates.load(Ordering::Acquire),
+            duplicate_updates_ignored: self.duplicate_updates_ignored.load(Ordering::Acquire),
+            out_of_order_updates_ignored: self.out_of_order_updates_ignored.load(Ordering::Acquire),
+            fork_rejections: self.fork_rejections.load(Ordering::Acquire),
+            cross_provider_conflicts: self.cross_provider_conflicts.load(Ordering::Acquire),
         }
     }
 
@@ -237,7 +279,7 @@ impl AccountStore {
         store: &mut HashMap<Pubkey, AccountSnapshot>,
         update: AccountUpdate,
         max_slot: &mut u64,
-    ) -> Result<(), ApplyRejection> {
+    ) -> Result<ApplyOutcome, ApplyRejection> {
         let key = update.pubkey;
         match store.entry(key) {
             Entry::Occupied(mut occ) => {
@@ -253,7 +295,7 @@ impl AccountStore {
                         || update.received_at_ns <= existing.received_at_ns
                         || gap <= Self::RPC_SLOT_LAG_TOLERANCE
                     {
-                        return Ok(());
+                        return Ok(ApplyOutcome::OutOfOrderIgnored);
                     }
                     return Err(ApplyRejection::Fork {
                         key,
@@ -264,11 +306,11 @@ impl AccountStore {
                 if update.slot == existing.slot.0 {
                     if update.provider == existing.provider {
                         if !Self::same_provider_tie_break(existing, &update) {
-                            return Ok(());
+                            return Ok(ApplyOutcome::DuplicateIgnored);
                         }
                     } else {
                         match Self::merge_same_slot_cross_provider(existing, &update) {
-                            Ok(false) => return Ok(()),
+                            Ok(false) => return Ok(ApplyOutcome::DuplicateIgnored),
                             Ok(true) => {}
                             Err(_) => {
                                 return Err(ApplyRejection::CrossProviderConflict {
@@ -287,7 +329,7 @@ impl AccountStore {
                 vac.insert(update.into_snapshot());
             }
         }
-        Ok(())
+        Ok(ApplyOutcome::Applied)
     }
 
     /// Apply a batch of updates under a single write lock and head-slot update.
@@ -296,6 +338,9 @@ impl AccountStore {
             return Err(ArbError::State(StateError::Uncertain));
         }
         let mut max_slot = 0u64;
+        let mut applied = 0u64;
+        let mut dup_ignored = 0u64;
+        let mut ooo_ignored = 0u64;
         let rejection = {
             let mut store = self
                 .snapshots
@@ -303,19 +348,40 @@ impl AccountStore {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut rejection = None;
             for update in updates {
-                if let Err(err) = Self::apply_locked(&mut store, update, &mut max_slot) {
-                    rejection = Some(err);
-                    break;
+                match Self::apply_locked(&mut store, update, &mut max_slot) {
+                    Ok(ApplyOutcome::Applied) => applied = applied.saturating_add(1),
+                    Ok(ApplyOutcome::DuplicateIgnored) => {
+                        dup_ignored = dup_ignored.saturating_add(1);
+                    }
+                    Ok(ApplyOutcome::OutOfOrderIgnored) => {
+                        ooo_ignored = ooo_ignored.saturating_add(1);
+                    }
+                    Err(err) => {
+                        rejection = Some(err);
+                        break;
+                    }
                 }
             }
             rejection
         };
+        if applied > 0 {
+            self.applied_updates.fetch_add(applied, Ordering::AcqRel);
+        }
+        if dup_ignored > 0 {
+            self.duplicate_updates_ignored
+                .fetch_add(dup_ignored, Ordering::AcqRel);
+        }
+        if ooo_ignored > 0 {
+            self.out_of_order_updates_ignored
+                .fetch_add(ooo_ignored, Ordering::AcqRel);
+        }
         if max_slot > 0 {
             self.head_slot.fetch_max(max_slot, Ordering::AcqRel);
         }
         if let Some(err) = rejection {
             match err {
                 ApplyRejection::Fork { key, from, to } => {
+                    self.fork_rejections.fetch_add(1, Ordering::AcqRel);
                     self.mark_uncertain(format!("fork: {key} regressed from slot {from} to {to}"));
                     return Err(ArbError::State(StateError::ForkDetected {
                         key: key.to_string(),
@@ -324,6 +390,7 @@ impl AccountStore {
                     }));
                 }
                 ApplyRejection::CrossProviderConflict { key, slot } => {
+                    self.cross_provider_conflicts.fetch_add(1, Ordering::AcqRel);
                     self.mark_uncertain(format!(
                         "same-slot multi-provider conflict for {key} at slot {slot}"
                     ));
@@ -1889,5 +1956,25 @@ mod tests {
         ));
         assert!(store.is_uncertain());
         assert_eq!(store.head_slot(), 60);
+        let stats = store.ordering_stats();
+        assert_eq!(stats.fork_rejections, 1);
+        assert!(stats.applied_updates >= 3);
+    }
+
+    #[test]
+    fn fault_injection_ordering_stats_track_duplicates_and_out_of_order() {
+        let store = AccountStore::new();
+        let key = Pubkey::new_unique();
+        let u1 = update(key, 100, 1);
+        store.apply(u1.clone()).unwrap();
+        // Same slot + same timestamp/write_version => duplicate ignored.
+        store.apply(u1).unwrap();
+        // Older slot within lag window => out-of-order ignored, slot 100 preserved.
+        store.apply(update(key, 95, 2)).unwrap();
+        assert_eq!(store.get(&key).unwrap().slot, Slot(100));
+        let stats = store.ordering_stats();
+        assert_eq!(stats.applied_updates, 1);
+        assert_eq!(stats.duplicate_updates_ignored, 1);
+        assert_eq!(stats.out_of_order_updates_ignored, 1);
     }
 }

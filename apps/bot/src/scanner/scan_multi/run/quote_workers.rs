@@ -179,7 +179,7 @@ pub(super) fn start_quote_workers(
         let shared_route_revisions = Arc::clone(&shared_route_revisions);
         let jobs_started = Arc::clone(&jobs_started);
         let jobs_completed = Arc::clone(&jobs_completed);
-        let stale_cancellations = Arc::clone(&stale_cancellations);
+        let _stale_cancellations = Arc::clone(&stale_cancellations);
         let active_busy_ns = Arc::clone(&active_busy_ns);
         let worker = std::thread::Builder::new()
             .name(format!("solana-hft-quote-{worker_index}"))
@@ -201,24 +201,20 @@ pub(super) fn start_quote_workers(
                     // cancelling here saves the RPC seconds. Synthesized
                     // as a fast-reject so it never pollutes genuine
                     // latency samples or AIMD.
-                    let revision_current = {
+                    // Phase 8: Do NOT cancel queued tasks purely because the live
+                    // mutable route revision advanced before capture. The worker
+                    // will capture a fresh immutable snapshot and certify it.
+                    let _revision_advanced_before_capture = {
                         let shared = shared_route_revisions
                             .read()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        task_revision_is_current(&shared, task.route_index, task.revision)
+                        !task_revision_is_current(&shared, task.route_index, task.revision)
                     };
-                    let evaluation = if !revision_current {
-                        stale_cancellations.fetch_add(1, Ordering::Relaxed);
-                        serde_json::json!({
-                            "status": "quote_rejected",
-                            "fast_reject": true,
-                            "rejection_code": "stale_revision_cancelled",
-                            "loan_mint": task.candidate.loan_mint,
-                            "pool_a": task.candidate.pool_a,
-                            "pool_b": task.candidate.pool_b,
-                            "reason": "route revision advanced before worker execution; cancelled without RPC snapshot fetch"
-                        })
-                    } else {
+                    if _revision_advanced_before_capture {
+                        super::super::immutable_snapshot::global_phase8_metrics()
+                            .record_revision_advanced_after_capture();
+                    }
+                    let evaluation = {
                     // A panic inside one evaluation must not kill the worker
                     // thread and strand its route in-flight forever: recover
                     // and synthesize a rejection the harvest loop classifies.
@@ -244,8 +240,10 @@ pub(super) fn start_quote_workers(
                             // so latency accounting never mixes these
                             // microsecond fast-rejects with genuine quotes.
                             let fast_reject = reason.contains("live account state is uncertain");
+                            let rejection_code = arb_errors::classify_rejection_text(&reason).code;
                             serde_json::json!({
                                 "status": "quote_rejected",
+                                "rejection_code": rejection_code,
                                 "fast_reject": fast_reject,
                                 "loan_mint": task.candidate.loan_mint,
                                 "pool_a": task.candidate.pool_a,
@@ -455,20 +453,41 @@ pub(super) fn quote_result_is_current(
 pub(super) enum QuoteResultFreshness {
     CurrentRevision,
     NewerCoherentSnapshot,
+    /// Phase 8: a certified immutable snapshot remains valid for Exact Quote
+    /// even if the live mutable WS store revision advanced after capture.
+    CertifiedImmutableSnapshot,
 }
 
-/// Accept a changed-revision quote only if it uses one coherent HTTP snapshot
-/// strictly newer than every WebSocket update observed for that route.
-pub(super) fn quote_result_freshness(
+/// Accept a changed-revision quote if it is a certified immutable snapshot
+/// (Phase 8: live revision advancement after capture does NOT invalidate it)
+/// or if it uses one coherent HTTP snapshot strictly newer than every
+/// WebSocket update observed for that route.
+pub(super) fn quote_result_freshness_with_certification(
     route_revisions: &[u64],
     latest_update_slots: &[u64],
     route_index: usize,
     result_revision: u64,
     result_quote_slot: Option<u64>,
     all_quote_accounts_same_slot: Option<bool>,
+    snapshot_certified: bool,
 ) -> Option<QuoteResultFreshness> {
     if quote_result_is_current(route_revisions, route_index, result_revision) {
         return Some(QuoteResultFreshness::CurrentRevision);
+    }
+
+    // RC-04: a certified snapshot is coherent at its own slot, but must not
+    // be accepted once a strictly newer live update for this route is known.
+    // Require a known quote slot >= the latest observed update slot; a
+    // missing slot or an older quote falls through to the rejection below.
+    if snapshot_certified && all_quote_accounts_same_slot == Some(true) {
+        if let (Some(quote_slot), Some(latest)) = (
+            result_quote_slot,
+            latest_update_slots.get(route_index).copied(),
+        ) {
+            if quote_slot >= latest {
+                return Some(QuoteResultFreshness::CertifiedImmutableSnapshot);
+            }
+        }
     }
 
     let latest_update_slot = latest_update_slots.get(route_index).copied()?;
@@ -478,6 +497,27 @@ pub(super) fn quote_result_freshness(
     } else {
         None
     }
+}
+
+/// Legacy wrapper preserving existing test call sites.
+#[allow(dead_code)]
+pub(super) fn quote_result_freshness(
+    route_revisions: &[u64],
+    latest_update_slots: &[u64],
+    route_index: usize,
+    result_revision: u64,
+    result_quote_slot: Option<u64>,
+    all_quote_accounts_same_slot: Option<bool>,
+) -> Option<QuoteResultFreshness> {
+    quote_result_freshness_with_certification(
+        route_revisions,
+        latest_update_slots,
+        route_index,
+        result_revision,
+        result_quote_slot,
+        all_quote_accounts_same_slot,
+        false,
+    )
 }
 
 pub(super) fn record_route_update_slots<I>(
@@ -524,5 +564,82 @@ mod tests {
         // freshness remains the correctness gate).
         assert!(task_revision_is_current(&shared, 99, 1));
         assert!(task_revision_is_current(&[], 0, 0));
+    }
+
+    #[test]
+    fn phase8_certified_immutable_snapshot_survives_live_revision_advance() {
+        let revisions = vec![5u64, 10u64];
+        let latest_update_slots = vec![100u64, 100u64];
+
+        // Uncertified result with stale revision and same-or-lower slot is rejected.
+        assert_eq!(
+            quote_result_freshness_with_certification(
+                &revisions,
+                &latest_update_slots,
+                0,
+                3, // revision advanced from 3 -> 5
+                Some(100),
+                Some(true),
+                false,
+            ),
+            None
+        );
+
+        // Certified immutable snapshot with coherent accounts IS ACCEPTED even when
+        // live revision advanced after capture (3 -> 5) and slot == latest_update_slot!
+        assert_eq!(
+            quote_result_freshness_with_certification(
+                &revisions,
+                &latest_update_slots,
+                0,
+                3,
+                Some(100),
+                Some(true),
+                true,
+            ),
+            Some(QuoteResultFreshness::CertifiedImmutableSnapshot)
+        );
+
+        // RC-04 regression: certified snapshot strictly older than the latest
+        // live update (99 < 100) must NOT be accepted as current.
+        assert_eq!(
+            quote_result_freshness_with_certification(
+                &revisions,
+                &latest_update_slots,
+                0,
+                3,
+                Some(99),
+                Some(true),
+                true,
+            ),
+            None
+        );
+        // RC-04 regression: certified snapshot with no known quote slot fails closed.
+        assert_eq!(
+            quote_result_freshness_with_certification(
+                &revisions,
+                &latest_update_slots,
+                0,
+                3,
+                None,
+                Some(true),
+                true,
+            ),
+            None
+        );
+
+        // Certified snapshot with incoherent accounts (all_same_slot=false) is STILL rejected!
+        assert_eq!(
+            quote_result_freshness_with_certification(
+                &revisions,
+                &latest_update_slots,
+                0,
+                3,
+                Some(100),
+                Some(false),
+                true,
+            ),
+            None
+        );
     }
 }

@@ -1,0 +1,21 @@
+{
+  "runA-curated": {
+    "loan_amount_distribution_latest_per_route": {},
+    "note": "per-candidate evaluation_budget/selection_reason are emitted by the sizing layer; see report final report for code-level evidence"
+  },
+  "runB-targeted": {
+    "loan_amount_distribution_latest_per_route": {
+      "1000000": 9,
+      "1031768": 1,
+      "1000119": 1
+    },
+    "note": "per-candidate evaluation_budget/selection_reason are emitted by the sizing layer; see report final report for code-level evidence"
+  },
+  "runC-targeted": {
+    "loan_amount_distribution_latest_per_route": {
+      "1000000": 7,
+      "1000817": 1
+    },
+    "note": "per-candidate evaluation_budget/selection_reason are emitted by the sizing layer; see report final report for code-level evidence"
+  }
+}

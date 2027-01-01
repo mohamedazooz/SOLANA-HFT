@@ -202,6 +202,7 @@ fn swap_permitted(state: &AmmInfoState, now_unix_timestamp: i64) -> ArbResult<()
 fn token_account_amount(
     snap: &AccountSnapshot,
     expected_mint: &Pubkey,
+    expected_authority: &Pubkey,
     what: &str,
 ) -> ArbResult<u64> {
     if snap.owner != SPL_TOKEN_PROGRAM_ID {
@@ -210,10 +211,17 @@ fn token_account_amount(
             snap.pubkey, snap.owner
         ))));
     }
-    if snap.data.len() < 72 {
-        return Err(ArbError::Decode(DecodeError::TooShort {
-            need: 72,
-            got: snap.data.len(),
+    // Phase 21 P1-8: classic SPL token accounts are exactly 165 bytes;
+    // shorter (truncated) or longer (Token-2022-sized) data under the
+    // classic program owner is not a vault we can trust amounts from.
+    if snap.data.len() != 165 {
+        return Err(ArbError::Decode(DecodeError::Malformed {
+            field: "token_account",
+            reason: format!(
+                "{what} {} account length {} is not the classic SPL token account length 165",
+                snap.pubkey,
+                snap.data.len()
+            ),
         }));
     }
     let mint = read_pubkey(&snap.data, 0)?;
@@ -222,6 +230,22 @@ fn token_account_amount(
             "{what} {} mint {mint} does not match expected mint {expected_mint}",
             snap.pubkey
         )));
+    }
+    // Phase 21 P1-8: the vault authority must be the AMM authority PDA and
+    // the account must be Initialized (state byte 108 == 1), not Frozen (2)
+    // or Uninitialized (0).
+    let authority = read_pubkey(&snap.data, 32)?;
+    if &authority != expected_authority {
+        return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+            "{what} {} authority {authority} does not match AMM authority {expected_authority}",
+            snap.pubkey
+        ))));
+    }
+    if snap.data[108] != 1 {
+        return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+            "{what} {} account state {} is not Initialized(1)",
+            snap.pubkey, snap.data[108]
+        ))));
     }
     read_u64(&snap.data, 64)
 }
@@ -288,6 +312,16 @@ impl AmmV4Adapter {
                 snap.owner
             ))));
         }
+        // Phase 21 P1-8: classic SPL mints are exactly 82 bytes.
+        if snap.data.len() != 82 {
+            return Err(ArbError::Decode(DecodeError::Malformed {
+                field: "mint",
+                reason: format!(
+                    "mint {mint} account length {} is not the classic SPL mint length 82",
+                    snap.data.len()
+                ),
+            }));
+        }
         match snap.data.get(45) {
             Some(&1) => Ok(()),
             _ => Err(ArbError::Risk(RiskRejection::PoolState(format!(
@@ -299,6 +333,16 @@ impl AmmV4Adapter {
     fn load_quote_context(&self, pool: &Pubkey, view: &SnapshotView) -> ArbResult<QuoteContext> {
         view.coherent(self.max_slot_skew)?;
         let state = self.decode_pool_snapshot(view.require(pool)?)?;
+        // Phase 21 P1-8: the stored nonce must be the canonical AMM
+        // authority bump on the quote path too (previously checked only
+        // when building the swap instruction).
+        let (_, canonical_bump) = Pubkey::find_program_address(&[AUTHORITY_SEED], &self.program_id);
+        if state.nonce != u64::from(canonical_bump) {
+            return Err(ArbError::Protocol(format!(
+                "pool {pool}: stored nonce {} does not match canonical authority bump {canonical_bump}",
+                state.nonce
+            )));
+        }
         swap_permitted(&state, view.clock.unix_timestamp)?;
         if state.coin_vault_mint == state.pc_vault_mint {
             return Err(ArbError::Protocol(format!(
@@ -310,11 +354,13 @@ impl AmmV4Adapter {
         let coin_vault_amount = token_account_amount(
             view.require(&state.coin_vault)?,
             &state.coin_vault_mint,
+            &self.authority,
             "coin vault",
         )?;
         let pc_vault_amount = token_account_amount(
             view.require(&state.pc_vault)?,
             &state.pc_vault_mint,
+            &self.authority,
             "pc vault",
         )?;
         // `calc_total_without_take_pnl_no_orderbook`: checked subtractions.
@@ -584,12 +630,17 @@ impl DexAdapter for AmmV4Adapter {
         let coin_amount = token_account_amount(
             view.get(&state.coin_vault)?,
             &state.coin_vault_mint,
+            &self.authority,
             "coin vault",
         )
         .ok()?;
-        let pc_amount =
-            token_account_amount(view.get(&state.pc_vault)?, &state.pc_vault_mint, "pc vault")
-                .ok()?;
+        let pc_amount = token_account_amount(
+            view.get(&state.pc_vault)?,
+            &state.pc_vault_mint,
+            &self.authority,
+            "pc vault",
+        )
+        .ok()?;
         let coin_reserve = coin_amount.checked_sub(state.need_take_pnl_coin)?;
         let pc_reserve = pc_amount.checked_sub(state.need_take_pnl_pc)?;
         let (input, output) = if swap_for_y.0 {
@@ -759,10 +810,14 @@ mod tests {
         data
     }
 
-    fn token_account_bytes(mint: &Pubkey, amount: u64) -> Vec<u8> {
+    fn token_account_bytes(mint: &Pubkey, amount: u64, authority: &Pubkey) -> Vec<u8> {
         let mut data = vec![0u8; 165];
         put_pubkey(&mut data, 0, mint);
+        // Phase 21 P1-8: vault hygiene now requires the AMM authority PDA
+        // at offset 32 and Initialized state (byte 108 == 1).
+        put_pubkey(&mut data, 32, authority);
         put_u64(&mut data, 64, amount);
+        data[108] = 1;
         data
     }
 
@@ -815,12 +870,12 @@ mod tests {
             snap(
                 coin_vault,
                 SPL_TOKEN_PROGRAM_ID,
-                token_account_bytes(&coin, 1_000_000),
+                token_account_bytes(&coin, 1_000_000, &adapter.authority),
             ),
             snap(
                 pc_vault,
                 SPL_TOKEN_PROGRAM_ID,
-                token_account_bytes(&pc, 2_000_000),
+                token_account_bytes(&pc, 2_000_000, &adapter.authority),
             ),
         ];
         Fixture {
@@ -923,6 +978,38 @@ mod tests {
         assert_eq!(quote.protocol_fee, 0);
         // Fee is 33.3% (1 of 3 raw units), but pure curve spot move on 2 units is 0 bps.
         assert_eq!(quote.price_impact_bps, Some(0));
+    }
+
+    #[test]
+    fn phase21_vault_wrong_authority_and_frozen_state_reject() {
+        // Phase 21 P1-8 regression: a vault whose authority is not the AMM
+        // authority PDA, or whose account state is Frozen, must never
+        // contribute a reserve amount to a quote.
+        let fx = fixture(STATUS_SWAP_ONLY, 0);
+        let mut entries = fx.entries.clone();
+        entries[3].1.data = Arc::from(token_account_bytes(
+            &fx.coin,
+            1_000_000,
+            &Pubkey::new_unique(),
+        ));
+        let view = view_of(entries);
+        let err = fx
+            .adapter
+            .quote_exact_in(&fx.pool, &view, 10_000, SwapForY::X_TO_Y)
+            .expect_err("wrong vault authority must reject");
+        assert!(err.to_string().contains("authority"), "unexpected: {err}");
+
+        let fx = fixture(STATUS_SWAP_ONLY, 0);
+        let mut entries = fx.entries.clone();
+        let mut frozen = token_account_bytes(&fx.coin, 1_000_000, &fx.adapter.authority);
+        frozen[108] = 2; // Frozen
+        entries[3].1.data = Arc::from(frozen);
+        let view = view_of(entries);
+        let err = fx
+            .adapter
+            .quote_exact_in(&fx.pool, &view, 10_000, SwapForY::X_TO_Y)
+            .expect_err("frozen vault must reject");
+        assert!(err.to_string().contains("Initialized"), "unexpected: {err}");
     }
 
     #[test]

@@ -188,6 +188,88 @@ impl PoolSpotTable {
         candidates.sort_by_key(|c| std::cmp::Reverse(self.bottleneck_depth(c)));
     }
 
+    /// Marginal rate-product edge for one directed hop sequence, scaled by
+    /// 1e6 (`1_000_000` = par), computed as an exact U512 rational product
+    /// and saturated only at 4e6. This is an **ordering signal only**:
+    /// verdicts always come from the exact
+    /// `rate_product_beats_threshold` comparison, and saturation can only
+    /// affect which `Pass` route is dispatched first, never whether a
+    /// route is admitted. `None` when any hop lacks a spot rate or the
+    /// exact product overflows U512 (sorts last), never a guessed value.
+    fn hops_edge_scale_x1e6(&self, hops: &[(Pubkey, SwapForY)]) -> Option<u128> {
+        const EDGE_CAP_X1E6: u128 = 4_000_000;
+        // Exact rational product in U512 (rates are stored gcd-reduced);
+        // overflow -> None (sorts last), never a saturated guess. The final
+        // scale saturates only at 4x par, far above any Pass-route edge.
+        let mut num = U512::ONE;
+        let mut den = U512::ONE;
+        for (pool, dir) in hops {
+            let rate = self.rate_for(pool, *dir)?;
+            num = num.checked_mul_u128(rate.num)?;
+            den = den.checked_mul_u128(rate.den)?;
+        }
+        let scaled = arb_math::U1024::from_u512(num)
+            .checked_mul_u128(1_000_000)?
+            .div_floor_u512(den)?;
+        if scaled > arb_math::U1024::from_u128(EDGE_CAP_X1E6) {
+            Some(EDGE_CAP_X1E6)
+        } else {
+            scaled.try_to_u128()
+        }
+    }
+
+    /// Best-direction marginal edge for a candidate, mirroring
+    /// `screen_candidate` direction semantics (two-hop candidates are
+    /// evaluated in both orders; longer routes use their declared hops).
+    fn candidate_edge_scale_x1e6(&self, candidate: &Candidate) -> Option<u128> {
+        if candidate.route_hops.len() < 2
+            || candidate.route_hops.len() > arb_strategy::graph::MAX_ROUTE_HOPS
+        {
+            return None;
+        }
+        if candidate.route_hops.len() == 2 {
+            let h0 = &candidate.route_hops[0];
+            let h1 = &candidate.route_hops[1];
+            let forward = self.hops_edge_scale_x1e6(&[
+                (h0.pool, h0.direction.swap_for_y),
+                (h1.pool, h1.direction.swap_for_y),
+            ]);
+            let reverse = self.hops_edge_scale_x1e6(&[
+                (h1.pool, SwapForY(!h1.direction.swap_for_y.0)),
+                (h0.pool, SwapForY(!h0.direction.swap_for_y.0)),
+            ]);
+            return match (forward, reverse) {
+                (Some(f), Some(r)) => Some(f.max(r)),
+                (Some(f), None) => Some(f),
+                (None, Some(r)) => Some(r),
+                (None, None) => None,
+            };
+        }
+        let hops = candidate
+            .route_hops
+            .iter()
+            .map(|hop| (hop.pool, hop.direction.swap_for_y))
+            .collect::<Vec<_>>();
+        self.hops_edge_scale_x1e6(&hops)
+    }
+
+    /// Phase 7: order `Pass` routes by descending marginal edge (best
+    /// direction), tie-broken by bottleneck depth then pool identity for
+    /// determinism. Previously `Pass` routes kept construction order, so
+    /// the scarce exact-quote budget was spent in graph-discovery order
+    /// rather than best-edge-first; combined with the scheduler's
+    /// within-market FIFO tiebreak, edge order now decides dispatch order
+    /// inside each market. Stable and admission-neutral.
+    pub(super) fn sort_passed_by_edge_desc(&self, candidates: &mut [Candidate]) {
+        candidates.sort_by(|a, b| {
+            self.candidate_edge_scale_x1e6(b)
+                .cmp(&self.candidate_edge_scale_x1e6(a))
+                .then_with(|| self.bottleneck_depth(b).cmp(&self.bottleneck_depth(a)))
+                .then_with(|| a.pool_a.cmp(&b.pool_a))
+                .then_with(|| a.pool_b.cmp(&b.pool_b))
+        });
+    }
+
     pub(super) fn hydrated_pool_count(&self) -> usize {
         self.entries
             .values()
@@ -377,6 +459,9 @@ impl PoolSpotTable {
         let passed_count = passed.len();
         let unknown_count = unknown.len();
         let rejected_count = rejected.len();
+        // Phase 7: spend exact-quote budget best-edge-first among proven
+        // `Pass` routes (ordering signal only; verdicts unchanged).
+        table.sort_passed_by_edge_desc(&mut passed);
         // Unknown-verdict routes go to exact quotes anyway; spend that budget
         // deepest-first (unknown depth last) instead of in input order.
         table.sort_by_bottleneck_depth_desc(&mut unknown);
@@ -454,6 +539,9 @@ impl PoolSpotTable {
         }
         let passed_count = passed.len();
         let unknown_count = unknown.len();
+        // Phase 7: best-edge-first dispatch order (see
+        // `sort_passed_by_edge_desc`); admission unchanged.
+        self.sort_passed_by_edge_desc(&mut passed);
         self.sort_by_bottleneck_depth_desc(&mut unknown);
         candidates.extend(passed);
         candidates.extend(unknown);
@@ -1368,6 +1456,73 @@ mod tests {
             table_flat.screen_candidate(&candidate, 1_000_000_000_000_000, 0),
             PreScreenVerdict::RejectNegativeSpread
         );
+    }
+
+    #[test]
+    fn phase7_pass_routes_are_ranked_by_marginal_edge_desc() {
+        let loan = Pubkey::new_unique();
+        let mid = Pubkey::new_unique();
+        // Low-edge pair: product exactly par in both directions.
+        let low_a = Pubkey::new_unique();
+        let low_b = Pubkey::new_unique();
+        // High-edge pair: forward product 1.05.
+        let high_a = Pubkey::new_unique();
+        let high_b = Pubkey::new_unique();
+
+        let mut table = PoolSpotTable::new();
+        table.insert_test_entry(
+            low_a,
+            "Raydium-CPMM",
+            SpotRate::new(100, 1),
+            SpotRate::new(1, 100),
+        );
+        table.insert_test_entry(
+            low_b,
+            "Raydium-AMMv4",
+            SpotRate::new(100, 1),
+            SpotRate::new(1, 100),
+        );
+        table.insert_test_entry(
+            high_a,
+            "Raydium-CPMM",
+            SpotRate::new(105, 1),
+            SpotRate::new(1, 105),
+        );
+        table.insert_test_entry(
+            high_b,
+            "Raydium-AMMv4",
+            SpotRate::new(100, 1),
+            SpotRate::new(1, 100),
+        );
+
+        let low = make_candidate_hops(vec![
+            (low_a, SwapForY::X_TO_Y, loan, mid),
+            (low_b, SwapForY::Y_TO_X, mid, loan),
+        ]);
+        let high = make_candidate_hops(vec![
+            (high_a, SwapForY::X_TO_Y, loan, mid),
+            (high_b, SwapForY::Y_TO_X, mid, loan),
+        ]);
+
+        // Edge scale: par = 1_000_000, +5% = 1_050_000.
+        assert_eq!(table.candidate_edge_scale_x1e6(&low), Some(1_000_000));
+        assert_eq!(table.candidate_edge_scale_x1e6(&high), Some(1_050_000));
+        // Both still screen as Pass at zero flash fee with 10bps tolerance:
+        // ranking must never change admission.
+        assert_eq!(table.screen_candidate(&low, 0, 10), PreScreenVerdict::Pass);
+        assert_eq!(table.screen_candidate(&high, 0, 10), PreScreenVerdict::Pass);
+
+        // Input order is low-first; edge ranking must put high first.
+        let mut passed = vec![low.clone(), high.clone()];
+        table.sort_passed_by_edge_desc(&mut passed);
+        assert_eq!(passed[0].pool_a, high.pool_a);
+        assert_eq!(passed[1].pool_a, low.pool_a);
+
+        // Reversed input order must produce the identical ranking.
+        let mut reversed = vec![high, low];
+        table.sort_passed_by_edge_desc(&mut reversed);
+        assert_eq!(reversed[0].pool_a, high_a);
+        assert_eq!(reversed[1].pool_a, low_a);
     }
 
     #[test]

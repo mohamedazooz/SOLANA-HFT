@@ -1,0 +1,576 @@
+{
+  "runs": {
+    "phase18": {
+      "runA-curated": {
+        "priority_fee_telemetry": {
+          "background_not_started": 81,
+          "background_pool_max_concurrent": 2,
+          "background_spawned": 25,
+          "fee_cache_expired_at_exact_quote": 16,
+          "fee_cache_fresh_at_exact_quote": 0,
+          "fee_cache_miss_at_exact_quote": 34,
+          "fee_oracle_cache_expired": 16,
+          "fee_oracle_cache_hits": 0,
+          "fee_oracle_cache_misses": 34,
+          "fee_prewarm_cache_updated": 141,
+          "fee_prewarm_cancelled": 0,
+          "fee_prewarm_completed": 141,
+          "fee_prewarm_cooldown_deferred": 102,
+          "fee_prewarm_created": 12,
+          "fee_prewarm_deduplicated": 0,
+          "fee_prewarm_expired_before_start": 2,
+          "fee_prewarm_failed": 35,
+          "fee_prewarm_provider_latency_p50_ms": 413,
+          "fee_prewarm_provider_latency_p95_ms": 2014,
+          "fee_prewarm_queue_depth": 0,
+          "fee_prewarm_queue_full": 0,
+          "fee_prewarm_queue_wait_p50_ms": 984,
+          "fee_prewarm_queue_wait_p95_ms": 9013,
+          "fee_prewarm_queued": 281,
+          "fee_prewarm_started": 279,
+          "fee_refresh_backoff_skipped": 4,
+          "fee_refresh_coalesced": 419,
+          "fee_refresh_consecutive_cooldowns": 0,
+          "fee_refresh_cooldown_skipped": 48,
+          "fee_refresh_due": 688,
+          "fee_refresh_enqueued": 269,
+          "fee_refresh_expired_before_refresh": 519,
+          "fee_refresh_skipped_fresh": 188,
+          "helius_bounded_retries": 0,
+          "prewarm_completed": 141,
+          "prewarm_deduplicated": 0,
+          "prewarm_enqueued": 12,
+          "prewarm_failed": 35,
+          "prewarm_skipped_fresh": 0,
+          "prewarm_skipped_invalid": 0,
+          "provider_cooldown_skips": 117,
+          "provider_forbidden_failures": 0,
+          "provider_rate_limited_failures": 0,
+          "provider_transient_failures": 38,
+          "sync_attempts": 5,
+          "sync_concurrency_saturated": 0,
+          "sync_live_observed": 0,
+          "sync_pool_max_concurrent": 2,
+          "sync_timeout_ms_configured": 400,
+          "sync_timeout_ms_default": 400
+        },
+        "fee_diagnostic_probe_summary": {
+          "probe_enabled": true,
+          "probed_routes": 5,
+          "elapsed_ms": 820,
+          "freshness_threshold_ms": 10000,
+          "sync_timeout_ms": 400,
+          "results_count": 5
+        },
+        "kamino_flash_fee_sf": {
+          "active_reserves": 8,
+          "fee_positive_count": 5,
+          "fee_zero_count": 3,
+          "max_live_fee_sf": 11529215046068,
+          "min_live_fee_sf": 0,
+          "over_100pct_count": 0,
+          "sentinel_disabled_count": 0
+        },
+        "eq_priority_fee_distribution": {
+          "25000": 12,
+          "100000": 7
+        },
+        "eq_base_fee_distribution": {
+          "5000": 19
+        },
+        "eq_jito_tip_distribution": {
+          "0": 19
+        },
+        "eq_kamino_fee_distribution": {
+          "10": 16,
+          "401": 2,
+          "501": 1
+        },
+        "eq_costs_complete_distribution": {
+          "false": 19
+        },
+        "eq_incomplete_reasons_distribution": {
+          "priority_fee_cache_miss": 12,
+          "priority_fee_cache_expired": 7
+        }
+      },
+      "runB-targeted": {
+        "priority_fee_telemetry": {
+          "background_not_started": 240,
+          "background_pool_max_concurrent": 2,
+          "background_spawned": 67,
+          "fee_cache_expired_at_exact_quote": 51,
+          "fee_cache_fresh_at_exact_quote": 5,
+          "fee_cache_miss_at_exact_quote": 89,
+          "fee_oracle_cache_expired": 51,
+          "fee_oracle_cache_hits": 5,
+          "fee_oracle_cache_misses": 89,
+          "fee_prewarm_cache_updated": 606,
+          "fee_prewarm_cancelled": 0,
+          "fee_prewarm_completed": 606,
+          "fee_prewarm_cooldown_deferred": 167,
+          "fee_prewarm_created": 16,
+          "fee_prewarm_deduplicated": 0,
+          "fee_prewarm_expired_before_start": 0,
+          "fee_prewarm_failed": 1,
+          "fee_prewarm_provider_latency_p50_ms": 0,
+          "fee_prewarm_provider_latency_p95_ms": 671,
+          "fee_prewarm_queue_depth": 0,
+          "fee_prewarm_queue_full": 0,
+          "fee_prewarm_queue_wait_p50_ms": 155,
+          "fee_prewarm_queue_wait_p95_ms": 1668,
+          "fee_prewarm_queued": 774,
+          "fee_prewarm_started": 774,
+          "fee_refresh_backoff_skipped": 0,
+          "fee_refresh_coalesced": 96,
+          "fee_refresh_consecutive_cooldowns": 0,
+          "fee_refresh_cooldown_skipped": 0,
+          "fee_refresh_due": 854,
+          "fee_refresh_enqueued": 758,
+          "fee_refresh_expired_before_refresh": 470,
+          "fee_refresh_skipped_fresh": 762,
+          "helius_bounded_retries": 0,
+          "prewarm_completed": 606,
+          "prewarm_deduplicated": 0,
+          "prewarm_enqueued": 16,
+          "prewarm_failed": 1,
+          "prewarm_skipped_fresh": 0,
+          "prewarm_skipped_invalid": 0,
+          "provider_cooldown_skips": 534,
+          "provider_forbidden_failures": 0,
+          "provider_rate_limited_failures": 15,
+          "provider_transient_failures": 0,
+          "sync_attempts": 5,
+          "sync_concurrency_saturated": 0,
+          "sync_live_observed": 5,
+          "sync_pool_max_concurrent": 2,
+          "sync_timeout_ms_configured": 400,
+          "sync_timeout_ms_default": 400
+        },
+        "fee_diagnostic_probe_summary": {
+          "probe_enabled": true,
+          "probed_routes": 5,
+          "elapsed_ms": 1594,
+          "freshness_threshold_ms": 10000,
+          "sync_timeout_ms": 400,
+          "results_count": 5
+        },
+        "kamino_flash_fee_sf": {
+          "active_reserves": 8,
+          "fee_positive_count": 5,
+          "fee_zero_count": 3,
+          "max_live_fee_sf": 11529215046068,
+          "min_live_fee_sf": 0,
+          "over_100pct_count": 0,
+          "sentinel_disabled_count": 0
+        },
+        "eq_priority_fee_distribution": {
+          "25000": 43,
+          "40927": 4,
+          "100000": 4
+        },
+        "eq_base_fee_distribution": {
+          "5000": 51
+        },
+        "eq_jito_tip_distribution": {
+          "0": 51
+        },
+        "eq_kamino_fee_distribution": {
+          "10": 49,
+          "27": 1,
+          "16": 1
+        },
+        "eq_costs_complete_distribution": {
+          "false": 51
+        },
+        "eq_incomplete_reasons_distribution": {
+          "priority_fee_cache_miss": 36,
+          "priority_fee_cache_expired": 15
+        }
+      },
+      "runC-targeted": {
+        "priority_fee_telemetry": {
+          "background_not_started": 121,
+          "background_pool_max_concurrent": 2,
+          "background_spawned": 48,
+          "fee_cache_expired_at_exact_quote": 44,
+          "fee_cache_fresh_at_exact_quote": 1,
+          "fee_cache_miss_at_exact_quote": 71,
+          "fee_oracle_cache_expired": 44,
+          "fee_oracle_cache_hits": 1,
+          "fee_oracle_cache_misses": 71,
+          "fee_prewarm_cache_updated": 502,
+          "fee_prewarm_cancelled": 0,
+          "fee_prewarm_completed": 502,
+          "fee_prewarm_cooldown_deferred": 54,
+          "fee_prewarm_created": 16,
+          "fee_prewarm_deduplicated": 0,
+          "fee_prewarm_expired_before_start": 0,
+          "fee_prewarm_failed": 0,
+          "fee_prewarm_provider_latency_p50_ms": 220,
+          "fee_prewarm_provider_latency_p95_ms": 1002,
+          "fee_prewarm_queue_depth": 0,
+          "fee_prewarm_queue_full": 0,
+          "fee_prewarm_queue_wait_p50_ms": 504,
+          "fee_prewarm_queue_wait_p95_ms": 2977,
+          "fee_prewarm_queued": 556,
+          "fee_prewarm_started": 556,
+          "fee_refresh_backoff_skipped": 0,
+          "fee_refresh_coalesced": 207,
+          "fee_refresh_consecutive_cooldowns": 0,
+          "fee_refresh_cooldown_skipped": 0,
+          "fee_refresh_due": 747,
+          "fee_refresh_enqueued": 540,
+          "fee_refresh_expired_before_refresh": 402,
+          "fee_refresh_skipped_fresh": 709,
+          "helius_bounded_retries": 0,
+          "prewarm_completed": 502,
+          "prewarm_deduplicated": 0,
+          "prewarm_enqueued": 16,
+          "prewarm_failed": 0,
+          "prewarm_skipped_fresh": 0,
+          "prewarm_skipped_invalid": 0,
+          "provider_cooldown_skips": 453,
+          "provider_forbidden_failures": 0,
+          "provider_rate_limited_failures": 13,
+          "provider_transient_failures": 2,
+          "sync_attempts": 5,
+          "sync_concurrency_saturated": 0,
+          "sync_live_observed": 1,
+          "sync_pool_max_concurrent": 2,
+          "sync_timeout_ms_configured": 400,
+          "sync_timeout_ms_default": 400
+        },
+        "fee_diagnostic_probe_summary": {
+          "probe_enabled": true,
+          "probed_routes": 5,
+          "elapsed_ms": 1044,
+          "freshness_threshold_ms": 10000,
+          "sync_timeout_ms": 400,
+          "results_count": 5
+        },
+        "kamino_flash_fee_sf": {
+          "active_reserves": 8,
+          "fee_positive_count": 5,
+          "fee_zero_count": 3,
+          "max_live_fee_sf": 11529215046068,
+          "min_live_fee_sf": 0,
+          "over_100pct_count": 0,
+          "sentinel_disabled_count": 0
+        },
+        "eq_priority_fee_distribution": {
+          "25000": 32,
+          "27869": 2,
+          "100000": 1
+        },
+        "eq_base_fee_distribution": {
+          "5000": 35
+        },
+        "eq_jito_tip_distribution": {
+          "0": 35
+        },
+        "eq_kamino_fee_distribution": {
+          "10": 27,
+          "31": 1,
+          "24": 1,
+          "92": 4,
+          "22": 1,
+          "11": 1
+        },
+        "eq_costs_complete_distribution": {
+          "false": 35
+        },
+        "eq_incomplete_reasons_distribution": {
+          "priority_fee_cache_miss": 23,
+          "priority_fee_cache_expired": 12
+        }
+      }
+    },
+    "phase19": {
+      "runA-curated": {
+        "priority_fee_telemetry": {
+          "background_not_started": 8,
+          "background_pool_max_concurrent": 2,
+          "background_spawned": 13,
+          "fee_active_key_registrations": 17,
+          "fee_active_registered_key_sets": 17,
+          "fee_cache_expired_at_exact_quote": 4,
+          "fee_cache_fresh_at_exact_quote": 8,
+          "fee_cache_miss_at_exact_quote": 17,
+          "fee_oracle_cache_expired": 4,
+          "fee_oracle_cache_hits": 8,
+          "fee_oracle_cache_misses": 17,
+          "fee_prewarm_cache_updated": 50,
+          "fee_prewarm_cancelled": 0,
+          "fee_prewarm_completed": 50,
+          "fee_prewarm_cooldown_deferred": 31,
+          "fee_prewarm_created": 0,
+          "fee_prewarm_deduplicated": 0,
+          "fee_prewarm_expired_before_start": 2,
+          "fee_prewarm_failed": 35,
+          "fee_prewarm_provider_latency_p50_ms": 1317,
+          "fee_prewarm_provider_latency_p95_ms": 2014,
+          "fee_prewarm_queue_depth": 0,
+          "fee_prewarm_queue_full": 0,
+          "fee_prewarm_queue_wait_p50_ms": 2887,
+          "fee_prewarm_queue_wait_p95_ms": 9350,
+          "fee_prewarm_queued": 118,
+          "fee_prewarm_started": 116,
+          "fee_refresh_backoff_skipped": 4,
+          "fee_refresh_coalesced": 282,
+          "fee_refresh_consecutive_cooldowns": 0,
+          "fee_refresh_cooldown_skipped": 33,
+          "fee_refresh_due": 400,
+          "fee_refresh_enqueued": 118,
+          "fee_refresh_expired_before_refresh": 357,
+          "fee_refresh_skipped_fresh": 73,
+          "helius_bounded_retries": 0,
+          "prewarm_completed": 50,
+          "prewarm_deduplicated": 0,
+          "prewarm_enqueued": 0,
+          "prewarm_failed": 35,
+          "prewarm_skipped_fresh": 0,
+          "prewarm_skipped_invalid": 0,
+          "provider_cooldown_skips": 110,
+          "provider_forbidden_failures": 0,
+          "provider_rate_limited_failures": 0,
+          "provider_transient_failures": 40,
+          "sync_attempts": 5,
+          "sync_concurrency_saturated": 0,
+          "sync_live_observed": 5,
+          "sync_pool_max_concurrent": 2,
+          "sync_timeout_ms_configured": 400,
+          "sync_timeout_ms_default": 400
+        },
+        "fee_diagnostic_probe_summary": {
+          "probe_enabled": true,
+          "probed_routes": 5,
+          "elapsed_ms": 1414,
+          "freshness_threshold_ms": 10000,
+          "sync_timeout_ms": 400,
+          "results_count": 5
+        },
+        "kamino_flash_fee_sf": {
+          "active_reserves": 8,
+          "fee_positive_count": 5,
+          "fee_zero_count": 3,
+          "max_live_fee_sf": 11529215046068,
+          "min_live_fee_sf": 0,
+          "over_100pct_count": 0,
+          "sentinel_disabled_count": 0
+        },
+        "eq_priority_fee_distribution": {
+          "25000": 7
+        },
+        "eq_base_fee_distribution": {
+          "5000": 7
+        },
+        "eq_jito_tip_distribution": {
+          "0": 7
+        },
+        "eq_kamino_fee_distribution": {
+          "11": 1,
+          "10": 5,
+          "28": 1
+        },
+        "eq_costs_complete_distribution": {
+          "false": 6,
+          "true": 1
+        },
+        "eq_incomplete_reasons_distribution": {
+          "priority_fee_cache_miss": 6
+        }
+      },
+      "runB-targeted": {
+        "priority_fee_telemetry": {
+          "background_not_started": 38,
+          "background_pool_max_concurrent": 2,
+          "background_spawned": 21,
+          "fee_active_key_registrations": 25,
+          "fee_active_registered_key_sets": 25,
+          "fee_cache_expired_at_exact_quote": 12,
+          "fee_cache_fresh_at_exact_quote": 18,
+          "fee_cache_miss_at_exact_quote": 30,
+          "fee_oracle_cache_expired": 12,
+          "fee_oracle_cache_hits": 18,
+          "fee_oracle_cache_misses": 30,
+          "fee_prewarm_cache_updated": 203,
+          "fee_prewarm_cancelled": 0,
+          "fee_prewarm_completed": 203,
+          "fee_prewarm_cooldown_deferred": 29,
+          "fee_prewarm_created": 0,
+          "fee_prewarm_deduplicated": 0,
+          "fee_prewarm_expired_before_start": 8,
+          "fee_prewarm_failed": 12,
+          "fee_prewarm_provider_latency_p50_ms": 286,
+          "fee_prewarm_provider_latency_p95_ms": 2003,
+          "fee_prewarm_queue_depth": 0,
+          "fee_prewarm_queue_full": 0,
+          "fee_prewarm_queue_wait_p50_ms": 733,
+          "fee_prewarm_queue_wait_p95_ms": 4713,
+          "fee_prewarm_queued": 252,
+          "fee_prewarm_started": 244,
+          "fee_refresh_backoff_skipped": 0,
+          "fee_refresh_coalesced": 36,
+          "fee_refresh_consecutive_cooldowns": 0,
+          "fee_refresh_cooldown_skipped": 12,
+          "fee_refresh_due": 288,
+          "fee_refresh_enqueued": 252,
+          "fee_refresh_expired_before_refresh": 205,
+          "fee_refresh_skipped_fresh": 158,
+          "helius_bounded_retries": 0,
+          "prewarm_completed": 203,
+          "prewarm_deduplicated": 0,
+          "prewarm_enqueued": 0,
+          "prewarm_failed": 12,
+          "prewarm_skipped_fresh": 0,
+          "prewarm_skipped_invalid": 0,
+          "provider_cooldown_skips": 63,
+          "provider_forbidden_failures": 0,
+          "provider_rate_limited_failures": 6,
+          "provider_transient_failures": 13,
+          "sync_attempts": 5,
+          "sync_concurrency_saturated": 0,
+          "sync_live_observed": 0,
+          "sync_pool_max_concurrent": 2,
+          "sync_timeout_ms_configured": 400,
+          "sync_timeout_ms_default": 400
+        },
+        "fee_diagnostic_probe_summary": {
+          "probe_enabled": true,
+          "probed_routes": 5,
+          "elapsed_ms": 1223,
+          "freshness_threshold_ms": 10000,
+          "sync_timeout_ms": 400,
+          "results_count": 5
+        },
+        "kamino_flash_fee_sf": {
+          "active_reserves": 8,
+          "fee_positive_count": 5,
+          "fee_zero_count": 3,
+          "max_live_fee_sf": 11529215046068,
+          "min_live_fee_sf": 0,
+          "over_100pct_count": 0,
+          "sentinel_disabled_count": 0
+        },
+        "eq_priority_fee_distribution": {
+          "25000": 9,
+          "100000": 10
+        },
+        "eq_base_fee_distribution": {
+          "5000": 19
+        },
+        "eq_jito_tip_distribution": {
+          "0": 19
+        },
+        "eq_kamino_fee_distribution": {
+          "10": 19
+        },
+        "eq_costs_complete_distribution": {
+          "false": 12,
+          "true": 7
+        },
+        "eq_incomplete_reasons_distribution": {
+          "priority_fee_cache_miss": 9,
+          "priority_fee_cache_expired": 3
+        }
+      },
+      "runC-targeted": {
+        "priority_fee_telemetry": {
+          "background_not_started": 20,
+          "background_pool_max_concurrent": 2,
+          "background_spawned": 14,
+          "fee_active_key_registrations": 25,
+          "fee_active_registered_key_sets": 25,
+          "fee_cache_expired_at_exact_quote": 5,
+          "fee_cache_fresh_at_exact_quote": 14,
+          "fee_cache_miss_at_exact_quote": 29,
+          "fee_oracle_cache_expired": 5,
+          "fee_oracle_cache_hits": 14,
+          "fee_oracle_cache_misses": 29,
+          "fee_prewarm_cache_updated": 332,
+          "fee_prewarm_cancelled": 0,
+          "fee_prewarm_completed": 332,
+          "fee_prewarm_cooldown_deferred": 0,
+          "fee_prewarm_created": 0,
+          "fee_prewarm_deduplicated": 0,
+          "fee_prewarm_expired_before_start": 0,
+          "fee_prewarm_failed": 0,
+          "fee_prewarm_provider_latency_p50_ms": 281,
+          "fee_prewarm_provider_latency_p95_ms": 601,
+          "fee_prewarm_queue_depth": 2,
+          "fee_prewarm_queue_full": 0,
+          "fee_prewarm_queue_wait_p50_ms": 1039,
+          "fee_prewarm_queue_wait_p95_ms": 3466,
+          "fee_prewarm_queued": 336,
+          "fee_prewarm_started": 334,
+          "fee_refresh_backoff_skipped": 0,
+          "fee_refresh_coalesced": 122,
+          "fee_refresh_consecutive_cooldowns": 0,
+          "fee_refresh_cooldown_skipped": 0,
+          "fee_refresh_due": 458,
+          "fee_refresh_enqueued": 336,
+          "fee_refresh_expired_before_refresh": 266,
+          "fee_refresh_skipped_fresh": 398,
+          "helius_bounded_retries": 0,
+          "prewarm_completed": 332,
+          "prewarm_deduplicated": 0,
+          "prewarm_enqueued": 0,
+          "prewarm_failed": 0,
+          "prewarm_skipped_fresh": 0,
+          "prewarm_skipped_invalid": 0,
+          "provider_cooldown_skips": 50,
+          "provider_forbidden_failures": 0,
+          "provider_rate_limited_failures": 1,
+          "provider_transient_failures": 3,
+          "sync_attempts": 5,
+          "sync_concurrency_saturated": 0,
+          "sync_live_observed": 1,
+          "sync_pool_max_concurrent": 2,
+          "sync_timeout_ms_configured": 400,
+          "sync_timeout_ms_default": 400
+        },
+        "fee_diagnostic_probe_summary": {
+          "probe_enabled": true,
+          "probed_routes": 5,
+          "elapsed_ms": 1552,
+          "freshness_threshold_ms": 10000,
+          "sync_timeout_ms": 400,
+          "results_count": 5
+        },
+        "kamino_flash_fee_sf": {
+          "active_reserves": 8,
+          "fee_positive_count": 5,
+          "fee_zero_count": 3,
+          "max_live_fee_sf": 11529215046068,
+          "min_live_fee_sf": 0,
+          "over_100pct_count": 0,
+          "sentinel_disabled_count": 0
+        },
+        "eq_priority_fee_distribution": {
+          "25000": 12,
+          "54551": 1,
+          "100000": 5
+        },
+        "eq_base_fee_distribution": {
+          "5000": 18
+        },
+        "eq_jito_tip_distribution": {
+          "0": 18
+        },
+        "eq_kamino_fee_distribution": {
+          "10": 17,
+          "92": 1
+        },
+        "eq_costs_complete_distribution": {
+          "false": 11,
+          "true": 7
+        },
+        "eq_incomplete_reasons_distribution": {
+          "priority_fee_cache_miss": 10,
+          "priority_fee_cache_expired": 1
+        }
+      }
+    }
+  }
+}

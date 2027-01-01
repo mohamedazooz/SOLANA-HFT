@@ -1,0 +1,28 @@
+﻿cargo :     Checking bot v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\apps\bot)
+At line:1 char:369
++ ... STEXITCODE; cargo clippy --workspace --all-targets -- -D warnings 2>& ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (    Checking bo...A-HFT\apps\bot):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+
+    Checking arb-math v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-math)
+    Checking arb-strategy v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-strategy)
+    Checking arb-pool-filter v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-pool-filter)
+    Checking notifier v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\apps\notifier)
+    Checking arb-executor v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-executor)
+    Checking arb-tx v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-tx)
+    Checking arb-meteora-damm-v1 v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-meteora-damm-v1)
+    Checking arb-raydium-amm-v4 v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-raydium-amm-v4)
+    Checking arb-meteora-dlmm-pro v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-meteora-dlmm-pro)
+    Checking arb-raydium-stable v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-raydium-stable)
+    Checking arb-damm-v2 v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-damm-v2)
+    Checking arb-kamino-klend v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-kamino-klend)
+    Checking arb-state v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-state)
+    Checking arb-ingestion v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-ingestion)
+    Checking arb-meteora-dlmm v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-meteora-dlmm)
+    Checking arb-provider v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-provider)
+    Checking arb-config v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-config)
+    Checking arb-protocol-interface v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-protocol-interface)
+    Checking arb-raydium v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-raydium)
+    Checking arb-pump v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\crates\arb-pump)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 19.82s

@@ -1,0 +1,408 @@
+{
+  "runA-curated": {
+    "harvest": {
+      "accepted": 3,
+      "accounting_invariant_holds": true,
+      "cancelled": 35,
+      "duplicate_completion_detected": 0,
+      "exact_quote_completed": 3,
+      "fee_incomplete": 3,
+      "gross_positive": 0,
+      "gross_unprofitable": 3,
+      "harvested": 55,
+      "invalid_transition_detected": 0,
+      "net_positive": 0,
+      "net_unprofitable": 0,
+      "queue_expired": 0,
+      "snapshot_rejected": 0,
+      "stale_discarded": 52,
+      "terminal_reasons": {
+        "fee_incomplete": 3,
+        "stale_discarded": 52
+      },
+      "worker_completed": 59,
+      "worker_started": 63
+    },
+    "candidates": 49,
+    "exact_evaluated_routes": 1,
+    "monitored": 140,
+    "hops_distribution": {
+      "2": 49
+    },
+    "spot_screener_line": "unique_pools_considered=35, hydrated_pools=35, routes_total=80, pass=49, reject=31, unknown=0, elapsed_us=642025",
+    "report_gross_top10": [
+      -4457
+    ],
+    "report_gross_positive": 0,
+    "stdout_events": 3,
+    "stdout_gross_top10": [
+      -4457,
+      -17201,
+      -698290
+    ],
+    "stdout_gross_positive": 0,
+    "fee_probe": {
+      "elapsed_ms": 1229,
+      "fee_telemetry": {
+        "background_not_started": 3,
+        "background_pool_max_concurrent": 2,
+        "background_spawned": 16,
+        "helius_bounded_retries": 0,
+        "provider_cooldown_skips": 25,
+        "provider_forbidden_failures": 0,
+        "provider_rate_limited_failures": 0,
+        "provider_transient_failures": 14,
+        "sync_attempts": 5,
+        "sync_concurrency_saturated": 0,
+        "sync_live_observed": 0,
+        "sync_pool_max_concurrent": 2,
+        "sync_timeout_ms_configured": 400,
+        "sync_timeout_ms_default": 400
+      },
+      "freshness_threshold_ms": 10000,
+      "probe_enabled": true,
+      "probed_routes": 5,
+      "sync_timeout_ms": 400,
+      "sync_timeout_ms_default": 400
+    },
+    "fee_probe_results": [
+      [
+        "provider_unavailable",
+        false
+      ],
+      [
+        "provider_unavailable",
+        false
+      ],
+      [
+        "provider_unavailable",
+        false
+      ],
+      [
+        "provider_unavailable",
+        false
+      ],
+      [
+        "provider_unavailable",
+        false
+      ]
+    ],
+    "fee_telemetry": {
+      "background_not_started": 3,
+      "background_pool_max_concurrent": 2,
+      "background_spawned": 16,
+      "helius_bounded_retries": 0,
+      "provider_cooldown_skips": 25,
+      "provider_forbidden_failures": 0,
+      "provider_rate_limited_failures": 0,
+      "provider_transient_failures": 14,
+      "sync_attempts": 5,
+      "sync_concurrency_saturated": 0,
+      "sync_live_observed": 0,
+      "sync_pool_max_concurrent": 2,
+      "sync_timeout_ms_configured": 400,
+      "sync_timeout_ms_default": 400
+    },
+    "bg_live_refreshes": 4,
+    "final_status_counts": {
+      "awaiting_exact_quote": 48,
+      "no_positive_size_after_modeled_costs": 1
+    },
+    "rejection_reason_counts": {
+      "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 1
+    },
+    "fully_costed": 0,
+    "positive": 0,
+    "stage_latency_batch": {
+      "count": 195,
+      "p50_us": 935835,
+      "p95_us": 6705224,
+      "p99_us": 7859387
+    },
+    "stage_latency_quote_cpu": {
+      "count": 7,
+      "p50_us": 188618,
+      "p95_us": 219951,
+      "p99_us": 219951
+    },
+    "top_candidates_from_report": [
+      {
+        "gross": -4457
+      }
+    ]
+  },
+  "runB-targeted": {
+    "harvest": {
+      "accepted": 4,
+      "accounting_invariant_holds": true,
+      "cancelled": 4,
+      "duplicate_completion_detected": 0,
+      "exact_quote_completed": 3,
+      "fee_incomplete": 3,
+      "gross_positive": 0,
+      "gross_unprofitable": 3,
+      "harvested": 20,
+      "invalid_transition_detected": 0,
+      "net_positive": 0,
+      "net_unprofitable": 0,
+      "queue_expired": 0,
+      "snapshot_rejected": 1,
+      "stale_discarded": 16,
+      "terminal_reasons": {
+        "fee_incomplete": 3,
+        "marginal_spread": 1,
+        "stale_discarded": 16
+      },
+      "worker_completed": 20,
+      "worker_started": 20
+    },
+    "candidates": 139,
+    "exact_evaluated_routes": 1,
+    "monitored": 9258,
+    "hops_distribution": {
+      "2": 138,
+      "3": 1
+    },
+    "spot_screener_line": "unique_pools_considered=265, hydrated_pools=264, routes_total=257, pass=138, reject=118, unknown=1, elapsed_us=4261898",
+    "report_gross_top10": [
+      -1107
+    ],
+    "report_gross_positive": 0,
+    "stdout_events": 4,
+    "stdout_gross_top10": [
+      -196,
+      -1107,
+      -10109
+    ],
+    "stdout_gross_positive": 0,
+    "fee_probe": {
+      "elapsed_ms": 820,
+      "fee_telemetry": {
+        "background_not_started": 2,
+        "background_pool_max_concurrent": 2,
+        "background_spawned": 11,
+        "helius_bounded_retries": 0,
+        "provider_cooldown_skips": 30,
+        "provider_forbidden_failures": 0,
+        "provider_rate_limited_failures": 0,
+        "provider_transient_failures": 11,
+        "sync_attempts": 5,
+        "sync_concurrency_saturated": 0,
+        "sync_live_observed": 0,
+        "sync_pool_max_concurrent": 2,
+        "sync_timeout_ms_configured": 400,
+        "sync_timeout_ms_default": 400
+      },
+      "freshness_threshold_ms": 10000,
+      "probe_enabled": true,
+      "probed_routes": 5,
+      "sync_timeout_ms": 400,
+      "sync_timeout_ms_default": 400
+    },
+    "fee_probe_results": [
+      [
+        "provider_unavailable",
+        false
+      ],
+      [
+        "provider_unavailable",
+        false
+      ],
+      [
+        "provider_unavailable",
+        false
+      ],
+      [
+        "provider_unavailable",
+        false
+      ],
+      [
+        "provider_unavailable",
+        false
+      ]
+    ],
+    "fee_telemetry": {
+      "background_not_started": 2,
+      "background_pool_max_concurrent": 2,
+      "background_spawned": 11,
+      "helius_bounded_retries": 0,
+      "provider_cooldown_skips": 30,
+      "provider_forbidden_failures": 0,
+      "provider_rate_limited_failures": 0,
+      "provider_transient_failures": 11,
+      "sync_attempts": 5,
+      "sync_concurrency_saturated": 0,
+      "sync_live_observed": 0,
+      "sync_pool_max_concurrent": 2,
+      "sync_timeout_ms_configured": 400,
+      "sync_timeout_ms_default": 400
+    },
+    "bg_live_refreshes": 2,
+    "final_status_counts": {
+      "awaiting_exact_quote": 138,
+      "no_positive_size_after_modeled_costs": 1
+    },
+    "rejection_reason_counts": {
+      "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 1
+    },
+    "fully_costed": 0,
+    "positive": 0,
+    "stage_latency_batch": {
+      "count": 145,
+      "p50_us": 440161,
+      "p95_us": 2572344,
+      "p99_us": 7081386
+    },
+    "stage_latency_quote_cpu": {
+      "count": 4,
+      "p50_us": 28202,
+      "p95_us": 35989,
+      "p99_us": 35989
+    },
+    "top_candidates_from_report": [
+      {
+        "gross": -1107
+      }
+    ]
+  },
+  "runC-targeted": {
+    "harvest": {
+      "accepted": 10,
+      "accounting_invariant_holds": true,
+      "cancelled": 71,
+      "duplicate_completion_detected": 0,
+      "exact_quote_completed": 4,
+      "fee_incomplete": 4,
+      "gross_positive": 0,
+      "gross_unprofitable": 4,
+      "harvested": 142,
+      "invalid_transition_detected": 0,
+      "net_positive": 0,
+      "net_unprofitable": 0,
+      "queue_expired": 0,
+      "snapshot_rejected": 6,
+      "stale_discarded": 132,
+      "terminal_reasons": {
+        "fee_incomplete": 4,
+        "marginal_spread": 3,
+        "price_impact_limit_exceeded": 1,
+        "snapshot_missing_account": 2,
+        "stale_discarded": 132
+      },
+      "worker_completed": 151,
+      "worker_started": 155
+    },
+    "candidates": 142,
+    "exact_evaluated_routes": 4,
+    "monitored": 9258,
+    "hops_distribution": {
+      "2": 140,
+      "3": 2
+    },
+    "spot_screener_line": "unique_pools_considered=265, hydrated_pools=264, routes_total=257, pass=141, reject=115, unknown=1, elapsed_us=7010948",
+    "report_gross_top10": [
+      -156236
+    ],
+    "report_gross_positive": 0,
+    "stdout_events": 10,
+    "stdout_gross_top10": [
+      -3709,
+      -57894,
+      -156236,
+      -156236
+    ],
+    "stdout_gross_positive": 0,
+    "fee_probe": {
+      "elapsed_ms": 1210,
+      "fee_telemetry": {
+        "background_not_started": 9,
+        "background_pool_max_concurrent": 2,
+        "background_spawned": 44,
+        "helius_bounded_retries": 0,
+        "provider_cooldown_skips": 42,
+        "provider_forbidden_failures": 0,
+        "provider_rate_limited_failures": 0,
+        "provider_transient_failures": 27,
+        "sync_attempts": 5,
+        "sync_concurrency_saturated": 0,
+        "sync_live_observed": 0,
+        "sync_pool_max_concurrent": 2,
+        "sync_timeout_ms_configured": 400,
+        "sync_timeout_ms_default": 400
+      },
+      "freshness_threshold_ms": 10000,
+      "probe_enabled": true,
+      "probed_routes": 5,
+      "sync_timeout_ms": 400,
+      "sync_timeout_ms_default": 400
+    },
+    "fee_probe_results": [
+      [
+        "provider_unavailable",
+        false
+      ],
+      [
+        "provider_unavailable",
+        false
+      ],
+      [
+        "provider_unavailable",
+        false
+      ],
+      [
+        "provider_unavailable",
+        false
+      ],
+      [
+        "provider_unavailable",
+        false
+      ]
+    ],
+    "fee_telemetry": {
+      "background_not_started": 9,
+      "background_pool_max_concurrent": 2,
+      "background_spawned": 44,
+      "helius_bounded_retries": 0,
+      "provider_cooldown_skips": 42,
+      "provider_forbidden_failures": 0,
+      "provider_rate_limited_failures": 0,
+      "provider_transient_failures": 27,
+      "sync_attempts": 5,
+      "sync_concurrency_saturated": 0,
+      "sync_live_observed": 0,
+      "sync_pool_max_concurrent": 2,
+      "sync_timeout_ms_configured": 400,
+      "sync_timeout_ms_default": 400
+    },
+    "bg_live_refreshes": 20,
+    "final_status_counts": {
+      "awaiting_exact_quote": 138,
+      "no_positive_size_after_modeled_costs": 1,
+      "quote_rejected": 3
+    },
+    "rejection_reason_counts": {
+      "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 1,
+      "optimizer: no feasible loan amount in [1000000, 3000000000]: evaluated 0, infeasible 0; marginal spread rejects the route before sizing; bounded exact multi-hop sizing failed closed; priority_": 2,
+      "optimizer: no feasible multi-hop loan amount in [1000000, 3000000000]: evaluated 36, infeasible 36, impact_rejected 36, impact_unknown 0; first failure: amount 1000000: price impact limit exce": 1
+    },
+    "fully_costed": 0,
+    "positive": 0,
+    "stage_latency_batch": {
+      "count": 308,
+      "p50_us": 1322928,
+      "p95_us": 5518004,
+      "p99_us": 7555555
+    },
+    "stage_latency_quote_cpu": {
+      "count": 10,
+      "p50_us": 20978,
+      "p95_us": 653719,
+      "p99_us": 653719
+    },
+    "top_candidates_from_report": [
+      {
+        "gross": -156236
+      }
+    ]
+  }
+}

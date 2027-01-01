@@ -139,18 +139,20 @@ impl SchedulerDispatch {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct HeapEntry {
     tier: u8,
+    failure_penalty: u8,
     rank_bucket: u32,
     seq: u64,
     generation: u64,
     route_index: usize,
 }
 
-// Natural order = dispatch preference order (tier asc, rank desc, seq asc).
+// Natural order = dispatch preference order (tier asc, failure_penalty asc, rank desc, seq asc).
 // The heap stores Reverse<HeapEntry> so pop yields the most preferred entry.
 impl Ord for HeapEntry {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.tier
             .cmp(&other.tier)
+            .then_with(|| self.failure_penalty.cmp(&other.failure_penalty))
             .then_with(|| other.rank_bucket.cmp(&self.rank_bucket))
             .then_with(|| self.seq.cmp(&other.seq))
     }
@@ -197,11 +199,20 @@ struct MarketStats {
 
 const SAMPLE_CAP: usize = 4_096;
 
-/// Cross-family + per-market dispatch score:
-/// `(monopoly_excess_bucket, effective_tier, family_in_flight, market_in_flight, market_served, family_served, family_order, Reverse(rank_bucket), seq)`
-/// all ascending. Preserves NearProfit > WS-triggered > Refresh > FirstQuote
-/// while aging and capping busy-market monopoly so starved markets advance.
-type DispatchScore = (u8, u8, usize, usize, u64, u64, usize, Reverse<u32>, u64);
+/// Cross-family + per-market dispatch score (Phase 19 opportunity-aware):
+/// `(hop_budget_penalty + monopoly_excess, effective_tier, failure_penalty, Reverse(rank_bucket), family_in_flight, market_in_flight, market_served, family_served, family_order, seq)`
+/// all ascending. Preserves NearProfit > WS-triggered > Refresh > FirstQuote,
+/// aging, 3-hop fair budget, and anti-monopoly caps while ensuring healthy,
+/// higher-ranked opportunities jump ahead of repeatedly failing or low-rank
+/// routes inside the same tier.
+type DispatchScore = (u8, u8, u8, Reverse<u32>, usize, usize, u64, u64, usize, u64);
+
+const MAX_ROUTE_FAILURE_PENALTY: u8 = 3;
+/// Phase 21 P1-5: sliding-window length for the 2-hop/3-hop fair-budget
+/// share. Lifetime cumulative shares converge to the historical average
+/// and can never recover a starved hop class after an early imbalance;
+/// the window share reflects only recent dispatches.
+const DISPATCH_HOP_WINDOW_CAP: usize = 256;
 
 fn push_sample(samples: &mut Vec<u64>, value: u64) {
     if samples.len() >= SAMPLE_CAP {
@@ -233,8 +244,24 @@ pub(super) struct QuoteScheduler {
     obsolete_total: u64,
     stale_heap_entries_discarded: u64,
     dispatched_total: u64,
+    // Phase 17 per-hop fair budget telemetry (70% 2-hop / 30% 3-hop default).
+    budget_2hop_pct: u64,
+    enqueued_2hop: u64,
+    enqueued_3hop: u64,
+    dispatched_2hop: u64,
+    dispatched_3hop: u64,
+    borrowed_2hop: u64,
+    borrowed_3hop: u64,
+    /// Recent dispatch hop classes (1 = 3-hop, 0 = 2-hop), oldest first.
+    dispatch_hop_window: std::collections::VecDeque<u8>,
+    // Phase 19 opportunity-aware feedback & proactive expiration tracking.
+    route_failure_penalties: HashMap<usize, u8>,
+    evicted_expired_total: u64,
     // Latency samples (microseconds), drained-half ring at SAMPLE_CAP.
     scheduler_wait_samples_us: Vec<u64>,
+    scheduler_wait_2hop_samples_us: Vec<u64>,
+    scheduler_wait_3hop_samples_us: Vec<u64>,
+    scheduler_wait_by_tier_us: [Vec<u64>; 4],
     /// Genuine exact-quote executions only (fast-rejects excluded).
     execution_samples_us: Vec<u64>,
     /// Fast-reject executions (no RPC snapshot fetch was attempted).
@@ -273,7 +300,24 @@ impl QuoteScheduler {
             obsolete_total: 0,
             stale_heap_entries_discarded: 0,
             dispatched_total: 0,
+            budget_2hop_pct: std::env::var("SCAN_SCHEDULER_2HOP_BUDGET_PCT")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|v| *v >= 10 && *v <= 95)
+                .unwrap_or(70),
+            enqueued_2hop: 0,
+            enqueued_3hop: 0,
+            dispatched_2hop: 0,
+            dispatched_3hop: 0,
+            borrowed_2hop: 0,
+            borrowed_3hop: 0,
+            dispatch_hop_window: std::collections::VecDeque::new(),
+            route_failure_penalties: HashMap::new(),
+            evicted_expired_total: 0,
             scheduler_wait_samples_us: Vec::new(),
+            scheduler_wait_2hop_samples_us: Vec::new(),
+            scheduler_wait_3hop_samples_us: Vec::new(),
+            scheduler_wait_by_tier_us: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             execution_samples_us: Vec::new(),
             fast_reject_samples_us: Vec::new(),
             fast_reject_total: 0,
@@ -322,6 +366,14 @@ impl QuoteScheduler {
         }
         let family = DexFamily::of(&task.candidate);
         let market = MarketPairKey::of(&task.candidate);
+        let is_three_hop = task.candidate.route_hops.len() >= 3;
+        if !coalescing {
+            if is_three_hop {
+                self.enqueued_3hop = self.enqueued_3hop.saturating_add(1);
+            } else {
+                self.enqueued_2hop = self.enqueued_2hop.saturating_add(1);
+            }
+        }
         self.markets.entry(market).or_default();
         let generation = {
             let gen = self.generations.entry(route_index).or_insert(0);
@@ -336,6 +388,22 @@ impl QuoteScheduler {
         };
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
+        // Phase 21 P1-5: a fresh enqueue means the route's inputs changed
+        // (WS update / rescan). Decay any failure penalty one step per
+        // fresh attempt so penalized routes recover instead of remaining
+        // deprioritized until an exact quote happens to succeed.
+        let failure_penalty = match self.route_failure_penalties.get(&route_index).copied() {
+            Some(penalty) if penalty > 1 => {
+                self.route_failure_penalties
+                    .insert(route_index, penalty - 1);
+                penalty - 1
+            }
+            Some(_) => {
+                self.route_failure_penalties.remove(&route_index);
+                0
+            }
+            None => 0,
+        };
         let family_state = self.family_mut(family);
         family_state
             .market_heaps
@@ -343,6 +411,7 @@ impl QuoteScheduler {
             .or_default()
             .push(Reverse(HeapEntry {
                 tier: effective_tier,
+                failure_penalty,
                 rank_bucket,
                 seq,
                 generation,
@@ -396,6 +465,91 @@ impl QuoteScheduler {
 
     pub(super) fn can_dispatch(&self) -> bool {
         self.in_flight_total < self.window
+    }
+
+    /// Phase 19: record a quote failure penalty for a route that hit a
+    /// structural/data blocker (e.g. `snapshot_missing_account`,
+    /// `insufficient_liquidity`, `no_initialized_tick_in_range`). Gently
+    /// deprioritizes failing routes without banning them.
+    pub(super) fn note_route_failure_penalty(&mut self, route_index: usize) {
+        let entry = self.route_failure_penalties.entry(route_index).or_insert(0);
+        *entry = entry.saturating_add(1).min(MAX_ROUTE_FAILURE_PENALTY);
+        self.refresh_pending_heap_entry(route_index);
+    }
+
+    /// Phase 21 P1-5: push a generation-fresh heap entry carrying the live
+    /// failure penalty. Without this, the heap top for a market keeps the
+    /// stale snapshot penalty from enqueue time and a recovered route
+    /// stays buried behind its own history (pop_next re-scores only the
+    /// per-market tops it is shown).
+    fn refresh_pending_heap_entry(&mut self, route_index: usize) {
+        let Some(pending) = self.pending.get(&route_index) else {
+            return;
+        };
+        let family = DexFamily::of(&pending.task.candidate);
+        let market = MarketPairKey::of(&pending.task.candidate);
+        let tier = pending.tier;
+        let rank_bucket = pending.rank_bucket;
+        let seq = pending.seq;
+        let failure_penalty = self
+            .route_failure_penalties
+            .get(&route_index)
+            .copied()
+            .unwrap_or(0);
+        let generation = {
+            let gen = self.generations.entry(route_index).or_insert(0);
+            *gen = gen.saturating_add(1);
+            *gen
+        };
+        if let Some(pending) = self.pending.get_mut(&route_index) {
+            pending.generation = generation;
+        }
+        if let Some(state) = self.families.get_mut(&family) {
+            state
+                .market_heaps
+                .entry(market)
+                .or_default()
+                .push(Reverse(HeapEntry {
+                    tier,
+                    failure_penalty,
+                    rank_bucket,
+                    seq,
+                    generation,
+                    route_index,
+                }));
+        }
+    }
+
+    /// Phase 19: clear a route's failure penalty when a fresh WS account
+    /// update arrives or an exact quote completes normally.
+    pub(super) fn clear_route_failure_penalty(&mut self, route_index: usize) {
+        self.route_failure_penalties.remove(&route_index);
+        self.refresh_pending_heap_entry(route_index);
+    }
+
+    /// Phase 19: proactively evict all expired pending entries so dead
+    /// candidates never block fresh routes or inflate queue wait percentiles.
+    /// Returns the evicted route indices so callers can re-dirty or record
+    /// `OpportunityExpired` events accurately.
+    pub(super) fn sweep_expired(&mut self, now: Instant) -> Vec<usize> {
+        let ttl = self.ttl;
+        let expired: Vec<usize> = self
+            .pending
+            .iter()
+            .filter_map(|(&route_index, pending)| {
+                if now.saturating_duration_since(pending.enqueued_at) > ttl {
+                    Some(route_index)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for &route_index in &expired {
+            self.pending.remove(&route_index);
+            self.expired_total = self.expired_total.saturating_add(1);
+            self.evicted_expired_total = self.evicted_expired_total.saturating_add(1);
+        }
+        expired
     }
 
     fn effective_tier(&self, tier: u8, enqueued_at: Instant, now: Instant) -> u8 {
@@ -475,6 +629,34 @@ impl QuoteScheduler {
             .min()
             .unwrap_or(0);
 
+        // Phase 18: enforce the reserved 3-hop fair budget (default 30% when
+        // pending eligible 3-hop work exists). A starved hop class gets priority
+        // over normal-tier 2-hop work without ever bypassing TIER_NEAR_PROFIT_REFRESH,
+        // per-family concurrency caps, TTL, or exact revision checks.
+        let reserve_3hop_pct = 100u64.saturating_sub(self.budget_2hop_pct);
+        // Phase 21 P1-5: judge the hop share over the recent sliding
+        // window once it has enough samples; lifetime cumulative share
+        // (the fallback before that) can never un-starve a hop class.
+        let three_hop_under_budget = if self.dispatch_hop_window.len() >= 32 {
+            let three_count = self
+                .dispatch_hop_window
+                .iter()
+                .filter(|hop| **hop == 1)
+                .count() as u64;
+            (three_count.saturating_mul(100) / self.dispatch_hop_window.len().max(1) as u64)
+                < reserve_3hop_pct
+        } else {
+            self.dispatched_total > 0
+                && (self.dispatched_3hop.saturating_mul(100) / self.dispatched_total.max(1))
+                    < reserve_3hop_pct
+        };
+        let has_eligible_3hop = eligible.iter().any(|(_, _, top)| {
+            self.pending
+                .get(&top.route_index)
+                .is_some_and(|p| p.task.candidate.route_hops.len() >= 3)
+        });
+        let prefer_3hop = three_hop_under_budget && has_eligible_3hop;
+
         let mut best: Option<(DexFamily, MarketPairKey, HeapEntry, DispatchScore)> = None;
         for (family, market, top) in eligible {
             let Some(state) = self.families.get(&family) else {
@@ -487,20 +669,29 @@ impl QuoteScheduler {
             let market_served = market_stats.map_or(0, |m| m.served);
             let market_in_flight = market_stats.map_or(0, |m| m.in_flight);
             let effective_tier = self.effective_tier(pending.tier, pending.enqueued_at, now);
+            let is_three_hop = pending.task.candidate.route_hops.len() >= 3;
+            let hop_budget_penalty =
+                u8::from(prefer_3hop && !is_three_hop && effective_tier > TIER_NEAR_PROFIT_REFRESH);
             let monopoly_excess = u8::from(
                 effective_tier > TIER_NEAR_PROFIT_REFRESH
                     && market_served
                         >= min_pending_market_served.saturating_add(MARKET_MONOPOLY_LEAD),
             );
+            let failure_penalty = self
+                .route_failure_penalties
+                .get(&top.route_index)
+                .copied()
+                .unwrap_or(0);
             let score: DispatchScore = (
-                monopoly_excess,
+                hop_budget_penalty.saturating_add(monopoly_excess),
                 effective_tier,
+                failure_penalty,
+                Reverse(top.rank_bucket),
                 state.in_flight,
                 market_in_flight,
                 market_served,
                 state.served,
                 state.first_seen_order,
-                Reverse(top.rank_bucket),
                 top.seq,
             );
             if best
@@ -542,6 +733,18 @@ impl QuoteScheduler {
         )
         .unwrap_or(u64::MAX);
         push_sample(&mut self.scheduler_wait_samples_us, scheduler_wait_us);
+        let is_three_hop = pending.task.candidate.route_hops.len() >= 3;
+        if is_three_hop {
+            push_sample(&mut self.scheduler_wait_3hop_samples_us, scheduler_wait_us);
+        } else {
+            push_sample(&mut self.scheduler_wait_2hop_samples_us, scheduler_wait_us);
+        }
+        if let Some(tier_samples) = self
+            .scheduler_wait_by_tier_us
+            .get_mut(usize::from(pending.tier))
+        {
+            push_sample(tier_samples, scheduler_wait_us);
+        }
         let mut task = pending.task;
         task.scheduler_wait_us = scheduler_wait_us;
         if let Some(state) = self.families.get_mut(&family) {
@@ -553,6 +756,25 @@ impl QuoteScheduler {
         market_entry.served = market_entry.served.saturating_add(1);
         self.in_flight_total = self.in_flight_total.saturating_add(1);
         self.dispatched_total = self.dispatched_total.saturating_add(1);
+        self.dispatch_hop_window.push_back(u8::from(is_three_hop));
+        if self.dispatch_hop_window.len() > DISPATCH_HOP_WINDOW_CAP {
+            self.dispatch_hop_window.pop_front();
+        }
+        if is_three_hop {
+            self.dispatched_3hop = self.dispatched_3hop.saturating_add(1);
+            let total = self.dispatched_total.max(1);
+            let share_3hop = self.dispatched_3hop.saturating_mul(100) / total;
+            if share_3hop > 100u64.saturating_sub(self.budget_2hop_pct) {
+                self.borrowed_3hop = self.borrowed_3hop.saturating_add(1);
+            }
+        } else {
+            self.dispatched_2hop = self.dispatched_2hop.saturating_add(1);
+            let total = self.dispatched_total.max(1);
+            let share_2hop = self.dispatched_2hop.saturating_mul(100) / total;
+            if share_2hop > self.budget_2hop_pct {
+                self.borrowed_2hop = self.borrowed_2hop.saturating_add(1);
+            }
+        }
         PopOutcome::Dispatched(Box::new(SchedulerDispatch {
             task,
             family,
@@ -569,14 +791,33 @@ impl QuoteScheduler {
     /// preserving its original enqueue time, tier and sequence.
     pub(super) fn requeue(&mut self, dispatch: SchedulerDispatch) {
         let route_index = dispatch.task.route_index;
+        // Phase 21 P1-5: undo every counter pop_next incremented, not only
+        // in-flight/market-served. Family served, dispatched totals, and
+        // the sliding hop window previously leaked on every Full requeue.
+        let is_three_hop = dispatch.task.candidate.route_hops.len() >= 3;
         if let Some(state) = self.families.get_mut(&dispatch.family) {
             state.in_flight = state.in_flight.saturating_sub(1);
+            state.served = state.served.saturating_sub(1);
         }
         if let Some(market_stats) = self.markets.get_mut(&dispatch.market) {
             market_stats.in_flight = market_stats.in_flight.saturating_sub(1);
             market_stats.served = market_stats.served.saturating_sub(1);
         }
         self.in_flight_total = self.in_flight_total.saturating_sub(1);
+        self.dispatched_total = self.dispatched_total.saturating_sub(1);
+        if is_three_hop {
+            self.dispatched_3hop = self.dispatched_3hop.saturating_sub(1);
+        } else {
+            self.dispatched_2hop = self.dispatched_2hop.saturating_sub(1);
+        }
+        if self
+            .dispatch_hop_window
+            .back()
+            .copied()
+            .is_some_and(|hop| hop == u8::from(is_three_hop))
+        {
+            self.dispatch_hop_window.pop_back();
+        }
         let generation = {
             let gen = self.generations.entry(route_index).or_insert(0);
             *gen = gen.saturating_add(1);
@@ -584,6 +825,11 @@ impl QuoteScheduler {
         };
         let family = dispatch.family;
         let market = dispatch.market;
+        let failure_penalty = self
+            .route_failure_penalties
+            .get(&route_index)
+            .copied()
+            .unwrap_or(0);
         if let Some(state) = self.families.get_mut(&family) {
             state
                 .market_heaps
@@ -591,6 +837,7 @@ impl QuoteScheduler {
                 .or_default()
                 .push(Reverse(HeapEntry {
                     tier: dispatch.tier,
+                    failure_penalty,
                     rank_bucket: dispatch.rank_bucket,
                     seq: dispatch.seq,
                     generation,
@@ -770,6 +1017,12 @@ impl QuoteScheduler {
             "ttl_ms": self.ttl.as_millis(),
             "per_family_cap": self.per_family_cap,
             "dispatched_total": self.dispatched_total,
+            "dispatch_hop_window_len": self.dispatch_hop_window.len(),
+            "dispatch_hop_window_3hop": self
+                .dispatch_hop_window
+                .iter()
+                .filter(|hop| **hop == 1)
+                .count(),
             "coalesced_total": self.coalesced_total,
             "full_total": self.full_total,
             "expired_total": self.expired_total,
@@ -777,6 +1030,58 @@ impl QuoteScheduler {
             "scheduler_wait_p50_us": self.scheduler_wait_percentile_us(50),
             "scheduler_wait_p95_us": self.scheduler_wait_percentile_us(95),
             "scheduler_wait_p99_us": self.scheduler_wait_percentile_us(99),
+            "evicted_expired_total": self.evicted_expired_total,
+            "penalized_routes_count": self.route_failure_penalties.len(),
+            "scheduler_wait_by_hop_us": {
+                "2_hop": {
+                    "p50": latency_percentile_us(&self.scheduler_wait_2hop_samples_us, 50),
+                    "p95": latency_percentile_us(&self.scheduler_wait_2hop_samples_us, 95),
+                    "p99": latency_percentile_us(&self.scheduler_wait_2hop_samples_us, 99),
+                },
+                "3_hop": {
+                    "p50": latency_percentile_us(&self.scheduler_wait_3hop_samples_us, 50),
+                    "p95": latency_percentile_us(&self.scheduler_wait_3hop_samples_us, 95),
+                    "p99": latency_percentile_us(&self.scheduler_wait_3hop_samples_us, 99),
+                },
+            },
+            "scheduler_wait_by_tier_us": {
+                "tier_0_near_profit": {
+                    "p50": latency_percentile_us(&self.scheduler_wait_by_tier_us[0], 50),
+                    "p95": latency_percentile_us(&self.scheduler_wait_by_tier_us[0], 95),
+                    "p99": latency_percentile_us(&self.scheduler_wait_by_tier_us[0], 99),
+                },
+                "tier_1_ws_triggered": {
+                    "p50": latency_percentile_us(&self.scheduler_wait_by_tier_us[1], 50),
+                    "p95": latency_percentile_us(&self.scheduler_wait_by_tier_us[1], 95),
+                    "p99": latency_percentile_us(&self.scheduler_wait_by_tier_us[1], 99),
+                },
+                "tier_2_route_refresh": {
+                    "p50": latency_percentile_us(&self.scheduler_wait_by_tier_us[2], 50),
+                    "p95": latency_percentile_us(&self.scheduler_wait_by_tier_us[2], 95),
+                    "p99": latency_percentile_us(&self.scheduler_wait_by_tier_us[2], 99),
+                },
+                "tier_3_first_quote": {
+                    "p50": latency_percentile_us(&self.scheduler_wait_by_tier_us[3], 50),
+                    "p95": latency_percentile_us(&self.scheduler_wait_by_tier_us[3], 95),
+                    "p99": latency_percentile_us(&self.scheduler_wait_by_tier_us[3], 99),
+                },
+            },
+            "scheduler_budget_by_hop_count": {
+                "2_hop_pct": self.budget_2hop_pct,
+                "3_hop_pct": 100u64.saturating_sub(self.budget_2hop_pct),
+            },
+            "scheduler_enqueued_by_hop_count": {
+                "2_hop": self.enqueued_2hop,
+                "3_hop": self.enqueued_3hop,
+            },
+            "scheduler_consumed_by_hop_count": {
+                "2_hop": self.dispatched_2hop,
+                "3_hop": self.dispatched_3hop,
+            },
+            "scheduler_borrowed_capacity_by_hop_count": {
+                "2_hop": self.borrowed_2hop,
+                "3_hop": self.borrowed_3hop,
+            },
             "execution_p50_us": self.execution_percentile_us(50),
             "execution_p95_us": self.execution_percentile_us(95),
             "execution_p99_us": self.execution_percentile_us(99),
@@ -1287,5 +1592,161 @@ mod tests {
             }
             _ => panic!("expected starved route 1 dispatch"),
         }
+    }
+
+    #[test]
+    fn phase18_three_hop_fair_budget_prevents_starvation() {
+        let mut scheduler = QuoteScheduler::new(4, Duration::from_secs(60), 2, 4);
+        let t0 = Instant::now();
+        let wsol = Pubkey::new_unique();
+        let usdc = Pubkey::new_unique();
+
+        let mut two_hop = candidate("Raydium-CLMM", "Meteora-DLMM", 10);
+        two_hop.loan_mint = wsol;
+        two_hop.mid_mint = usdc;
+
+        let mut three_hop = candidate("Raydium-CLMM", "Meteora-DLMM", 10);
+        three_hop.loan_mint = wsol;
+        three_hop.mid_mint = usdc;
+        let jup = Pubkey::new_unique();
+        three_hop.route_hops = vec![
+            RouteHop {
+                pool: Pubkey::new_unique(),
+                direction: LegDirection {
+                    swap_for_y: SwapForY::X_TO_Y,
+                    input_mint: wsol,
+                    output_mint: usdc,
+                },
+            },
+            RouteHop {
+                pool: Pubkey::new_unique(),
+                direction: LegDirection {
+                    swap_for_y: SwapForY::X_TO_Y,
+                    input_mint: usdc,
+                    output_mint: jup,
+                },
+            },
+            RouteHop {
+                pool: Pubkey::new_unique(),
+                direction: LegDirection {
+                    swap_for_y: SwapForY::Y_TO_X,
+                    input_mint: jup,
+                    output_mint: wsol,
+                },
+            },
+        ];
+        three_hop.route_dexes.push("Raydium-CPMM");
+
+        let revisions = vec![10u64; 2];
+        let empty = HashSet::new();
+        // Dispatch one 2-hop first so 3-hop share is 0% (< 30% reserved budget).
+        scheduler.enqueue(task(0, 10, two_hop.clone()), TIER_WS_TRIGGERED, 10, 1, t0);
+        match scheduler.pop_next(t0, &revisions, &empty) {
+            PopOutcome::Dispatched(d) => {
+                assert_eq!(d.task.route_index, 0);
+                scheduler.record_completion_classified(d.family, d.market, 100_000, 10, false);
+            }
+            _ => panic!("expected initial 2-hop dispatch"),
+        }
+
+        // Now enqueue both a higher-rank 2-hop and a lower-rank 3-hop at the same tier.
+        scheduler.enqueue(task(0, 10, two_hop), TIER_WS_TRIGGERED, 10, 2, t0);
+        scheduler.enqueue(task(1, 10, three_hop), TIER_WS_TRIGGERED, 10, 3, t0);
+        match scheduler.pop_next(t0, &revisions, &empty) {
+            PopOutcome::Dispatched(d) => {
+                assert_eq!(
+                    d.task.route_index, 1,
+                    "starved 3-hop route must be prioritized under 30% fair budget"
+                );
+            }
+            _ => panic!("expected 3-hop dispatch under fair budget"),
+        }
+    }
+
+    #[test]
+    fn phase19_opportunity_aware_scheduler_evicts_expired_and_deprioritizes_failing_routes() {
+        let mut scheduler = QuoteScheduler::new(8, Duration::from_secs(5), 4, 4);
+        let t0 = Instant::now();
+        let wsol = Pubkey::new_unique();
+        let usdc = Pubkey::new_unique();
+
+        let mut failing_cand = candidate("Raydium-CLMM", "Meteora-DLMM", 100);
+        failing_cand.loan_mint = wsol;
+        failing_cand.mid_mint = usdc;
+
+        let mut healthy_cand = candidate("Raydium-CLMM", "Meteora-DLMM", 100);
+        healthy_cand.loan_mint = wsol;
+        healthy_cand.mid_mint = usdc;
+
+        let mut old_cand = candidate("Raydium-CLMM", "Meteora-DLMM", 50);
+        old_cand.loan_mint = wsol;
+        old_cand.mid_mint = usdc;
+
+        let revisions = vec![1u64; 3];
+        let empty = HashSet::new();
+
+        // Mark route 0 as repeatedly failing (e.g. missing_after_recovery).
+        scheduler.note_route_failure_penalty(0);
+        scheduler.note_route_failure_penalty(0);
+        // Enqueue route 0 (failing) and route 1 (healthy) at same tier & rank.
+        scheduler.enqueue(task(0, 1, failing_cand), TIER_WS_TRIGGERED, 7, 1, t0);
+        scheduler.enqueue(task(1, 1, healthy_cand), TIER_WS_TRIGGERED, 7, 2, t0);
+        // Healthy route must dispatch BEFORE failing route!
+        match scheduler.pop_next(t0, &revisions, &empty) {
+            PopOutcome::Dispatched(d) => assert_eq!(d.task.route_index, 1),
+            _ => panic!("expected healthy route 1 to dispatch first"),
+        }
+        // Clearing penalty restores route 0 eligibility.
+        scheduler.clear_route_failure_penalty(0);
+        // Proactive sweep evicts expired entries before dispatch.
+        scheduler.enqueue(task(2, 1, old_cand), TIER_FIRST_QUOTE, 6, 3, t0);
+        let evicted = scheduler.sweep_expired(t0 + Duration::from_secs(6));
+        assert!(evicted.contains(&0));
+        assert!(evicted.contains(&2));
+        assert_eq!(scheduler.pending_count(), 0);
+        let summary = scheduler.summary();
+        assert_eq!(summary["evicted_expired_total"], 2);
+        assert!(summary["scheduler_wait_by_hop_us"]["2_hop"]["p50"].is_number());
+        assert!(summary["scheduler_wait_by_tier_us"]["tier_1_ws_triggered"]["p50"].is_number());
+    }
+
+    #[test]
+    fn phase21_requeue_restores_dispatch_counters_and_penalty_refreshes_heap() {
+        let mut scheduler = QuoteScheduler::new(8, Duration::from_secs(60), 4, 4);
+        let t0 = Instant::now();
+        let wsol = Pubkey::new_unique();
+        let usdc = Pubkey::new_unique();
+        let mut cand = candidate("Raydium-CLMM", "Meteora-DLMM", 100);
+        cand.loan_mint = wsol;
+        cand.mid_mint = usdc;
+        let revisions = vec![1u64; 2];
+        let empty = HashSet::new();
+
+        scheduler.enqueue(task(0, 1, cand.clone()), TIER_WS_TRIGGERED, 7, 1, t0);
+        let dispatch = match scheduler.pop_next(t0, &revisions, &empty) {
+            PopOutcome::Dispatched(d) => d,
+            _ => panic!("expected dispatch"),
+        };
+        assert_eq!(scheduler.summary()["dispatched_total"], 1);
+        assert_eq!(scheduler.summary()["dispatch_hop_window_len"], 1);
+        scheduler.requeue(*dispatch);
+        let summary = scheduler.summary();
+        assert_eq!(summary["dispatched_total"], 0);
+        assert_eq!(summary["dispatch_hop_window_len"], 0);
+        assert_eq!(summary["dispatch_hop_window_3hop"], 0);
+        assert_eq!(scheduler.pending_count(), 1);
+
+        // Penalty note on a pending route refreshes its heap entry
+        // (generation bump) so the live penalty reaches dispatch scoring.
+        let generation_before = scheduler.generations.get(&0).copied().unwrap_or(0);
+        scheduler.note_route_failure_penalty(0);
+        assert_eq!(scheduler.summary()["penalized_routes_count"], 1);
+        assert!(
+            scheduler.generations.get(&0).copied().unwrap_or(0) > generation_before,
+            "penalty change must refresh the pending heap entry"
+        );
+        // A fresh enqueue decays the penalty (route inputs changed).
+        scheduler.enqueue(task(0, 1, cand), TIER_WS_TRIGGERED, 7, 2, t0);
+        assert_eq!(scheduler.summary()["penalized_routes_count"], 0);
     }
 }

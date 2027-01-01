@@ -681,6 +681,72 @@ mod tests {
     }
 
     #[test]
+    fn phase21_fast_sizing_honors_caller_budget_without_analytical_profile() {
+        // Phase 21 regression (RC-02): the fast multi-hop sizer must honor
+        // the caller's exact-evaluation budget instead of silently clamping
+        // it to the 48-evaluation fallback, and must disclose that the
+        // bounded legacy search produced the plan.
+        let mint_a = Pubkey::new_unique();
+        let mint_b = Pubkey::new_unique();
+        let mint_c = Pubkey::new_unique();
+        let reserve = Pubkey::new_unique();
+        let program = Pubkey::new_unique();
+        let p_ab = Pubkey::new_unique();
+        let p_bc = Pubkey::new_unique();
+        let p_ca = Pubkey::new_unique();
+        let mut pools = HashMap::new();
+        pools.insert(p_ab, (mint_a, mint_b, 11_000, 9_000));
+        pools.insert(p_bc, (mint_b, mint_c, 11_000, 9_000));
+        pools.insert(p_ca, (mint_c, mint_a, 10_000, 9_000));
+        let dex = GraphMockDex {
+            program,
+            impact_threshold: None,
+            infeasible_ranges: Vec::new(),
+            pools,
+            boundaries: HashMap::new(),
+        };
+        let flash = ZeroFlash {
+            program,
+            mint: mint_a,
+        };
+        let view = view_for(&[p_ab, p_bc, p_ca], program);
+        let mut graph = RouteGraph::new();
+        graph.add_pool_from_view(p_ab, &dex, &view).unwrap();
+        graph.add_pool_from_view(p_bc, &dex, &view).unwrap();
+        graph.add_pool_from_view(p_ca, &dex, &view).unwrap();
+        let route = graph
+            .discover_cycles(reserve, mint_a, 3, 10)
+            .into_iter()
+            .find(|route| route.hops[0].pool == p_ab)
+            .expect("forward A->B->C->A route");
+        let costs = ExternalCosts {
+            network_fee_lamports: 5_000,
+            priority_fee_lamports: 0,
+            tip_lamports: 0,
+            raw_per_lamport: Some((1, 1)),
+        };
+        let report = optimize_multi_hop_loan_amount_fast_scored_with_impact_limit(
+            &route,
+            &flash,
+            &dex,
+            &view,
+            SizingBounds {
+                min_loan_amount: 10_000,
+                max_loan_amount: 200_000,
+            },
+            300,
+            &costs,
+            None,
+            |plan| (plan.net_profit_raw, plan.net_profit_raw),
+        )
+        .expect("bounded fallback must produce a plan");
+        assert_eq!(report.evaluation_budget, 300);
+        assert_eq!(report.selection_reason, "bounded_search");
+        assert!(report.plan.net_profit_raw > 0);
+        assert!(report.evaluated > crate::optimizer::FAST_SIZING_FALLBACK_BUDGET);
+    }
+
+    #[test]
     fn tip_convergence_resizes_under_tip_inclusive_costs_and_stays_consistent() {
         let mint_a = Pubkey::new_unique();
         let mint_b = Pubkey::new_unique();

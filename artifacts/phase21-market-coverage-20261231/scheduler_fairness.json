@@ -1,0 +1,38 @@
+{
+  "runA-curated": {
+    "pending": 14,
+    "in_flight": 6,
+    "dispatched_total": 31,
+    "dispatch_hop_window_len": 31,
+    "dispatch_hop_window_3hop": 4,
+    "penalized_routes_count": 0,
+    "evicted_expired_total": 0,
+    "expired_total": 0,
+    "coalesced_total": 251,
+    "full_total": 0
+  },
+  "runB-targeted": {
+    "pending": 125,
+    "in_flight": 10,
+    "dispatched_total": 219,
+    "dispatch_hop_window_len": 219,
+    "dispatch_hop_window_3hop": 60,
+    "penalized_routes_count": 16,
+    "evicted_expired_total": 0,
+    "expired_total": 0,
+    "coalesced_total": 2852,
+    "full_total": 0
+  },
+  "runC-targeted": {
+    "pending": 64,
+    "in_flight": 12,
+    "dispatched_total": 281,
+    "dispatch_hop_window_len": 256,
+    "dispatch_hop_window_3hop": 47,
+    "penalized_routes_count": 30,
+    "evicted_expired_total": 0,
+    "expired_total": 0,
+    "coalesced_total": 4135,
+    "full_total": 0
+  }
+}

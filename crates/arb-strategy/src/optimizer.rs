@@ -463,6 +463,12 @@ pub fn optimize_loan_amount_analytical(
 /// Exact-quote budget of the legacy bounded search used only as the fast
 /// path's fallback when no proven analytical maximizer exists.
 pub const FAST_SIZING_FALLBACK_BUDGET: usize = 48;
+/// Upper bound honored for a caller-supplied fallback budget (RC-02): the
+/// scanner configures up to 2,048 evaluations (`SCAN_MAX_LOAN_SIZE_EVALUATIONS`);
+/// the fast path must honor that request (capped here for safety) instead of
+/// silently clamping every caller to [`FAST_SIZING_FALLBACK_BUDGET`]. A
+/// `max_candidates` of 0 still selects the 48-evaluation default.
+pub const FAST_SIZING_FALLBACK_MAX_BUDGET: usize = 2_048;
 /// Exact quotes probed on the analytical fast path: the continuous root and
 /// its ±1..±4 raw-unit neighbors (integer rounding can shift the exact
 /// argmax by a few raw units; `evaluated + infeasible` never exceeds 9).
@@ -474,9 +480,9 @@ pub const FAST_SIZING_MAX_QUOTES: usize = 9;
 /// flash fee and minimum, fixed external costs, dynamic Jito tip). When the
 /// analytical solver cannot prove a maximum (missing/incomplete curve
 /// profile, uncovered domain, or every neighbor quote infeasible), falls
-/// back to the bounded exact-quote engine capped at
-/// [`FAST_SIZING_FALLBACK_BUDGET`] evaluations regardless of the caller's
-/// `max_candidates` (0 selects the cap). The exact quote remains the
+/// back to the bounded exact-quote engine honoring the caller's
+/// `max_candidates` budget capped at [`FAST_SIZING_FALLBACK_MAX_BUDGET`]
+/// (0 selects the [`FAST_SIZING_FALLBACK_BUDGET`] default). The exact quote remains the
 /// admission authority; the continuous root is never executable by itself.
 #[allow(clippy::too_many_arguments)]
 pub fn optimize_loan_amount_fast(
@@ -586,7 +592,16 @@ pub fn optimize_loan_amount_fast_scratch(
                     let mut min_profitable: Option<u64> = None;
                     let mut max_profitable: Option<u64> = None;
                     let mut max_safe: u64 = 0;
-                    let amounts = neighbor_amounts(root, lo, effective_hi);
+                    // Phase 21: probe domain boundaries alongside the
+                    // analytical neighbors; interior optima are not
+                    // guaranteed under tick/bin/fee discontinuities.
+                    let mut amounts = neighbor_amounts(root, lo, effective_hi);
+                    if !amounts.contains(&lo) {
+                        amounts.push(lo);
+                    }
+                    if !amounts.contains(&effective_hi) {
+                        amounts.push(effective_hi);
+                    }
                     for amount in amounts {
                         match evaluate_loop_with_directions(
                             loop_def,
@@ -629,28 +644,33 @@ pub fn optimize_loan_amount_fast_scratch(
                             Err(_) => infeasible += 1,
                         }
                     }
-                    if let (Some(plan), Some(score)) = (best_plan, best_score) {
-                        return Ok(SizingReport {
-                            evaluated,
-                            infeasible,
-                            skipped_by_budget: 0,
-                            total_candidates: evaluated + infeasible,
-                            depth_capped_max,
-                            analytic_estimate: Some(root),
-                            min_profitable_input: min_profitable,
-                            max_profitable_input: max_profitable,
-                            best_net_after_fees: score.0,
-                            max_safe_input: max_safe,
-                            elapsed_ns: u64::try_from(started.elapsed().as_nanos())
-                                .unwrap_or(u64::MAX),
-                            refined: true,
-                            boundaries_truncated: false,
-                            boundaries_unsupported: false,
-                            boundaries_complete: true,
-                            globally_optimal: false,
-                            evaluated_sizes,
-                            plan,
-                        });
+                    // Phase 21: an unproven analytical maximum must not
+                    // terminate the search on its neighbor probes alone;
+                    // fall through to the bounded fallback below.
+                    if analytic.continuous_model_maximum_proven {
+                        if let (Some(plan), Some(score)) = (best_plan, best_score) {
+                            return Ok(SizingReport {
+                                evaluated,
+                                infeasible,
+                                skipped_by_budget: 0,
+                                total_candidates: evaluated + infeasible,
+                                depth_capped_max,
+                                analytic_estimate: Some(root),
+                                min_profitable_input: min_profitable,
+                                max_profitable_input: max_profitable,
+                                best_net_after_fees: score.0,
+                                max_safe_input: max_safe,
+                                elapsed_ns: u64::try_from(started.elapsed().as_nanos())
+                                    .unwrap_or(u64::MAX),
+                                refined: true,
+                                boundaries_truncated: false,
+                                boundaries_unsupported: false,
+                                boundaries_complete: true,
+                                globally_optimal: false,
+                                evaluated_sizes,
+                                plan,
+                            });
+                        }
                     }
                 }
             }
@@ -659,7 +679,7 @@ pub fn optimize_loan_amount_fast_scratch(
     let fallback_budget = if max_candidates == 0 {
         FAST_SIZING_FALLBACK_BUDGET
     } else {
-        max_candidates.clamp(1, FAST_SIZING_FALLBACK_BUDGET)
+        max_candidates.clamp(1, FAST_SIZING_FALLBACK_MAX_BUDGET)
     };
     let mut report = optimize_loan_amount_with_tip_scratch(
         loop_def,

@@ -228,10 +228,17 @@ fn floor_div(amount: u128, numerator: u128, denominator: u128) -> Option<u128> {
 /// Exact port of `Fees::split_creator_fee`:
 /// `floor(total_fee * creator_rate / (trade_rate + creator_rate))`.
 fn split_creator_fee(total_fee: u128, trade_fee_rate: u64, creator_fee_rate: u64) -> Option<u128> {
+    // Phase 21 P1-8: a pool with both rates zero charges no fee at all, so
+    // the creator share is a known zero — not a division-by-zero rejection
+    // of an otherwise valid zero-fee swap.
+    let denominator = trade_fee_rate.checked_add(creator_fee_rate)?;
+    if denominator == 0 {
+        return Some(0);
+    }
     floor_div(
         total_fee,
         u128::from(creator_fee_rate),
-        u128::from(trade_fee_rate.checked_add(creator_fee_rate)?),
+        u128::from(denominator),
     )
 }
 
@@ -1365,9 +1372,12 @@ mod tests {
         assert_eq!(protocol, 0);
         // split: floor(total * creator / (trade + creator))
         assert_eq!(split_creator_fee(9, 2500, 2500), Some(4));
-        // Upstream `Fees::floor_div` returns None on a zero denominator
-        // (fees.rs at rev 3d69122790e97cd6aff24e8ba95940793773f58c).
-        assert_eq!(split_creator_fee(100, 0, 0), None);
+        // Phase 21 P1-8 regression: with both rates zero the total fee is
+        // necessarily zero (caller derives it from the same rates), and the
+        // creator share of a zero fee is a known zero — not a rejection of
+        // an otherwise valid zero-fee swap. (Upstream floor_div returns
+        // None on a zero denominator; guarded here to match executability.)
+        assert_eq!(split_creator_fee(0, 0, 0), Some(0));
     }
 
     #[test]
