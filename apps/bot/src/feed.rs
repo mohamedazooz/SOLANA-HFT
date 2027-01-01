@@ -913,6 +913,7 @@ mod feed_batch_barrier_tests {
                 timed_out_cumulative: 2,
                 duplicate_requests_suppressed: 4,
                 last_notification_age_ms: Some(500),
+                ..SubscriptionLifecycleSnapshot::default()
             },
             SubscriptionLifecycleSnapshot {
                 pending: 0,
@@ -922,6 +923,7 @@ mod feed_batch_barrier_tests {
                 timed_out_cumulative: 7,
                 duplicate_requests_suppressed: 1,
                 last_notification_age_ms: Some(120),
+                ..SubscriptionLifecycleSnapshot::default()
             },
             SubscriptionLifecycleSnapshot::default(),
         ];

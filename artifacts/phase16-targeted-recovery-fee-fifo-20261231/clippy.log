@@ -1,0 +1,8 @@
+﻿cargo :     Checking bot v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\apps\bot)
+At line:1 char:284
++ ... EXITCODE }; cargo clippy --workspace --all-targets -- -D warnings 2>& ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (    Checking bo...A-HFT\apps\bot):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 17.62s

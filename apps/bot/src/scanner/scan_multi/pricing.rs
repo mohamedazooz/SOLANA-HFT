@@ -150,6 +150,70 @@ impl ExternalCostQuote {
         }
         reasons
     }
+
+    /// Phase 15 typed, attributable incomplete-cost reasons. Only flags a
+    /// component as unavailable when the execution path actually uses it
+    /// (e.g. Jito tip is never flagged when `jito_tip_applicable == false`).
+    pub fn typed_incomplete_reasons(&self) -> Vec<&'static str> {
+        let mut reasons = Vec::new();
+        if !self.base_fee_configured {
+            reasons.push("base_fee_unavailable");
+        }
+        let fresh = self.priority_fee_status.is_fresh_market_observation()
+            && priority_fee_sample_source_is_fresh(
+                self.priority_fee_sample_count,
+                &self.priority_fee_source,
+            );
+        if !fresh {
+            let src = self.priority_fee_source.as_str();
+            let reason = match self.priority_fee_status {
+                PriorityFeeStatus::MissingWritableAccounts => "priority_fee_account_set_mismatch",
+                PriorityFeeStatus::InvalidSample => {
+                    if src.contains("over-128") {
+                        "priority_fee_account_set_mismatch"
+                    } else {
+                        "priority_fee_invalid_response"
+                    }
+                }
+                PriorityFeeStatus::StaleObservation => "priority_fee_cache_expired",
+                PriorityFeeStatus::ProviderUnavailable => {
+                    if src.contains("timeout") {
+                        "priority_fee_provider_timeout"
+                    } else {
+                        "priority_fee_provider_error"
+                    }
+                }
+                PriorityFeeStatus::FallbackEstimate => {
+                    if src.contains("no-cache") {
+                        "priority_fee_cache_miss"
+                    } else if src.contains("stale") {
+                        "priority_fee_cache_expired"
+                    } else {
+                        "priority_fee_cache_miss"
+                    }
+                }
+                PriorityFeeStatus::LiveObserved
+                | PriorityFeeStatus::FreshCachedObservation
+                | PriorityFeeStatus::BudgetCapped => {
+                    if src.contains("stale") {
+                        "fee_snapshot_expired"
+                    } else {
+                        "priority_fee_cache_miss"
+                    }
+                }
+            };
+            reasons.push(reason);
+        } else if !self.priority_fee_configured {
+            reasons.push("priority_fee_cache_miss");
+        }
+        if self.jito_tip_applicable && !self.tip_configured {
+            reasons.push("jito_tip_unavailable");
+        }
+        if !self.conversion_complete {
+            reasons.push("valuation_unavailable");
+        }
+        reasons
+    }
 }
 
 /// A fallback amount is useful for conservative ranking, but it is not a
@@ -295,7 +359,425 @@ const BOUNDED_SYNC_PRIORITY_FEE_TIMEOUT: std::time::Duration =
     std::time::Duration::from_millis(400);
 const DEFAULT_PRIORITY_FEE_MAX_RPS: u64 = 4;
 const MAX_CONCURRENT_PRIORITY_FEE_FETCHES: usize = 2;
+/// Phase 6: the synchronous (gross-positive / probe) fee fetch gets its OWN
+/// in-flight pool, separate from background warmer threads. Background
+/// fetches may occupy their 2s budget holding the shared pool, which in
+/// Phase 5 saturated every cold sync probe (`...-concurrency-saturated`,
+/// 15/15 failed) before it could issue a single request. Sync fetches are
+/// rare (only `gross_profit > 0` or explicit probes), so a dedicated pool
+/// capped at 2 bounds total fee concurrency at 4 without starving either
+/// path. This does not raise any timeout by default.
+const MAX_CONCURRENT_SYNC_PRIORITY_FEE_FETCHES: usize = 2;
 const STALE_CACHE_MAX_FACTOR: u32 = 12;
+
+/// Bounded synchronous fee-fetch budget. Default unchanged from Phase 5
+/// (400ms); `SCAN_PRIORITY_FEE_SYNC_TIMEOUT_MS` (clamped 100..=2000ms)
+/// exists so operators can measure cold-probe behavior under a known
+/// degraded provider RTT instead of hard-coding a larger value.
+fn sync_priority_fee_timeout_from_value(configured: Option<&str>) -> std::time::Duration {
+    let parsed = configured
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or_else(|| BOUNDED_SYNC_PRIORITY_FEE_TIMEOUT.as_millis() as u64);
+    std::time::Duration::from_millis(parsed.clamp(100, 2_000))
+}
+
+fn configured_sync_priority_fee_timeout() -> std::time::Duration {
+    sync_priority_fee_timeout_from_value(
+        std::env::var("SCAN_PRIORITY_FEE_SYNC_TIMEOUT_MS")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// Phase 6 provider-failure classes for fee endpoints. The Phase 5 code
+/// collapsed every failure into one branch that cooled the provider down
+/// for the full freshness `refresh` window (5-10s), whether the cause was
+/// a transient timeout, an HTTP 429, or an HTTP 403 auth failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FeeProviderFailure {
+    RateLimited,
+    Forbidden,
+    InvalidSample,
+    Transient,
+}
+
+fn classify_fee_provider_error_text(error: &str) -> FeeProviderFailure {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("429") || lower.contains("too many requests") || lower.contains("rate limit")
+    {
+        FeeProviderFailure::RateLimited
+    } else if lower.contains("403")
+        || lower.contains("forbidden")
+        || lower.contains("unauthorized")
+        || lower.contains("access denied")
+    {
+        FeeProviderFailure::Forbidden
+    } else if lower.contains("invalid prioritization") || lower.contains("invalid sample") {
+        FeeProviderFailure::InvalidSample
+    } else {
+        FeeProviderFailure::Transient
+    }
+}
+
+fn fee_provider_failure_from_http_status(status: u16) -> FeeProviderFailure {
+    match status {
+        429 => FeeProviderFailure::RateLimited,
+        403 => FeeProviderFailure::Forbidden,
+        _ => FeeProviderFailure::Transient,
+    }
+}
+
+/// Bounded, class-differentiated provider cooldown (pure, unit-tested):
+/// - `RateLimited`: at least `max(refresh, 5s)`, doubling per consecutive
+///   failure (shift capped at 3), hard cap 60s;
+/// - `Forbidden`: at least `max(refresh, 30s)`, hard cap 300s (auth/config
+///   failures do not heal by retrying quickly);
+/// - `Transient`: base `clamp(refresh, 100ms, 1s)` doubling per consecutive
+///   failure, hard cap `clamp(refresh, 5s, 30s)` — one slow response no
+///   longer cools a provider for the whole freshness window, while the
+///   per-provider token bucket (4 rps) still bounds retry pressure;
+/// - `InvalidSample`: zero (caller must not cool down on bad payloads).
+fn fee_provider_cooldown_duration(
+    class: FeeProviderFailure,
+    consecutive_failures: u32,
+    refresh: std::time::Duration,
+) -> std::time::Duration {
+    let streak_shift = consecutive_failures.saturating_sub(1).min(3);
+    match class {
+        FeeProviderFailure::RateLimited => {
+            let base = refresh.max(Duration::from_secs(5));
+            base.saturating_mul(1u32 << streak_shift)
+                .min(Duration::from_secs(60))
+        }
+        FeeProviderFailure::Forbidden => refresh
+            .max(Duration::from_secs(30))
+            .min(Duration::from_secs(300)),
+        FeeProviderFailure::Transient => {
+            let base = refresh
+                .max(Duration::from_millis(100))
+                .min(Duration::from_secs(1));
+            let cap = refresh
+                .max(Duration::from_secs(5))
+                .min(Duration::from_secs(30));
+            base.saturating_mul(1u32 << streak_shift).min(cap)
+        }
+        FeeProviderFailure::InvalidSample => Duration::ZERO,
+    }
+}
+
+/// One bounded retry is allowed only when the remaining budget comfortably
+/// covers another attempt plus backoff (pure, unit-tested).
+fn fee_should_retry_transient(remaining: std::time::Duration, already_retried: bool) -> bool {
+    !already_retried && remaining > Duration::from_millis(150)
+}
+
+// Phase 6 independent fee telemetry (process-local counters, integer only).
+static FEE_TELEMETRY_SYNC_ATTEMPTS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FEE_TELEMETRY_SYNC_LIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FEE_TELEMETRY_SYNC_SATURATED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FEE_TELEMETRY_BACKGROUND_SPAWNED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FEE_TELEMETRY_BACKGROUND_NOT_STARTED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FEE_TELEMETRY_PROVIDER_RATE_LIMITED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FEE_TELEMETRY_PROVIDER_FORBIDDEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FEE_TELEMETRY_PROVIDER_TRANSIENT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FEE_TELEMETRY_PROVIDER_COOLDOWN_SKIPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FEE_TELEMETRY_HELIUS_RETRIES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FEE_ORACLE_CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FEE_ORACLE_CACHE_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FEE_ORACLE_CACHE_EXPIRED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FEE_ORACLE_PREWARM_ENQUEUED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FEE_ORACLE_PREWARM_DEDUPLICATED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FEE_ORACLE_PREWARM_SKIPPED_FRESH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FEE_ORACLE_PREWARM_SKIPPED_INVALID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FEE_ORACLE_PREWARM_COMPLETED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FEE_ORACLE_PREWARM_FAILED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FEE_PREWARM_CREATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FEE_PREWARM_QUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FEE_PREWARM_STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FEE_PREWARM_QUEUE_FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FEE_PREWARM_EXPIRED_BEFORE_START: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FEE_PREWARM_CANCELLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FEE_PREWARM_COOLDOWN_DEFERRED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FEE_PREWARM_CACHE_UPDATED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FEE_REFRESH_DUE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FEE_REFRESH_ENQUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FEE_REFRESH_COALESCED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FEE_REFRESH_SKIPPED_FRESH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FEE_REFRESH_EXPIRED_BEFORE_REFRESH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FEE_REFRESH_COOLDOWN_SKIPPED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FEE_REFRESH_BACKOFF_SKIPPED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FEE_REFRESH_CONSECUTIVE_COOLDOWNS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FEE_REFRESH_NEXT_ALLOWED_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FEE_CACHE_FRESH_AT_EQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FEE_CACHE_EXPIRED_AT_EQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FEE_CACHE_MISS_AT_EQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FEE_ACTIVE_KEY_REGISTRATIONS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static FEE_ACTIVE_ROUTE_KEYS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::VecDeque<Vec<Pubkey>>>,
+> = std::sync::OnceLock::new();
+const MAX_ACTIVE_REGISTERED_FEE_KEY_SETS: usize = 64;
+
+/// Canonical sorted, deduplicated writable-account key builder used by both
+/// Fee Oracle pre-warming/proactive refresh and exact-quote lookups so cache
+/// keys always match identically.
+pub(super) fn canonical_fee_writable_keys(
+    pool_keys: &[Pubkey],
+    flash_required_keys: &[Pubkey],
+    loan_mint: Pubkey,
+) -> Vec<Pubkey> {
+    let mut keys = Vec::with_capacity(pool_keys.len() + flash_required_keys.len() + 1);
+    keys.extend_from_slice(pool_keys);
+    keys.extend_from_slice(flash_required_keys);
+    keys.push(loan_mint);
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
+/// Register the exact writable-account key set queried by an exact quote so
+/// proactive background refresh keeps *real* active route keys warm rather
+/// than mismatched startup approximations. Non-blocking, bounded LRU-ish ring.
+pub(super) fn register_active_route_fee_keys(keys: &[Pubkey]) {
+    if keys.is_empty() || keys.len() > MAX_RECENT_PRIORITY_FEE_ACCOUNT_KEYS {
+        return;
+    }
+    let mut canonical = keys.to_vec();
+    canonical.sort_unstable();
+    canonical.dedup();
+    let reg = FEE_ACTIVE_ROUTE_KEYS.get_or_init(Default::default);
+    let mut guard = reg
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(pos) = guard.iter().position(|existing| existing == &canonical) {
+        if pos + 1 != guard.len() {
+            if let Some(existing) = guard.remove(pos) {
+                guard.push_back(existing);
+            }
+        }
+        return;
+    }
+    if guard.len() >= MAX_ACTIVE_REGISTERED_FEE_KEY_SETS {
+        guard.pop_front();
+    }
+    guard.push_back(canonical);
+    fee_telemetry_add(&FEE_ACTIVE_KEY_REGISTRATIONS);
+}
+
+/// Return the most recently active canonical writable-account key sets (newest
+/// first), bounded to `limit`.
+pub(super) fn active_registered_fee_key_sets(limit: usize) -> Vec<Vec<Pubkey>> {
+    let Some(reg) = FEE_ACTIVE_ROUTE_KEYS.get() else {
+        return Vec::new();
+    };
+    let guard = reg
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.iter().rev().take(limit).cloned().collect()
+}
+
+fn active_registered_fee_key_set_count() -> usize {
+    FEE_ACTIVE_ROUTE_KEYS
+        .get()
+        .map(|reg| {
+            reg.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len()
+        })
+        .unwrap_or(0)
+}
+
+const DEFAULT_FEE_REFRESH_BEFORE_EXPIRY_MS: u64 = 1_500;
+const DEFAULT_FEE_REFRESH_JITTER_MS: u64 = 250;
+const DEFAULT_FEE_REFRESH_COOLDOWN_BACKOFF_BASE_MS: u64 = 3_000;
+const DEFAULT_FEE_REFRESH_COOLDOWN_BACKOFF_MAX_MS: u64 = 30_000;
+static FEE_PREWARM_QUEUE_WAIT_MS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::VecDeque<u64>>,
+> = std::sync::OnceLock::new();
+static FEE_PREWARM_PROVIDER_LATENCY_MS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::VecDeque<u64>>,
+> = std::sync::OnceLock::new();
+
+#[allow(dead_code)]
+const DEFAULT_PRIORITY_FEE_PREWARM_MAX_ROUTES: usize = 16;
+#[allow(dead_code)]
+const HARD_CAP_PRIORITY_FEE_PREWARM_MAX_ROUTES: usize = 64;
+const DEFAULT_FEE_PREWARM_QUEUE_CAP: usize = 32;
+const HARD_CAP_FEE_PREWARM_QUEUE_CAP: usize = 128;
+const DEFAULT_FEE_PREWARM_MAX_QUEUE_AGE: std::time::Duration = std::time::Duration::from_secs(10);
+const MAX_FEE_PREWARM_LATENCY_SAMPLES: usize = 256;
+
+fn record_fee_prewarm_latency(
+    slot: &'static std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<u64>>>,
+    duration: std::time::Duration,
+) {
+    let ring = slot.get_or_init(Default::default);
+    let mut guard = ring
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() >= MAX_FEE_PREWARM_LATENCY_SAMPLES {
+        guard.pop_front();
+    }
+    guard.push_back(u64::try_from(duration.as_millis()).unwrap_or(u64::MAX));
+}
+
+fn fee_prewarm_latency_pct(
+    slot: &'static std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<u64>>>,
+    pct: usize,
+) -> Option<u64> {
+    let mut samples: Vec<u64> = slot
+        .get()?
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .copied()
+        .collect();
+    if samples.is_empty() {
+        return None;
+    }
+    samples.sort_unstable();
+    let idx = (samples.len() - 1).saturating_mul(pct) / 100;
+    samples.get(idx).copied()
+}
+
+fn fee_prewarm_queue_depth() -> usize {
+    global_fee_prewarm_scheduler()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .queue
+        .len()
+}
+
+fn fee_telemetry_add(counter: &std::sync::atomic::AtomicU64) {
+    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Observable Phase 6 + Phase 15 fee-pipeline counters for probe/report JSON.
+pub(super) fn priority_fee_telemetry_summary() -> Value {
+    use std::sync::atomic::Ordering;
+    let load = |counter: &std::sync::atomic::AtomicU64| counter.load(Ordering::Relaxed);
+    serde_json::json!({
+        "sync_attempts": load(&FEE_TELEMETRY_SYNC_ATTEMPTS),
+        "sync_live_observed": load(&FEE_TELEMETRY_SYNC_LIVE),
+        "sync_concurrency_saturated": load(&FEE_TELEMETRY_SYNC_SATURATED),
+        "background_spawned": load(&FEE_TELEMETRY_BACKGROUND_SPAWNED),
+        "background_not_started": load(&FEE_TELEMETRY_BACKGROUND_NOT_STARTED),
+        "provider_rate_limited_failures": load(&FEE_TELEMETRY_PROVIDER_RATE_LIMITED),
+        "provider_forbidden_failures": load(&FEE_TELEMETRY_PROVIDER_FORBIDDEN),
+        "provider_transient_failures": load(&FEE_TELEMETRY_PROVIDER_TRANSIENT),
+        "provider_cooldown_skips": load(&FEE_TELEMETRY_PROVIDER_COOLDOWN_SKIPS),
+        "helius_bounded_retries": load(&FEE_TELEMETRY_HELIUS_RETRIES),
+        "fee_oracle_cache_hits": load(&FEE_ORACLE_CACHE_HITS),
+        "fee_oracle_cache_misses": load(&FEE_ORACLE_CACHE_MISSES),
+        "fee_oracle_cache_expired": load(&FEE_ORACLE_CACHE_EXPIRED),
+        "prewarm_enqueued": load(&FEE_ORACLE_PREWARM_ENQUEUED),
+        "prewarm_deduplicated": load(&FEE_ORACLE_PREWARM_DEDUPLICATED),
+        "prewarm_skipped_fresh": load(&FEE_ORACLE_PREWARM_SKIPPED_FRESH),
+        "prewarm_skipped_invalid": load(&FEE_ORACLE_PREWARM_SKIPPED_INVALID),
+        "prewarm_completed": load(&FEE_ORACLE_PREWARM_COMPLETED),
+        "prewarm_failed": load(&FEE_ORACLE_PREWARM_FAILED),
+        "fee_prewarm_created": load(&FEE_PREWARM_CREATED),
+        "fee_prewarm_queued": load(&FEE_PREWARM_QUEUED),
+        "fee_prewarm_deduplicated": load(&FEE_ORACLE_PREWARM_DEDUPLICATED),
+        "fee_prewarm_started": load(&FEE_PREWARM_STARTED),
+        "fee_prewarm_completed": load(&FEE_ORACLE_PREWARM_COMPLETED),
+        "fee_prewarm_failed": load(&FEE_ORACLE_PREWARM_FAILED),
+        "fee_prewarm_queue_full": load(&FEE_PREWARM_QUEUE_FULL),
+        "fee_prewarm_expired_before_start": load(&FEE_PREWARM_EXPIRED_BEFORE_START),
+        "fee_prewarm_cancelled": load(&FEE_PREWARM_CANCELLED),
+        "fee_prewarm_cooldown_deferred": load(&FEE_PREWARM_COOLDOWN_DEFERRED),
+        "fee_prewarm_cache_updated": load(&FEE_PREWARM_CACHE_UPDATED),
+        "fee_prewarm_queue_depth": fee_prewarm_queue_depth(),
+        "fee_prewarm_queue_wait_p50_ms": fee_prewarm_latency_pct(&FEE_PREWARM_QUEUE_WAIT_MS, 50),
+        "fee_prewarm_queue_wait_p95_ms": fee_prewarm_latency_pct(&FEE_PREWARM_QUEUE_WAIT_MS, 95),
+        "fee_prewarm_provider_latency_p50_ms": fee_prewarm_latency_pct(&FEE_PREWARM_PROVIDER_LATENCY_MS, 50),
+        "fee_prewarm_provider_latency_p95_ms": fee_prewarm_latency_pct(&FEE_PREWARM_PROVIDER_LATENCY_MS, 95),
+        "fee_refresh_due": load(&FEE_REFRESH_DUE),
+        "fee_refresh_enqueued": load(&FEE_REFRESH_ENQUEUED),
+        "fee_refresh_coalesced": load(&FEE_REFRESH_COALESCED),
+        "fee_refresh_skipped_fresh": load(&FEE_REFRESH_SKIPPED_FRESH),
+        "fee_refresh_expired_before_refresh": load(&FEE_REFRESH_EXPIRED_BEFORE_REFRESH),
+        "fee_refresh_cooldown_skipped": load(&FEE_REFRESH_COOLDOWN_SKIPPED),
+        "fee_refresh_backoff_skipped": load(&FEE_REFRESH_BACKOFF_SKIPPED),
+        "fee_refresh_consecutive_cooldowns": load(&FEE_REFRESH_CONSECUTIVE_COOLDOWNS),
+        "fee_cache_fresh_at_exact_quote": load(&FEE_CACHE_FRESH_AT_EQ),
+        "fee_cache_expired_at_exact_quote": load(&FEE_CACHE_EXPIRED_AT_EQ),
+        "fee_cache_miss_at_exact_quote": load(&FEE_CACHE_MISS_AT_EQ),
+        "fee_active_key_registrations": load(&FEE_ACTIVE_KEY_REGISTRATIONS),
+        "fee_active_registered_key_sets": active_registered_fee_key_set_count(),
+        "sync_pool_max_concurrent": MAX_CONCURRENT_SYNC_PRIORITY_FEE_FETCHES,
+        "background_pool_max_concurrent": MAX_CONCURRENT_PRIORITY_FEE_FETCHES,
+        "sync_timeout_ms_default": BOUNDED_SYNC_PRIORITY_FEE_TIMEOUT.as_millis(),
+        "sync_timeout_ms_configured": configured_sync_priority_fee_timeout().as_millis(),
+    })
+}
+
+static SCAN_PRIORITY_FEE_PROVIDER_FAILURES: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<String, u32>>,
+> = std::sync::OnceLock::new();
+
+fn record_fee_provider_failure(provider: &str) -> u32 {
+    let map = SCAN_PRIORITY_FEE_PROVIDER_FAILURES.get_or_init(Default::default);
+    let mut guard = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = guard.entry(provider.to_string()).or_insert(0);
+    *entry = entry.saturating_add(1);
+    *entry
+}
+
+fn reset_fee_provider_failures(provider: &str) {
+    if let Some(map) = SCAN_PRIORITY_FEE_PROVIDER_FAILURES.get() {
+        if let Ok(mut guard) = map.lock() {
+            guard.remove(provider);
+        }
+    }
+}
+
+/// Record a fee-provider failure, apply the class-differentiated bounded
+/// cooldown, and count it in telemetry. `InvalidSample` never cools down.
+fn apply_fee_provider_cooldown(
+    provider: &str,
+    class: FeeProviderFailure,
+    refresh: std::time::Duration,
+) {
+    match class {
+        FeeProviderFailure::RateLimited => fee_telemetry_add(&FEE_TELEMETRY_PROVIDER_RATE_LIMITED),
+        FeeProviderFailure::Forbidden => fee_telemetry_add(&FEE_TELEMETRY_PROVIDER_FORBIDDEN),
+        FeeProviderFailure::Transient => fee_telemetry_add(&FEE_TELEMETRY_PROVIDER_TRANSIENT),
+        FeeProviderFailure::InvalidSample => {}
+    }
+    let consecutive = record_fee_provider_failure(provider);
+    let cooldown = fee_provider_cooldown_duration(class, consecutive, refresh);
+    if !cooldown.is_zero() {
+        set_provider_cooldown(provider, std::time::Instant::now(), cooldown);
+    }
+}
 
 #[derive(Clone)]
 struct CachedPriorityFeeSamples {
@@ -343,6 +825,21 @@ struct PriorityFeeInFlightState {
 static SCAN_PRIORITY_FEE_IN_FLIGHT: std::sync::OnceLock<
     std::sync::Arc<std::sync::Mutex<PriorityFeeInFlightState>>,
 > = std::sync::OnceLock::new();
+
+/// Phase 6 separate synchronous fee-fetch pool (see
+/// `MAX_CONCURRENT_SYNC_PRIORITY_FEE_FETCHES`).
+static SCAN_PRIORITY_FEE_SYNC_IN_FLIGHT: std::sync::OnceLock<
+    std::sync::Arc<std::sync::Mutex<PriorityFeeInFlightState>>,
+> = std::sync::OnceLock::new();
+
+fn sync_priority_fee_in_flight(
+) -> &'static std::sync::Arc<std::sync::Mutex<PriorityFeeInFlightState>> {
+    SCAN_PRIORITY_FEE_SYNC_IN_FLIGHT.get_or_init(|| {
+        std::sync::Arc::new(std::sync::Mutex::new(PriorityFeeInFlightState {
+            keys: HashSet::new(),
+        }))
+    })
+}
 
 struct PriorityFeeTokenBucket {
     tokens_milli: u64,
@@ -418,6 +915,42 @@ fn provider_cooldown_active(provider: &str, now: std::time::Instant) -> bool {
     guard.get(provider).is_some_and(|until| now < *until)
 }
 
+/// Phase 18 cooldown-storm guard: returns `true` only when every configured
+/// RPC provider is currently in active cooldown. Returns `false` if at least
+/// one provider is ready to accept requests.
+fn all_fee_providers_in_cooldown(rpc_urls: &[String], now: std::time::Instant) -> bool {
+    if rpc_urls.is_empty() {
+        return true;
+    }
+    let map = SCAN_PRIORITY_FEE_PROVIDER_COOLDOWNS.get_or_init(Default::default);
+    let guard = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    rpc_urls
+        .iter()
+        .map(|u| provider_key(u))
+        .all(|pkey| guard.get(&pkey).is_some_and(|until| now < *until))
+}
+
+/// Phase 18 exponential backoff for proactive fee refreshes during provider
+/// cooldown storms (3s -> 6s -> 12s -> 24s -> 30s cap).
+fn proactive_refresh_backoff_ms(consecutive_cooldowns: u64) -> u64 {
+    let shift = consecutive_cooldowns.saturating_sub(1).min(4) as u32;
+    DEFAULT_FEE_REFRESH_COOLDOWN_BACKOFF_BASE_MS
+        .saturating_mul(1u64 << shift)
+        .min(DEFAULT_FEE_REFRESH_COOLDOWN_BACKOFF_MAX_MS)
+}
+
+fn current_unix_ms() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0),
+    )
+    .unwrap_or(u64::MAX)
+}
+
 fn set_provider_cooldown(provider: &str, now: std::time::Instant, duration: std::time::Duration) {
     let map = SCAN_PRIORITY_FEE_PROVIDER_COOLDOWNS.get_or_init(Default::default);
     let mut guard = map
@@ -466,10 +999,18 @@ fn try_begin_priority_fee_fetch_in(
     slot: &std::sync::Mutex<PriorityFeeInFlightState>,
     accounts: &[Pubkey],
 ) -> InFlightPermit {
+    try_begin_priority_fee_fetch_in_with_cap(slot, accounts, MAX_CONCURRENT_PRIORITY_FEE_FETCHES)
+}
+
+fn try_begin_priority_fee_fetch_in_with_cap(
+    slot: &std::sync::Mutex<PriorityFeeInFlightState>,
+    accounts: &[Pubkey],
+    max_concurrent: usize,
+) -> InFlightPermit {
     let mut guard = slot
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    try_begin_in_flight(&mut guard, accounts, MAX_CONCURRENT_PRIORITY_FEE_FETCHES)
+    try_begin_in_flight(&mut guard, accounts, max_concurrent)
 }
 
 #[cfg(test)]
@@ -574,17 +1115,20 @@ fn convert_cu_price_micro_lamports_with_cap(
         return (flat, "flat_fallback", None, false);
     };
     if cu_limit == 0 {
-        return (flat, "flat_fallback", Some(rate), false);
+        return (flat, "sample_floored_to_fallback", Some(rate), false);
     }
     let unbounded_lamports = match u128::from(rate).checked_mul(u128::from(cu_limit)) {
         Some(prod) => u64::try_from(prod.div_ceil(1_000_000)).unwrap_or(u64::MAX),
         None => u64::MAX,
     };
     let budget_capped = unbounded_lamports > max_cap;
+    // Phase 21 P0-4: keep the policy floor amount, but label a live sample
+    // raised to the floor distinctly from a missing-sample fallback
+    // (mirrors arb_strategy::v1_total_from_cu_price_samples).
     let (lamports, basis) = if unbounded_lamports > flat {
         (unbounded_lamports.min(max_cap), "sample_converted")
     } else {
-        (flat, "flat_fallback")
+        (flat, "sample_floored_to_fallback")
     };
     (lamports, basis, Some(rate), budget_capped)
 }
@@ -776,7 +1320,7 @@ fn helius_priority_fee_estimate_with_timeout(
     accounts: &[Pubkey],
     percentile_bps: u16,
     timeout: std::time::Duration,
-) -> Result<(&'static str, u64), PriorityFeeStatus> {
+) -> Result<(&'static str, u64), FeeProviderFailure> {
     let account_keys = accounts.iter().map(Pubkey::to_string).collect::<Vec<_>>();
     let body = serde_json::json!({
         "jsonrpc": "2.0",
@@ -800,18 +1344,22 @@ fn helius_priority_fee_estimate_with_timeout(
     let resp = agent
         .post(url)
         .send_json(&body)
-        .map_err(|_| PriorityFeeStatus::ProviderUnavailable)?;
+        .map_err(|error| match error {
+            ureq::Error::StatusCode(status) => fee_provider_failure_from_http_status(status),
+            other => classify_fee_provider_error_text(&other.to_string()),
+        })?;
     let json: Value = resp
         .into_body()
         .read_json()
-        .map_err(|_| PriorityFeeStatus::InvalidSample)?;
-    if json.get("error").is_some() {
-        return Err(PriorityFeeStatus::ProviderUnavailable);
+        .map_err(|_| FeeProviderFailure::InvalidSample)?;
+    if let Some(error) = json.get("error") {
+        return Err(classify_fee_provider_error_text(&error.to_string()));
     }
     let Some(levels) = json.get("result").and_then(|r| r.get("priorityFeeLevels")) else {
-        return Err(PriorityFeeStatus::InvalidSample);
+        return Err(FeeProviderFailure::InvalidSample);
     };
-    select_helius_priority_fee_level(levels, percentile_bps).ok_or(PriorityFeeStatus::InvalidSample)
+    select_helius_priority_fee_level(levels, percentile_bps)
+        .ok_or(FeeProviderFailure::InvalidSample)
 }
 
 #[cfg(test)]
@@ -831,6 +1379,7 @@ fn recent_priority_fee_samples(
     (obs.samples, obs.source)
 }
 
+#[cfg(test)]
 fn recent_priority_fee_observation(
     rpc_urls: &[String],
     writable_accounts: &[Pubkey],
@@ -851,6 +1400,28 @@ fn recent_priority_fee_observation(
         timeout,
         slot,
         false,
+        MAX_CONCURRENT_PRIORITY_FEE_FETCHES,
+    )
+}
+
+/// Phase 6 synchronous-pool entry: identical fetch logic, dedicated
+/// in-flight pool so background warmers cannot saturate sync leaders.
+fn recent_priority_fee_observation_sync_pool(
+    rpc_urls: &[String],
+    writable_accounts: &[Pubkey],
+    percentile_bps: u16,
+    refresh: std::time::Duration,
+    timeout: std::time::Duration,
+) -> PriorityFeeSampleObservation {
+    recent_priority_fee_observation_with_inflight_inner(
+        rpc_urls,
+        writable_accounts,
+        percentile_bps,
+        refresh,
+        timeout,
+        sync_priority_fee_in_flight(),
+        false,
+        MAX_CONCURRENT_SYNC_PRIORITY_FEE_FETCHES,
     )
 }
 
@@ -870,6 +1441,7 @@ fn recent_priority_fee_samples_with_inflight(
         PRIORITY_FEE_HTTP_TIMEOUT,
         inflight_lock,
         false,
+        MAX_CONCURRENT_PRIORITY_FEE_FETCHES,
     );
     (obs.samples, obs.source)
 }
@@ -889,9 +1461,11 @@ fn recent_priority_fee_observation_with_permit_held(
         PRIORITY_FEE_HTTP_TIMEOUT,
         inflight_lock,
         true,
+        MAX_CONCURRENT_PRIORITY_FEE_FETCHES,
     )
 }
 
+#[allow(clippy::too_many_arguments)] // one extra pool-cap argument (Phase 6); context-object refactor tracked separately
 fn recent_priority_fee_observation_with_inflight_inner(
     rpc_urls: &[String],
     writable_accounts: &[Pubkey],
@@ -900,6 +1474,7 @@ fn recent_priority_fee_observation_with_inflight_inner(
     timeout: std::time::Duration,
     inflight_lock: &std::sync::Mutex<PriorityFeeInFlightState>,
     permit_held: bool,
+    max_concurrent: usize,
 ) -> PriorityFeeSampleObservation {
     let mut accounts = writable_accounts.to_vec();
     accounts.sort_unstable();
@@ -946,7 +1521,7 @@ fn recent_priority_fee_observation_with_inflight_inner(
     let _fetch_guard = if permit_held {
         None
     } else {
-        match try_begin_priority_fee_fetch_in(inflight_lock, &accounts) {
+        match try_begin_priority_fee_fetch_in_with_cap(inflight_lock, &accounts, max_concurrent) {
             InFlightPermit::Acquired => Some(PriorityFeeFetchGuard {
                 lock: inflight_lock,
                 accounts: &accounts,
@@ -1004,49 +1579,75 @@ fn recent_priority_fee_observation_with_inflight_inner(
     let mut invalid_sample_seen = false;
     if let Some(helius_url) = resolve_helius_priority_fee_url(rpc_urls) {
         let pkey = provider_key(&helius_url);
-        if !provider_cooldown_active(&pkey, now) {
-            if try_acquire_provider_rate_token(&pkey, now) {
+        if provider_cooldown_active(&pkey, now) {
+            fee_telemetry_add(&FEE_TELEMETRY_PROVIDER_COOLDOWN_SKIPS);
+        } else if try_acquire_provider_rate_token(&pkey, now) {
+            // Phase 6 bounded retry: one retry on a transient failure only
+            // when the remaining budget covers it comfortably; 429/403 go
+            // straight to their class-differentiated cooldowns.
+            let mut helius_retried = false;
+            loop {
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if !remaining.is_zero() {
-                    match helius_priority_fee_estimate_with_timeout(
-                        &helius_url,
-                        &accounts,
-                        percentile_bps,
-                        remaining,
-                    ) {
-                        Ok((level, estimate)) => {
-                            let samples = vec![estimate];
-                            let source = format!("helius-priority-fee-api-{level}");
-                            let provider_id = Some(arb_provider::probe::redact_url(&helius_url));
-                            let ts = cache_priority_fee_samples_with_meta(
-                                &accounts,
-                                samples.clone(),
-                                &source,
-                                provider_id.clone(),
-                                None,
-                                refresh,
-                            );
-                            return PriorityFeeSampleObservation {
-                                samples,
-                                source,
-                                status: PriorityFeeStatus::LiveObserved,
-                                provider_identity: provider_id,
-                                observation_timestamp_ms: Some(ts),
-                                observation_slot: None,
-                                sample_age_ms: Some(0),
-                            };
+                if remaining.is_zero() {
+                    break;
+                }
+                match helius_priority_fee_estimate_with_timeout(
+                    &helius_url,
+                    &accounts,
+                    percentile_bps,
+                    remaining,
+                ) {
+                    Ok((level, estimate)) => {
+                        reset_fee_provider_failures(&pkey);
+                        let samples = vec![estimate];
+                        let source = format!("helius-priority-fee-api-{level}");
+                        let provider_id = Some(arb_provider::probe::redact_url(&helius_url));
+                        let ts = cache_priority_fee_samples_with_meta(
+                            &accounts,
+                            samples.clone(),
+                            &source,
+                            provider_id.clone(),
+                            None,
+                            refresh,
+                        );
+                        return PriorityFeeSampleObservation {
+                            samples,
+                            source,
+                            status: PriorityFeeStatus::LiveObserved,
+                            provider_identity: provider_id,
+                            observation_timestamp_ms: Some(ts),
+                            observation_slot: None,
+                            sample_age_ms: Some(0),
+                        };
+                    }
+                    Err(FeeProviderFailure::InvalidSample) => {
+                        invalid_sample_seen = true;
+                        break;
+                    }
+                    Err(FeeProviderFailure::Transient)
+                        if fee_should_retry_transient(
+                            deadline.saturating_duration_since(std::time::Instant::now()),
+                            helius_retried,
+                        ) =>
+                    {
+                        helius_retried = true;
+                        fee_telemetry_add(&FEE_TELEMETRY_HELIUS_RETRIES);
+                        let remaining_now =
+                            deadline.saturating_duration_since(std::time::Instant::now());
+                        let backoff = Duration::from_millis(50).min(remaining_now / 4);
+                        if !backoff.is_zero() {
+                            std::thread::sleep(backoff);
                         }
-                        Err(PriorityFeeStatus::InvalidSample) => {
-                            invalid_sample_seen = true;
-                        }
-                        Err(_) => {
-                            set_provider_cooldown(&pkey, std::time::Instant::now(), refresh);
-                        }
+                        continue;
+                    }
+                    Err(class) => {
+                        apply_fee_provider_cooldown(&pkey, class, refresh);
+                        break;
                     }
                 }
-            } else {
-                rate_limited_any = true;
             }
+        } else {
+            rate_limited_any = true;
         }
     }
 
@@ -1063,6 +1664,7 @@ fn recent_priority_fee_observation_with_inflight_inner(
         let pkey = provider_key(url);
         let check_now = std::time::Instant::now();
         if provider_cooldown_active(&pkey, check_now) {
+            fee_telemetry_add(&FEE_TELEMETRY_PROVIDER_COOLDOWN_SKIPS);
             continue;
         }
         if !try_acquire_provider_rate_token(&pkey, check_now) {
@@ -1071,37 +1673,45 @@ fn recent_priority_fee_observation_with_inflight_inner(
         }
         attempted_any_provider = true;
         let rpc = super::snapshot::shared_rpc_client(url, remaining);
-        if let Ok(fees) = rpc.get_recent_prioritization_fees(&accounts) {
-            let max_slot = fees.iter().map(|sample| sample.slot).max();
-            let samples = fees
-                .into_iter()
-                .map(|sample| sample.prioritization_fee)
-                .collect::<Vec<_>>();
-            if samples.is_empty() {
-                observed_empty_response = true;
-                continue;
+        // Phase 6: classify by error text and apply the class-differentiated
+        // bounded cooldown; success resets the provider failure streak.
+        match rpc.get_recent_prioritization_fees(&accounts) {
+            Ok(fees) => {
+                let max_slot = fees.iter().map(|sample| sample.slot).max();
+                let samples = fees
+                    .into_iter()
+                    .map(|sample| sample.prioritization_fee)
+                    .collect::<Vec<_>>();
+                if samples.is_empty() {
+                    observed_empty_response = true;
+                    continue;
+                }
+                reset_fee_provider_failures(&pkey);
+                let source = "rpc-route-writable-fresh".to_string();
+                let provider_id = Some(arb_provider::probe::redact_url(url));
+                let ts = cache_priority_fee_samples_with_meta(
+                    &accounts,
+                    samples.clone(),
+                    &source,
+                    provider_id.clone(),
+                    max_slot,
+                    refresh,
+                );
+                return PriorityFeeSampleObservation {
+                    samples,
+                    source,
+                    status: PriorityFeeStatus::LiveObserved,
+                    provider_identity: provider_id,
+                    observation_timestamp_ms: Some(ts),
+                    observation_slot: max_slot,
+                    sample_age_ms: Some(0),
+                };
             }
-            let source = "rpc-route-writable-fresh".to_string();
-            let provider_id = Some(arb_provider::probe::redact_url(url));
-            let ts = cache_priority_fee_samples_with_meta(
-                &accounts,
-                samples.clone(),
-                &source,
-                provider_id.clone(),
-                max_slot,
-                refresh,
-            );
-            return PriorityFeeSampleObservation {
-                samples,
-                source,
-                status: PriorityFeeStatus::LiveObserved,
-                provider_identity: provider_id,
-                observation_timestamp_ms: Some(ts),
-                observation_slot: max_slot,
-                sample_age_ms: Some(0),
-            };
+            Err(error) => {
+                let class = classify_fee_provider_error_text(&error.to_string());
+                apply_fee_provider_cooldown(&pkey, class, refresh);
+            }
         }
-        set_provider_cooldown(&pkey, std::time::Instant::now(), refresh);
     }
 
     if !attempted_any_provider && rate_limited_any {
@@ -1230,8 +1840,22 @@ fn sync_priority_fee_observation_bounded(
     };
 
     if is_leader {
-        let obs =
-            recent_priority_fee_observation(rpc_urls, &accounts, percentile_bps, refresh, max_wait);
+        fee_telemetry_add(&FEE_TELEMETRY_SYNC_ATTEMPTS);
+        // Phase 6: dedicated sync pool — background warmers can no longer
+        // saturate this leader before it issues a request.
+        let obs = recent_priority_fee_observation_sync_pool(
+            rpc_urls,
+            &accounts,
+            percentile_bps,
+            refresh,
+            max_wait,
+        );
+        if obs.status.is_fresh_market_observation() {
+            fee_telemetry_add(&FEE_TELEMETRY_SYNC_LIVE);
+        }
+        if obs.source == "configured-cap-rpc-concurrency-saturated" {
+            fee_telemetry_add(&FEE_TELEMETRY_SYNC_SATURATED);
+        }
         {
             let mut map = waiters
                 .lock()
@@ -1312,6 +1936,8 @@ fn cached_or_background_priority_fee_observation(
     }
     let stale = match cached_priority_fee_observation(&accounts, refresh) {
         Some((entry, true, age_ms)) if !entry.samples.is_empty() => {
+            fee_telemetry_add(&FEE_ORACLE_CACHE_HITS);
+            fee_telemetry_add(&FEE_CACHE_FRESH_AT_EQ);
             return PriorityFeeSampleObservation {
                 samples: entry.samples,
                 source: format!("{}-cached-fresh", entry.source),
@@ -1322,10 +1948,19 @@ fn cached_or_background_priority_fee_observation(
                 sample_age_ms: Some(age_ms),
             };
         }
-        Some((entry, false, age_ms)) if !entry.samples.is_empty() => Some((entry, age_ms)),
-        _ => None,
+        Some((entry, false, age_ms)) if !entry.samples.is_empty() => {
+            fee_telemetry_add(&FEE_ORACLE_CACHE_EXPIRED);
+            fee_telemetry_add(&FEE_CACHE_EXPIRED_AT_EQ);
+            Some((entry, age_ms))
+        }
+        _ => {
+            fee_telemetry_add(&FEE_ORACLE_CACHE_MISSES);
+            fee_telemetry_add(&FEE_CACHE_MISS_AT_EQ);
+            None
+        }
     };
     if let Some(permit) = try_begin_background_priority_fee_refresh(&accounts) {
+        fee_telemetry_add(&FEE_TELEMETRY_BACKGROUND_SPAWNED);
         let urls = rpc_urls.to_vec();
         let refresh_accounts = accounts.clone();
         let spawn_result = std::thread::Builder::new()
@@ -1353,6 +1988,10 @@ fn cached_or_background_priority_fee_observation(
                 accounts.len()
             );
         }
+    } else {
+        // Deduplicated against an identical in-flight refresh, or the
+        // background pool is saturated; either way no thread was started.
+        fee_telemetry_add(&FEE_TELEMETRY_BACKGROUND_NOT_STARTED);
     }
     match stale {
         Some((entry, age_ms)) => PriorityFeeSampleObservation {
@@ -1485,6 +2124,411 @@ fn build_priority_fee_quote_with_mode(
         basis,
         cu_limit,
     })
+}
+
+#[allow(dead_code)]
+fn configured_prewarm_max_routes() -> usize {
+    std::env::var("SCAN_PRIORITY_FEE_PREWARM_MAX_ROUTES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map_or(DEFAULT_PRIORITY_FEE_PREWARM_MAX_ROUTES, |v| {
+            v.min(HARD_CAP_PRIORITY_FEE_PREWARM_MAX_ROUTES)
+        })
+}
+
+fn configured_prewarm_queue_cap() -> usize {
+    std::env::var("SCAN_FEE_PREWARM_QUEUE_CAP")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|v| *v > 0)
+        .map_or(DEFAULT_FEE_PREWARM_QUEUE_CAP, |v| {
+            v.min(HARD_CAP_FEE_PREWARM_QUEUE_CAP)
+        })
+}
+
+struct FeePrewarmJob {
+    rpc_urls: Vec<String>,
+    accounts: Vec<Pubkey>,
+    percentile_bps: u16,
+    refresh: std::time::Duration,
+    enqueued_at: std::time::Instant,
+    max_queue_age: std::time::Duration,
+}
+
+#[derive(Default)]
+struct FeePrewarmQueueState {
+    queue: std::collections::VecDeque<FeePrewarmJob>,
+    pending_keys: HashSet<Vec<Pubkey>>,
+    active_workers: usize,
+    shutdown: bool,
+}
+
+impl FeePrewarmQueueState {
+    fn enqueue_bounded(&mut self, job: FeePrewarmJob, cap: usize) -> Result<(), &'static str> {
+        if self.shutdown {
+            return Err("cancelled");
+        }
+        if self.pending_keys.contains(&job.accounts) {
+            return Err("deduplicated");
+        }
+        if self.queue.len() >= cap {
+            return Err("queue_full");
+        }
+        self.pending_keys.insert(job.accounts.clone());
+        self.queue.push_back(job);
+        Ok(())
+    }
+
+    fn pop_next_fresh(&mut self, now: std::time::Instant) -> (Option<FeePrewarmJob>, usize) {
+        let mut expired = 0usize;
+        while let Some(job) = self.queue.pop_front() {
+            self.pending_keys.remove(&job.accounts);
+            if now.saturating_duration_since(job.enqueued_at) > job.max_queue_age {
+                expired = expired.saturating_add(1);
+                continue;
+            }
+            return (Some(job), expired);
+        }
+        (None, expired)
+    }
+
+    #[cfg(test)]
+    fn cancel_all(&mut self) -> usize {
+        self.shutdown = true;
+        let dropped = self.queue.len();
+        self.queue.clear();
+        self.pending_keys.clear();
+        dropped
+    }
+}
+
+fn global_fee_prewarm_scheduler() -> &'static std::sync::Mutex<FeePrewarmQueueState> {
+    static SCHED: std::sync::OnceLock<std::sync::Mutex<FeePrewarmQueueState>> =
+        std::sync::OnceLock::new();
+    SCHED.get_or_init(|| std::sync::Mutex::new(FeePrewarmQueueState::default()))
+}
+
+fn spawn_fee_prewarm_workers_if_needed() {
+    let mut to_spawn = 0usize;
+    {
+        let mut guard = global_fee_prewarm_scheduler()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while guard.active_workers < MAX_CONCURRENT_PRIORITY_FEE_FETCHES && !guard.queue.is_empty()
+        {
+            guard.active_workers = guard.active_workers.saturating_add(1);
+            to_spawn = to_spawn.saturating_add(1);
+        }
+    }
+    for worker_idx in 0..to_spawn {
+        let spawn_result = std::thread::Builder::new()
+            .name(format!("scan-fee-prewarm-{worker_idx}"))
+            .spawn(move || loop {
+                let job = {
+                    let mut guard = global_fee_prewarm_scheduler()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if guard.shutdown {
+                        let dropped = guard.queue.len();
+                        guard.queue.clear();
+                        guard.pending_keys.clear();
+                        if dropped > 0 {
+                            FEE_PREWARM_CANCELLED
+                                .fetch_add(dropped as u64, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        guard.active_workers = guard.active_workers.saturating_sub(1);
+                        break;
+                    }
+                    let (next, expired) = guard.pop_next_fresh(std::time::Instant::now());
+                    if expired > 0 {
+                        FEE_PREWARM_EXPIRED_BEFORE_START
+                            .fetch_add(expired as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    match next {
+                        Some(job) => job,
+                        None => {
+                            guard.active_workers = guard.active_workers.saturating_sub(1);
+                            break;
+                        }
+                    }
+                };
+                let wait = job.enqueued_at.elapsed();
+                record_fee_prewarm_latency(&FEE_PREWARM_QUEUE_WAIT_MS, wait);
+                fee_telemetry_add(&FEE_PREWARM_STARTED);
+
+                // Phase 18: do not consume a permit or spam provider retries when
+                // every configured provider is already in active cooldown.
+                if all_fee_providers_in_cooldown(&job.rpc_urls, std::time::Instant::now()) {
+                    fee_telemetry_add(&FEE_PREWARM_COOLDOWN_DEFERRED);
+                    fee_telemetry_add(&FEE_REFRESH_COOLDOWN_SKIPPED);
+                    continue;
+                }
+
+                // Respect existing single-flight / provider permit pool without blocking exact quotes.
+                let Some(permit) = try_begin_background_priority_fee_refresh(&job.accounts) else {
+                    fee_telemetry_add(&FEE_PREWARM_COOLDOWN_DEFERRED);
+                    fee_telemetry_add(&FEE_TELEMETRY_BACKGROUND_NOT_STARTED);
+                    continue;
+                };
+                let fetch_started = std::time::Instant::now();
+                let obs = recent_priority_fee_observation_with_permit_held(
+                    &job.rpc_urls,
+                    &job.accounts,
+                    job.percentile_bps,
+                    job.refresh,
+                    &permit.lock,
+                );
+                drop(permit);
+                record_fee_prewarm_latency(
+                    &FEE_PREWARM_PROVIDER_LATENCY_MS,
+                    fetch_started.elapsed(),
+                );
+                if obs.status.is_fresh_market_observation() && !obs.samples.is_empty() {
+                    fee_telemetry_add(&FEE_ORACLE_PREWARM_COMPLETED);
+                    fee_telemetry_add(&FEE_PREWARM_CACHE_UPDATED);
+                } else {
+                    fee_telemetry_add(&FEE_ORACLE_PREWARM_FAILED);
+                }
+            });
+        if spawn_result.is_err() {
+            let mut guard = global_fee_prewarm_scheduler()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.active_workers = guard.active_workers.saturating_sub(1);
+            fee_telemetry_add(&FEE_ORACLE_PREWARM_FAILED);
+        }
+    }
+}
+
+/// Phase 16 bounded FIFO Fee Oracle pre-warming scheduler.
+/// Deduplicates exact writable-account sets, skips fresh cache entries and
+/// invalid/oversize sets, enqueues into a bounded FIFO queue drained by at
+/// most `MAX_CONCURRENT_PRIORITY_FEE_FETCHES` (2) background workers, never
+/// blocks exact quoting, and never substitutes zero fees.
+#[allow(dead_code)]
+pub(super) fn prewarm_priority_fee_cache_for_routes(
+    rpc_urls: &[String],
+    candidate_writable_sets: &[Vec<Pubkey>],
+) -> usize {
+    if rpc_urls.is_empty() || candidate_writable_sets.is_empty() {
+        return 0;
+    }
+    let max_routes = configured_prewarm_max_routes();
+    if max_routes == 0 {
+        return 0;
+    }
+    let queue_cap = configured_prewarm_queue_cap();
+    let refresh_ms = configured_lamports(
+        "SCAN_PRIORITY_FEE_REFRESH_MS",
+        DEFAULT_SCAN_PRIORITY_FEE_REFRESH_MS,
+    )
+    .map(|(v, _)| v.clamp(1, 60_000))
+    .unwrap_or(DEFAULT_SCAN_PRIORITY_FEE_REFRESH_MS);
+    let percentile_bps = configured_lamports(
+        "SCAN_PRIORITY_FEE_PERCENTILE_BPS",
+        DEFAULT_SCAN_PRIORITY_FEE_PERCENTILE_BPS,
+    )
+    .ok()
+    .and_then(|(v, _)| u16::try_from(v).ok())
+    .filter(|v| *v <= 10_000)
+    .unwrap_or(DEFAULT_SCAN_PRIORITY_FEE_PERCENTILE_BPS as u16);
+    let refresh = std::time::Duration::from_millis(refresh_ms);
+
+    let mut queued = 0usize;
+    let now = std::time::Instant::now();
+    for raw_accounts in candidate_writable_sets {
+        if queued >= max_routes {
+            break;
+        }
+        fee_telemetry_add(&FEE_PREWARM_CREATED);
+        let mut accounts = raw_accounts.clone();
+        accounts.sort_unstable();
+        accounts.dedup();
+        if accounts.is_empty() || accounts.len() > MAX_RECENT_PRIORITY_FEE_ACCOUNT_KEYS {
+            fee_telemetry_add(&FEE_ORACLE_PREWARM_SKIPPED_INVALID);
+            continue;
+        }
+        if matches!(
+            cached_priority_fee_observation(&accounts, refresh),
+            Some((ref entry, true, _)) if !entry.samples.is_empty()
+        ) {
+            fee_telemetry_add(&FEE_ORACLE_PREWARM_SKIPPED_FRESH);
+            continue;
+        }
+        let job = FeePrewarmJob {
+            rpc_urls: rpc_urls.to_vec(),
+            accounts,
+            percentile_bps,
+            refresh,
+            enqueued_at: now,
+            max_queue_age: DEFAULT_FEE_PREWARM_MAX_QUEUE_AGE,
+        };
+        let enqueue_res = global_fee_prewarm_scheduler()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .enqueue_bounded(job, queue_cap);
+        match enqueue_res {
+            Ok(()) => {
+                fee_telemetry_add(&FEE_ORACLE_PREWARM_ENQUEUED);
+                fee_telemetry_add(&FEE_PREWARM_QUEUED);
+                queued = queued.saturating_add(1);
+            }
+            Err("deduplicated") => fee_telemetry_add(&FEE_ORACLE_PREWARM_DEDUPLICATED),
+            Err("queue_full") => fee_telemetry_add(&FEE_PREWARM_QUEUE_FULL),
+            Err(_) => fee_telemetry_add(&FEE_PREWARM_CANCELLED),
+        }
+    }
+    if queued > 0 {
+        spawn_fee_prewarm_workers_if_needed();
+    }
+    queued
+}
+
+/// Phase 17 proactive TTL refresh helper: returns `true` when an entry
+/// is approaching expiry (`remaining <= lead_ms`) and should be re-enqueued
+/// into the bounded FIFO scheduler without extending its TTL artificially.
+pub(super) fn should_proactively_refresh_fee_entry(
+    age_ms: u64,
+    ttl_ms: u64,
+    refresh_before_expiry_ms: u64,
+) -> bool {
+    if ttl_ms == 0 {
+        return true;
+    }
+    let remaining = ttl_ms.saturating_sub(age_ms);
+    remaining <= refresh_before_expiry_ms
+}
+
+/// Phase 17 proactive Fee Oracle refresh for active routes.
+/// Enqueues entries approaching expiry (or already expired) into the existing
+/// bounded FIFO scheduler (`MAX_CONCURRENT_PRIORITY_FEE_FETCHES = 2`), never
+/// extends TTL artificially, never blocks exact quotes, and coalesces duplicates.
+pub(super) fn schedule_proactive_fee_refreshes(
+    rpc_urls: &[String],
+    active_writable_sets: &[Vec<Pubkey>],
+) -> usize {
+    if rpc_urls.is_empty() || active_writable_sets.is_empty() {
+        return 0;
+    }
+    let now_wall_ms = current_unix_ms();
+    let next_allowed_ms = FEE_REFRESH_NEXT_ALLOWED_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if now_wall_ms < next_allowed_ms {
+        fee_telemetry_add(&FEE_REFRESH_BACKOFF_SKIPPED);
+        return 0;
+    }
+    let now = std::time::Instant::now();
+    // Phase 18 cooldown-storm guard: if every RPC provider is currently in
+    // active cooldown, apply bounded exponential backoff (3s..30s) instead of
+    // re-enqueueing proactive refresh jobs every second.
+    if all_fee_providers_in_cooldown(rpc_urls, now) {
+        let streak = FEE_REFRESH_CONSECUTIVE_COOLDOWNS
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .saturating_add(1);
+        let backoff = proactive_refresh_backoff_ms(streak);
+        FEE_REFRESH_NEXT_ALLOWED_MS.store(
+            now_wall_ms.saturating_add(backoff),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        fee_telemetry_add(&FEE_REFRESH_COOLDOWN_SKIPPED);
+        return 0;
+    }
+    // At least one provider is healthy — reset cooldown backoff streak.
+    FEE_REFRESH_CONSECUTIVE_COOLDOWNS.store(0, std::sync::atomic::Ordering::Relaxed);
+    FEE_REFRESH_NEXT_ALLOWED_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+    let queue_cap = configured_prewarm_queue_cap();
+    let ttl_ms = configured_lamports(
+        "SCAN_FEE_CACHE_TTL_MS",
+        DEFAULT_SCAN_PRIORITY_FEE_REFRESH_MS,
+    )
+    .ok()
+    .map(|(v, _)| v)
+    .unwrap_or_else(|| {
+        configured_lamports(
+            "SCAN_PRIORITY_FEE_REFRESH_MS",
+            DEFAULT_SCAN_PRIORITY_FEE_REFRESH_MS,
+        )
+        .map(|(v, _)| v)
+        .unwrap_or(DEFAULT_SCAN_PRIORITY_FEE_REFRESH_MS)
+    })
+    .clamp(1, 60_000);
+    let before_expiry_ms = configured_lamports(
+        "SCAN_FEE_REFRESH_BEFORE_EXPIRY_MS",
+        DEFAULT_FEE_REFRESH_BEFORE_EXPIRY_MS,
+    )
+    .map(|(v, _)| v.min(ttl_ms))
+    .unwrap_or(DEFAULT_FEE_REFRESH_BEFORE_EXPIRY_MS.min(ttl_ms));
+    let jitter_ms =
+        configured_lamports("SCAN_FEE_REFRESH_JITTER_MS", DEFAULT_FEE_REFRESH_JITTER_MS)
+            .map(|(v, _)| v.min(before_expiry_ms))
+            .unwrap_or(DEFAULT_FEE_REFRESH_JITTER_MS.min(before_expiry_ms));
+    let percentile_bps = configured_lamports(
+        "SCAN_PRIORITY_FEE_PERCENTILE_BPS",
+        DEFAULT_SCAN_PRIORITY_FEE_PERCENTILE_BPS,
+    )
+    .ok()
+    .and_then(|(v, _)| u16::try_from(v).ok())
+    .filter(|v| *v <= 10_000)
+    .unwrap_or(DEFAULT_SCAN_PRIORITY_FEE_PERCENTILE_BPS as u16);
+    let refresh = std::time::Duration::from_millis(ttl_ms);
+
+    let mut enqueued = 0usize;
+    for (idx, raw_accounts) in active_writable_sets.iter().enumerate() {
+        let mut accounts = raw_accounts.clone();
+        accounts.sort_unstable();
+        accounts.dedup();
+        if accounts.is_empty() || accounts.len() > MAX_RECENT_PRIORITY_FEE_ACCOUNT_KEYS {
+            continue;
+        }
+        // Deterministic small jitter per route slot to avoid thundering herds.
+        let jitter = if jitter_ms > 0 {
+            (idx as u64).wrapping_mul(37) % jitter_ms
+        } else {
+            0
+        };
+        let lead_ms = before_expiry_ms.saturating_add(jitter).min(ttl_ms);
+        match cached_priority_fee_observation(&accounts, refresh) {
+            Some((ref entry, true, age_ms)) if !entry.samples.is_empty() => {
+                if !should_proactively_refresh_fee_entry(age_ms, ttl_ms, lead_ms) {
+                    fee_telemetry_add(&FEE_REFRESH_SKIPPED_FRESH);
+                    continue;
+                }
+                fee_telemetry_add(&FEE_REFRESH_DUE);
+            }
+            Some((_, false, _)) => {
+                fee_telemetry_add(&FEE_REFRESH_EXPIRED_BEFORE_REFRESH);
+                fee_telemetry_add(&FEE_REFRESH_DUE);
+            }
+            _ => {
+                fee_telemetry_add(&FEE_REFRESH_DUE);
+            }
+        }
+        let job = FeePrewarmJob {
+            rpc_urls: rpc_urls.to_vec(),
+            accounts,
+            percentile_bps,
+            refresh,
+            enqueued_at: now,
+            max_queue_age: DEFAULT_FEE_PREWARM_MAX_QUEUE_AGE,
+        };
+        let res = global_fee_prewarm_scheduler()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .enqueue_bounded(job, queue_cap);
+        match res {
+            Ok(()) => {
+                fee_telemetry_add(&FEE_REFRESH_ENQUEUED);
+                fee_telemetry_add(&FEE_PREWARM_QUEUED);
+                enqueued = enqueued.saturating_add(1);
+            }
+            Err("deduplicated") => fee_telemetry_add(&FEE_REFRESH_COALESCED),
+            Err("queue_full") => fee_telemetry_add(&FEE_PREWARM_QUEUE_FULL),
+            Err(_) => fee_telemetry_add(&FEE_PREWARM_CANCELLED),
+        }
+    }
+    if enqueued > 0 {
+        spawn_fee_prewarm_workers_if_needed();
+    }
+    enqueued
 }
 
 fn priority_fee_quote(
@@ -1762,7 +2806,8 @@ pub(super) fn external_costs(
         observation_timestamp_ms: priority_fee_observation_timestamp_ms
             .unwrap_or_else(|| arb_types::now_unix_ns().0 / 1_000_000),
         fallback_flags: arb_strategy::FeeFallbackFlags {
-            priority_fallback: priority_fee_basis == "flat_fallback",
+            priority_fallback: priority_fee_basis == "flat_fallback"
+                || priority_fee_basis == "sample_floored_to_fallback",
             priority_stale: !priority_fee_status.is_fresh_market_observation(),
             tip_stale_or_unavailable: false,
             base_fee_defaulted: !base_fee_configured,
@@ -1831,7 +2876,7 @@ pub(super) fn sync_refresh_external_costs_on_gross_positive(
     let pf = build_priority_fee_quote_with_mode(
         rpc_urls,
         writable_pool_accounts,
-        Some(BOUNDED_SYNC_PRIORITY_FEE_TIMEOUT),
+        Some(configured_sync_priority_fee_timeout()),
     )?;
     let (base_fee_lamports, _) = configured_lamports(
         "SCAN_BASE_FEE_LAMPORTS",
@@ -1850,7 +2895,8 @@ pub(super) fn sync_refresh_external_costs_on_gross_positive(
             .observation_timestamp_ms
             .unwrap_or_else(|| arb_types::now_unix_ns().0 / 1_000_000),
         fallback_flags: arb_strategy::FeeFallbackFlags {
-            priority_fallback: pf.basis == "flat_fallback",
+            priority_fallback: pf.basis == "flat_fallback"
+                || pf.basis == "sample_floored_to_fallback",
             priority_stale: !pf.status.is_fresh_market_observation(),
             tip_stale_or_unavailable: previous
                 .fee_snapshot
@@ -1926,7 +2972,7 @@ pub(super) fn run_fee_diagnostic_probe(
         let live_res = build_priority_fee_quote_with_mode(
             rpc_urls,
             accounts,
-            Some(BOUNDED_SYNC_PRIORITY_FEE_TIMEOUT),
+            Some(configured_sync_priority_fee_timeout()),
         );
         let cached_res = build_priority_fee_quote_with_mode(rpc_urls, accounts, None);
         match (live_res, cached_res) {
@@ -1980,7 +3026,9 @@ pub(super) fn run_fee_diagnostic_probe(
         "freshness_threshold_ms": configured_lamports("SCAN_PRIORITY_FEE_REFRESH_MS", DEFAULT_SCAN_PRIORITY_FEE_REFRESH_MS)
             .map(|(v, _)| v)
             .unwrap_or(DEFAULT_SCAN_PRIORITY_FEE_REFRESH_MS),
-        "sync_timeout_ms": BOUNDED_SYNC_PRIORITY_FEE_TIMEOUT.as_millis(),
+        "sync_timeout_ms": configured_sync_priority_fee_timeout().as_millis(),
+        "sync_timeout_ms_default": BOUNDED_SYNC_PRIORITY_FEE_TIMEOUT.as_millis(),
+        "fee_telemetry": priority_fee_telemetry_summary(),
         "results": results,
     })
 }
@@ -3132,10 +4180,12 @@ mod tests {
             sample_converted_priority_fee(&[], 9_000, 400_000, 25_000, 100_000),
             (25_000, "flat_fallback")
         );
-        // Cold market: rate 10 µlamports/CU × 400k CU = 4 lamports -> flat wins.
+        // Cold market: rate 10 µlamports/CU × 400k CU = 4 lamports -> the
+        // policy floor wins, but a present sample floored to it is labeled
+        // distinctly from the missing-sample fallback above (Phase 21 P0-4).
         assert_eq!(
             sample_converted_priority_fee(&[10, 12, 11], 9_000, 400_000, 25_000, 100_000),
-            (25_000, "flat_fallback")
+            (25_000, "sample_floored_to_fallback")
         );
         // Hot market: p90 rate 500 × 400k / 1e6 = 200 lamports... still below
         // flat; use rate 100_000 -> 40_000 lamports > flat, under cap.
@@ -3362,6 +4412,154 @@ mod tests {
             max_seen.load(Ordering::SeqCst),
             MAX_CONCURRENT_PRIORITY_FEE_FETCHES
         );
+    }
+
+    #[test]
+    fn phase6_fee_cooldown_classes_backoff_retry_and_pool_separation() {
+        use std::time::Duration;
+        let refresh = Duration::from_secs(10);
+
+        // Error classification: 429 / 403 / invalid / transient stay distinct.
+        assert_eq!(
+            classify_fee_provider_error_text("HTTP 429 Too Many Requests"),
+            FeeProviderFailure::RateLimited
+        );
+        assert_eq!(
+            classify_fee_provider_error_text("403 Forbidden"),
+            FeeProviderFailure::Forbidden
+        );
+        assert_eq!(
+            classify_fee_provider_error_text("request timed out after 400ms"),
+            FeeProviderFailure::Transient
+        );
+        assert_eq!(
+            fee_provider_failure_from_http_status(429),
+            FeeProviderFailure::RateLimited
+        );
+        assert_eq!(
+            fee_provider_failure_from_http_status(403),
+            FeeProviderFailure::Forbidden
+        );
+        assert_eq!(
+            fee_provider_failure_from_http_status(500),
+            FeeProviderFailure::Transient
+        );
+
+        // Transient: short bounded exponential backoff, NOT the full refresh.
+        assert_eq!(
+            fee_provider_cooldown_duration(FeeProviderFailure::Transient, 1, refresh),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            fee_provider_cooldown_duration(FeeProviderFailure::Transient, 2, refresh),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            fee_provider_cooldown_duration(FeeProviderFailure::Transient, 3, refresh),
+            Duration::from_secs(4)
+        );
+        // Shift is capped at 3, so streak 9 stays at 1s * 8 = 8s (below the
+        // refresh-derived 10s cap).
+        assert_eq!(
+            fee_provider_cooldown_duration(FeeProviderFailure::Transient, 9, refresh),
+            Duration::from_secs(8)
+        );
+        // RateLimited: at least refresh, doubling, capped at 60s.
+        assert_eq!(
+            fee_provider_cooldown_duration(FeeProviderFailure::RateLimited, 1, refresh),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            fee_provider_cooldown_duration(FeeProviderFailure::RateLimited, 4, refresh),
+            Duration::from_secs(60)
+        );
+        // Forbidden: long flat cooldown; InvalidSample: never cools down.
+        assert_eq!(
+            fee_provider_cooldown_duration(FeeProviderFailure::Forbidden, 1, refresh),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            fee_provider_cooldown_duration(FeeProviderFailure::InvalidSample, 5, refresh),
+            Duration::ZERO
+        );
+
+        // Bounded retry predicate: only with comfortable remaining budget,
+        // and only once.
+        assert!(fee_should_retry_transient(
+            Duration::from_millis(400),
+            false
+        ));
+        assert!(!fee_should_retry_transient(
+            Duration::from_millis(100),
+            false
+        ));
+        assert!(!fee_should_retry_transient(
+            Duration::from_millis(2_000),
+            true
+        ));
+
+        // Sync timeout config: default 400ms preserved, clamped 100..=2000.
+        assert_eq!(
+            sync_priority_fee_timeout_from_value(None),
+            Duration::from_millis(400)
+        );
+        assert_eq!(
+            sync_priority_fee_timeout_from_value(Some("1500")),
+            Duration::from_millis(1_500)
+        );
+        assert_eq!(
+            sync_priority_fee_timeout_from_value(Some("10")),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            sync_priority_fee_timeout_from_value(Some("999999")),
+            Duration::from_millis(2_000)
+        );
+        assert_eq!(
+            sync_priority_fee_timeout_from_value(Some("not-a-number")),
+            Duration::from_millis(400)
+        );
+
+        // Phase 6 pool separation: a saturated background pool must not
+        // saturate the dedicated sync pool (isolated states, no globals).
+        let mut background = PriorityFeeInFlightState {
+            keys: HashSet::new(),
+        };
+        let mut sync = PriorityFeeInFlightState {
+            keys: HashSet::new(),
+        };
+        let ka = vec![Pubkey::new_unique()];
+        let kb = vec![Pubkey::new_unique()];
+        let kc = vec![Pubkey::new_unique()];
+        assert!(matches!(
+            try_begin_in_flight(&mut background, &ka, MAX_CONCURRENT_PRIORITY_FEE_FETCHES),
+            InFlightPermit::Acquired
+        ));
+        assert!(matches!(
+            try_begin_in_flight(&mut background, &kb, MAX_CONCURRENT_PRIORITY_FEE_FETCHES),
+            InFlightPermit::Acquired
+        ));
+        assert!(matches!(
+            try_begin_in_flight(&mut background, &kc, MAX_CONCURRENT_PRIORITY_FEE_FETCHES),
+            InFlightPermit::ConcurrencySaturated
+        ));
+        // The same account set that the saturated background pool rejected
+        // is still acquirable in the independent sync pool.
+        assert!(matches!(
+            try_begin_in_flight(&mut sync, &kc, MAX_CONCURRENT_SYNC_PRIORITY_FEE_FETCHES),
+            InFlightPermit::Acquired
+        ));
+        // Sync pool bound itself is enforced independently.
+        let kd = vec![Pubkey::new_unique()];
+        let ke = vec![Pubkey::new_unique()];
+        assert!(matches!(
+            try_begin_in_flight(&mut sync, &kd, MAX_CONCURRENT_SYNC_PRIORITY_FEE_FETCHES),
+            InFlightPermit::Acquired
+        ));
+        assert!(matches!(
+            try_begin_in_flight(&mut sync, &ke, MAX_CONCURRENT_SYNC_PRIORITY_FEE_FETCHES),
+            InFlightPermit::ConcurrencySaturated
+        ));
     }
 
     #[test]
@@ -3710,5 +4908,311 @@ mod tests {
         );
         assert!(!obs.status.is_fresh_market_observation());
         assert_eq!(obs.samples, Vec::<u64>::new());
+    }
+
+    #[test]
+    fn phase15_typed_incomplete_reasons_classify_every_status() {
+        let make = |status: PriorityFeeStatus,
+                    source: &str,
+                    sample_count: usize,
+                    base_cfg: bool,
+                    jito_app: bool,
+                    tip_cfg: bool,
+                    conv: bool| ExternalCostQuote {
+            costs: ExternalCosts {
+                network_fee_lamports: 5_000,
+                priority_fee_lamports: 1_000,
+                tip_lamports: 0,
+                raw_per_lamport: Some((1, 1)),
+            },
+            costs_complete: false,
+            valuation_source: "wsol-identity",
+            base_fee_configured: base_cfg,
+            priority_fee_configured: true,
+            tip_configured: tip_cfg,
+            conversion_complete: conv,
+            priority_fee_source: source.to_string(),
+            priority_fee_status: status,
+            priority_fee_provider: None,
+            priority_fee_observation_timestamp_ms: None,
+            priority_fee_observation_slot: None,
+            priority_fee_sample_age_ms: None,
+            priority_fee_raw_cu_price_micro_lamports: None,
+            priority_fee_budget_capped: false,
+            priority_fee_sample_count: sample_count,
+            priority_fee_percentile_bps: 9_000,
+            priority_fee_basis: "sample_converted",
+            fee_snapshot: test_fee_snapshot(1_000, 0),
+            jito_tip_source: "disabled",
+            jito_tip_status: if jito_app {
+                "missing"
+            } else {
+                "not_applicable"
+            },
+            jito_tip_applicable: jito_app,
+            jito_tip_profit_bps: None,
+            max_tip_lamports: 500_000,
+            min_jito_tip_lamports: 1_000,
+            valuation_fallback_reason: None,
+        };
+
+        // Warm fresh hit with Jito disabled -> empty reasons.
+        assert!(make(
+            PriorityFeeStatus::FreshCachedObservation,
+            "rpc-route-writable-fresh-cached-fresh",
+            4,
+            true,
+            false,
+            false,
+            true
+        )
+        .typed_incomplete_reasons()
+        .is_empty());
+
+        // Cold cache miss.
+        assert_eq!(
+            make(
+                PriorityFeeStatus::FallbackEstimate,
+                "rpc-route-writable-no-cache-background-refresh",
+                0,
+                true,
+                false,
+                true,
+                true
+            )
+            .typed_incomplete_reasons(),
+            vec!["priority_fee_cache_miss"]
+        );
+
+        // Expired cache.
+        assert_eq!(
+            make(
+                PriorityFeeStatus::StaleObservation,
+                "rpc-route-writable-stale-cache-background-refresh",
+                4,
+                true,
+                false,
+                true,
+                true
+            )
+            .typed_incomplete_reasons(),
+            vec!["priority_fee_cache_expired"]
+        );
+
+        // Provider timeout vs generic error.
+        assert_eq!(
+            make(
+                PriorityFeeStatus::ProviderUnavailable,
+                "configured-cap-sync-timeout",
+                0,
+                true,
+                false,
+                true,
+                true
+            )
+            .typed_incomplete_reasons(),
+            vec!["priority_fee_provider_timeout"]
+        );
+        assert_eq!(
+            make(
+                PriorityFeeStatus::ProviderUnavailable,
+                "configured-cap-rpc-unavailable",
+                0,
+                true,
+                false,
+                true,
+                true
+            )
+            .typed_incomplete_reasons(),
+            vec!["priority_fee_provider_error"]
+        );
+
+        // Invalid response vs account set mismatch.
+        assert_eq!(
+            make(
+                PriorityFeeStatus::InvalidSample,
+                "invalid-sample",
+                0,
+                true,
+                false,
+                true,
+                true
+            )
+            .typed_incomplete_reasons(),
+            vec!["priority_fee_invalid_response"]
+        );
+        assert_eq!(
+            make(
+                PriorityFeeStatus::MissingWritableAccounts,
+                "configured-cap-no-writable-route-accounts",
+                0,
+                true,
+                false,
+                true,
+                true
+            )
+            .typed_incomplete_reasons(),
+            vec!["priority_fee_account_set_mismatch"]
+        );
+        assert_eq!(
+            make(
+                PriorityFeeStatus::InvalidSample,
+                "configured-cap-over-128-writable-accounts",
+                0,
+                true,
+                false,
+                true,
+                true
+            )
+            .typed_incomplete_reasons(),
+            vec!["priority_fee_account_set_mismatch"]
+        );
+
+        // Jito tip only flagged when applicable; base fee and valuation flagged cleanly.
+        assert_eq!(
+            make(
+                PriorityFeeStatus::LiveObserved,
+                "rpc-route-writable-fresh",
+                2,
+                false,
+                true,
+                false,
+                false
+            )
+            .typed_incomplete_reasons(),
+            vec![
+                "base_fee_unavailable",
+                "jito_tip_unavailable",
+                "valuation_unavailable"
+            ]
+        );
+    }
+
+    #[test]
+    fn phase15_prewarm_skips_invalid_and_empty_inputs() {
+        assert_eq!(prewarm_priority_fee_cache_for_routes(&[], &[]), 0);
+        let urls = vec![unique_provider_url("prewarm-skip-test")];
+        let before = FEE_ORACLE_PREWARM_SKIPPED_INVALID.load(std::sync::atomic::Ordering::Relaxed);
+        let empty: Vec<Pubkey> = Vec::new();
+        let oversize: Vec<Pubkey> = (0..=MAX_RECENT_PRIORITY_FEE_ACCOUNT_KEYS)
+            .map(|_| Pubkey::new_unique())
+            .collect();
+        let spawned = prewarm_priority_fee_cache_for_routes(&urls, &[empty, oversize]);
+        assert_eq!(spawned, 0);
+        let after = FEE_ORACLE_PREWARM_SKIPPED_INVALID.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after >= before + 2);
+    }
+
+    #[test]
+    fn phase16_fee_prewarm_fifo_order_dedup_capacity_expiry_and_cancel() {
+        let mut q = FeePrewarmQueueState::default();
+        let now = std::time::Instant::now();
+        let k1 = vec![Pubkey::new_unique()];
+        let k2 = vec![Pubkey::new_unique()];
+        let k3 = vec![Pubkey::new_unique()];
+        let mk = |accounts: Vec<Pubkey>, enqueued_at: std::time::Instant| FeePrewarmJob {
+            rpc_urls: vec!["http://invalid".to_string()],
+            accounts,
+            percentile_bps: 9_000,
+            refresh: std::time::Duration::from_secs(5),
+            enqueued_at,
+            max_queue_age: std::time::Duration::from_secs(5),
+        };
+
+        // FIFO enqueue with cap=2.
+        assert_eq!(q.enqueue_bounded(mk(k1.clone(), now), 2), Ok(()));
+        // Duplicate rejected.
+        assert_eq!(
+            q.enqueue_bounded(mk(k1.clone(), now), 2),
+            Err("deduplicated")
+        );
+        assert_eq!(q.enqueue_bounded(mk(k2.clone(), now), 2), Ok(()));
+        // Third unique hits queue_full.
+        assert_eq!(q.enqueue_bounded(mk(k3.clone(), now), 2), Err("queue_full"));
+
+        // Pops in strict FIFO order.
+        let (first, exp1) = q.pop_next_fresh(now);
+        assert_eq!(exp1, 0);
+        assert_eq!(first.unwrap().accounts, k1);
+        let (second, exp2) = q.pop_next_fresh(now);
+        assert_eq!(exp2, 0);
+        assert_eq!(second.unwrap().accounts, k2);
+
+        // Expired job skipped before start.
+        let stale_ts = now - std::time::Duration::from_secs(20);
+        assert_eq!(q.enqueue_bounded(mk(k3.clone(), stale_ts), 2), Ok(()));
+        let (none, exp3) = q.pop_next_fresh(now);
+        assert!(none.is_none());
+        assert_eq!(exp3, 1);
+
+        // Cancellation drains queue and blocks further enqueue.
+        assert_eq!(q.enqueue_bounded(mk(k1.clone(), now), 2), Ok(()));
+        assert_eq!(q.cancel_all(), 1);
+        assert_eq!(q.enqueue_bounded(mk(k2, now), 2), Err("cancelled"));
+    }
+
+    #[test]
+    fn phase17_proactive_fee_refresh_triggers_before_expiry_without_extending_ttl() {
+        // Fresh entry (1000ms old, 5000ms TTL, 1500ms lead) -> do not refresh.
+        assert!(!should_proactively_refresh_fee_entry(1_000, 5_000, 1_500));
+        // Approaching expiry (3600ms old -> 1400ms left <= 1500ms lead) -> refresh due!
+        assert!(should_proactively_refresh_fee_entry(3_600, 5_000, 1_500));
+        // Exact boundary (3500ms old -> 1500ms left == 1500ms lead) -> refresh due!
+        assert!(should_proactively_refresh_fee_entry(3_500, 5_000, 1_500));
+        // Already expired -> refresh due.
+        assert!(should_proactively_refresh_fee_entry(6_000, 5_000, 1_500));
+        // Zero TTL -> always refresh due.
+        assert!(should_proactively_refresh_fee_entry(0, 0, 1_500));
+    }
+
+    #[test]
+    fn phase18_proactive_fee_refresh_cooldown_backoff_and_all_provider_guard() {
+        assert_eq!(proactive_refresh_backoff_ms(0), 3_000);
+        assert_eq!(proactive_refresh_backoff_ms(1), 3_000);
+        assert_eq!(proactive_refresh_backoff_ms(2), 6_000);
+        assert_eq!(proactive_refresh_backoff_ms(3), 12_000);
+        assert_eq!(proactive_refresh_backoff_ms(4), 24_000);
+        assert_eq!(proactive_refresh_backoff_ms(5), 30_000);
+        assert_eq!(proactive_refresh_backoff_ms(99), 30_000);
+
+        let now = std::time::Instant::now();
+        let u1 = format!("https://phase18-test-a-{}.example", current_unix_ms());
+        let u2 = format!("https://phase18-test-b-{}.example", current_unix_ms());
+        let urls = vec![u1.clone(), u2.clone()];
+        assert!(all_fee_providers_in_cooldown(&[], now));
+        assert!(!all_fee_providers_in_cooldown(&urls, now));
+
+        set_provider_cooldown(&provider_key(&u1), now, std::time::Duration::from_secs(10));
+        // One provider healthy -> do not block refresh.
+        assert!(!all_fee_providers_in_cooldown(&urls, now));
+
+        set_provider_cooldown(&provider_key(&u2), now, std::time::Duration::from_secs(10));
+        // All providers in cooldown -> guard triggers!
+        assert!(all_fee_providers_in_cooldown(&urls, now));
+
+        // After cooldown expires -> guard releases cleanly.
+        assert!(!all_fee_providers_in_cooldown(
+            &urls,
+            now + std::time::Duration::from_secs(11)
+        ));
+    }
+
+    #[test]
+    fn phase19_canonical_fee_keys_match_and_register_active_routes() {
+        let p1 = Pubkey::new_unique();
+        let p2 = Pubkey::new_unique();
+        let flash1 = Pubkey::new_unique();
+        let flash2 = Pubkey::new_unique();
+        let mint = Pubkey::new_unique();
+        let k1 = canonical_fee_writable_keys(&[p2, p1, p1], &[flash2, flash1], mint);
+        let k2 = canonical_fee_writable_keys(&[p1, p2], &[flash1, flash2, p1], mint);
+        assert_eq!(k1, k2);
+        assert_eq!(k1.len(), 5);
+        // Registration deduplicates and returns newest-first.
+        register_active_route_fee_keys(&k1);
+        register_active_route_fee_keys(&k2);
+        let active = active_registered_fee_key_sets(64);
+        assert!(active.iter().any(|entry| entry == &k1));
+        assert_eq!(active.iter().filter(|entry| *entry == &k1).count(), 1);
     }
 }

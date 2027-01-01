@@ -89,7 +89,12 @@ fn snap(pubkey: Pubkey, owner: Pubkey, data: Vec<u8>, slot: u64) -> (Pubkey, Acc
 fn token_acct(mint: &Pubkey, amount: u64) -> Vec<u8> {
     let mut d = vec![0u8; 165];
     put_pk(&mut d, 0, mint);
+    // Phase 21 P1-8: vault fixtures carry the canonical AMM authority PDA
+    // (offset 32) and Initialized state (byte 108 == 1).
+    let (authority, _) = Pubkey::find_program_address(&[AUTHORITY_SEED], &AMM_V4_PROGRAM_ID);
+    put_pk(&mut d, 32, &authority);
     put_u64(&mut d, 64, amount);
+    d[108] = 1;
     d
 }
 fn mint_acct() -> Vec<u8> {

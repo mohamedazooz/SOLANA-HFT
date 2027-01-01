@@ -1,0 +1,554 @@
+{
+  "runA-curated": {
+    "candidates": 65,
+    "monitored_pools": 140,
+    "harvested": 17,
+    "accepted": 11,
+    "stale_discarded": 6,
+    "stale_discard_reasons": {
+      "snapshot_missing_account": 2,
+      "stale_or_incoherent_state": 2,
+      "unclassified": 2
+    },
+    "fee_incomplete_reasons": {
+      "priority_fee_cache_miss": 4
+    },
+    "cancelled": 0,
+    "exact_quote_completed": 4,
+    "snapshot_rejected": 7,
+    "gross_positive": 0,
+    "net_positive": 0,
+    "fee_incomplete": 4,
+    "accounting_invariant_holds": true,
+    "lifecycle_invariant": true,
+    "p8_captured": 14,
+    "p8_certified": 14,
+    "p8_eq_started": 14,
+    "p8_eq_completed": 14,
+    "two_hop_quote_count": 11,
+    "three_hop_quote_count": 3,
+    "best_gross": "-2934",
+    "best_net": null,
+    "fee_telemetry": {
+      "background_not_started": 28,
+      "background_pool_max_concurrent": 2,
+      "background_spawned": 9,
+      "fee_cache_expired_at_exact_quote": 1,
+      "fee_cache_fresh_at_exact_quote": 0,
+      "fee_cache_miss_at_exact_quote": 15,
+      "fee_oracle_cache_expired": 1,
+      "fee_oracle_cache_hits": 0,
+      "fee_oracle_cache_misses": 15,
+      "fee_prewarm_cache_updated": 37,
+      "fee_prewarm_cancelled": 0,
+      "fee_prewarm_completed": 37,
+      "fee_prewarm_cooldown_deferred": 21,
+      "fee_prewarm_created": 16,
+      "fee_prewarm_deduplicated": 0,
+      "fee_prewarm_expired_before_start": 5,
+      "fee_prewarm_failed": 277,
+      "fee_prewarm_provider_latency_p50_ms": 0,
+      "fee_prewarm_provider_latency_p95_ms": 2012,
+      "fee_prewarm_queue_depth": 0,
+      "fee_prewarm_queue_full": 0,
+      "fee_prewarm_queue_wait_p50_ms": 2011,
+      "fee_prewarm_queue_wait_p95_ms": 9140,
+      "fee_prewarm_queued": 340,
+      "fee_prewarm_started": 335,
+      "fee_refresh_coalesced": 726,
+      "fee_refresh_due": 1050,
+      "fee_refresh_enqueued": 324,
+      "fee_refresh_expired_before_refresh": 648,
+      "fee_refresh_skipped_fresh": 38,
+      "helius_bounded_retries": 0,
+      "prewarm_completed": 37,
+      "prewarm_deduplicated": 0,
+      "prewarm_enqueued": 16,
+      "prewarm_failed": 277,
+      "prewarm_skipped_fresh": 0,
+      "prewarm_skipped_invalid": 0,
+      "provider_cooldown_skips": 1015,
+      "provider_forbidden_failures": 0,
+      "provider_rate_limited_failures": 0,
+      "provider_transient_failures": 71,
+      "sync_attempts": 5,
+      "sync_concurrency_saturated": 0,
+      "sync_live_observed": 0,
+      "sync_pool_max_concurrent": 2,
+      "sync_timeout_ms_configured": 400,
+      "sync_timeout_ms_default": 400
+    },
+    "targeted_account_recovery": {
+      "by_class": {
+        "missing_unknown_account": 2
+      },
+      "by_reason": {
+        "missing_after_recovery": 2
+      },
+      "max_concurrent_recovery_fetches": 2,
+      "missing_accounts_detected": 2,
+      "recovery_account_store_updated": 0,
+      "recovery_candidate_rescued": 0,
+      "recovery_completed": 0,
+      "recovery_failed": 2,
+      "recovery_invalid_layout": 0,
+      "recovery_invalid_owner": 0,
+      "recovery_latency_p50_us": 668052,
+      "recovery_latency_p95_us": 668052,
+      "recovery_latency_sample_count": 2,
+      "recovery_provider_rate_limited": 0,
+      "recovery_provider_timeout": 0,
+      "recovery_queue_deduplicated": 0,
+      "recovery_queue_enqueued": 2,
+      "recovery_queue_full": 0,
+      "recovery_retry_count": 0,
+      "recovery_slot_incompatible": 0,
+      "recovery_snapshot_certified": 0,
+      "recovery_snapshot_recaptured": 0,
+      "recovery_started": 2,
+      "recovery_ws_superseded": 0
+    },
+    "negative_account_cache": {
+      "by_class": {
+        "missing_unknown_account": 2
+      },
+      "by_reason": {
+        "missing_after_recovery": 2
+      },
+      "hit_rate_bps": 0,
+      "max_entries": 10000,
+      "missing_account_recovery_attempts_saved": 0,
+      "negative_cache_capacity_evictions": 0,
+      "negative_cache_deferred_routes": 0,
+      "negative_cache_expired": 1,
+      "negative_cache_false_invalidation_prevented": 0,
+      "negative_cache_hits": 0,
+      "negative_cache_inserted": 2,
+      "negative_cache_invalidated_by_rpc": 0,
+      "negative_cache_invalidated_by_ws": 0,
+      "negative_cache_misses": 2,
+      "negative_cache_recovery_suppressed": 0,
+      "size": 1,
+      "ttl_ms": 30000
+    },
+    "route_funnel_by_hop_count": {
+      "2_hop": {
+        "discovered": 57
+      },
+      "3_hop": {
+        "discovered": 8
+      }
+    },
+    "scheduler_by_hop": {
+      "budget": {
+        "2_hop_pct": 70,
+        "3_hop_pct": 30
+      },
+      "enqueued": {
+        "2_hop": 104,
+        "3_hop": 20
+      },
+      "consumed": {
+        "2_hop": 20,
+        "3_hop": 4
+      },
+      "borrowed": {
+        "2_hop": 15,
+        "3_hop": 3
+      }
+    },
+    "slot_stall_warnings": 0,
+    "unclassified_errors": 0,
+    "capture_p50_us": 209,
+    "cert_p50_us": 7,
+    "eq_p50_us": 88379,
+    "terminal_reasons": {
+      "fee_incomplete": 4,
+      "insufficient_liquidity": 1,
+      "price_impact_limit_exceeded": 6,
+      "stale_discarded": 6
+    },
+    "rpc_efficiency": {
+      "accepted_evaluations": 11,
+      "account_level_requests": 14517,
+      "coalescer_batch_requests": 249,
+      "exact_quote_completed": 4,
+      "rpc_requests_per_accepted_eval_x100": 2290,
+      "rpc_requests_per_exact_quote_x100": 6300,
+      "total_provider_requests": 252,
+      "unique_account_fetches_per_accepted_eval_x100": 76000,
+      "unique_account_fetches_per_exact_quote_x100": 209000,
+      "unique_account_keys_requested": 8360
+    }
+  },
+  "runB-targeted": {
+    "candidates": 150,
+    "monitored_pools": 9258,
+    "harvested": 61,
+    "accepted": 35,
+    "stale_discarded": 26,
+    "stale_discard_reasons": {
+      "snapshot_missing_account": 25,
+      "unclassified": 1
+    },
+    "fee_incomplete_reasons": {
+      "priority_fee_cache_miss": 8
+    },
+    "cancelled": 0,
+    "exact_quote_completed": 8,
+    "snapshot_rejected": 27,
+    "gross_positive": 0,
+    "net_positive": 0,
+    "fee_incomplete": 8,
+    "accounting_invariant_holds": true,
+    "lifecycle_invariant": true,
+    "p8_captured": 32,
+    "p8_certified": 32,
+    "p8_eq_started": 32,
+    "p8_eq_completed": 32,
+    "two_hop_quote_count": 31,
+    "three_hop_quote_count": 1,
+    "best_gross": null,
+    "best_net": null,
+    "fee_telemetry": {
+      "background_not_started": 34,
+      "background_pool_max_concurrent": 2,
+      "background_spawned": 5,
+      "fee_cache_expired_at_exact_quote": 0,
+      "fee_cache_fresh_at_exact_quote": 3,
+      "fee_cache_miss_at_exact_quote": 33,
+      "fee_oracle_cache_expired": 0,
+      "fee_oracle_cache_hits": 3,
+      "fee_oracle_cache_misses": 33,
+      "fee_prewarm_cache_updated": 394,
+      "fee_prewarm_cancelled": 0,
+      "fee_prewarm_completed": 394,
+      "fee_prewarm_cooldown_deferred": 6,
+      "fee_prewarm_created": 16,
+      "fee_prewarm_deduplicated": 0,
+      "fee_prewarm_expired_before_start": 4,
+      "fee_prewarm_failed": 46,
+      "fee_prewarm_provider_latency_p50_ms": 0,
+      "fee_prewarm_provider_latency_p95_ms": 600,
+      "fee_prewarm_queue_depth": 0,
+      "fee_prewarm_queue_full": 0,
+      "fee_prewarm_queue_wait_p50_ms": 323,
+      "fee_prewarm_queue_wait_p95_ms": 2360,
+      "fee_prewarm_queued": 450,
+      "fee_prewarm_started": 446,
+      "fee_refresh_coalesced": 339,
+      "fee_refresh_due": 773,
+      "fee_refresh_enqueued": 434,
+      "fee_refresh_expired_before_refresh": 565,
+      "fee_refresh_skipped_fresh": 427,
+      "helius_bounded_retries": 0,
+      "prewarm_completed": 394,
+      "prewarm_deduplicated": 0,
+      "prewarm_enqueued": 16,
+      "prewarm_failed": 46,
+      "prewarm_skipped_fresh": 0,
+      "prewarm_skipped_invalid": 0,
+      "provider_cooldown_skips": 195,
+      "provider_forbidden_failures": 0,
+      "provider_rate_limited_failures": 0,
+      "provider_transient_failures": 27,
+      "sync_attempts": 5,
+      "sync_concurrency_saturated": 0,
+      "sync_live_observed": 3,
+      "sync_pool_max_concurrent": 2,
+      "sync_timeout_ms_configured": 400,
+      "sync_timeout_ms_default": 400
+    },
+    "targeted_account_recovery": {
+      "by_class": {
+        "missing_unknown_account": 21
+      },
+      "by_reason": {
+        "missing_after_recovery": 15,
+        "recovery_ws_superseded": 5
+      },
+      "max_concurrent_recovery_fetches": 2,
+      "missing_accounts_detected": 21,
+      "recovery_account_store_updated": 0,
+      "recovery_candidate_rescued": 0,
+      "recovery_completed": 0,
+      "recovery_failed": 20,
+      "recovery_invalid_layout": 0,
+      "recovery_invalid_owner": 0,
+      "recovery_latency_p50_us": 198441,
+      "recovery_latency_p95_us": 980661,
+      "recovery_latency_sample_count": 20,
+      "recovery_provider_rate_limited": 0,
+      "recovery_provider_timeout": 0,
+      "recovery_queue_deduplicated": 0,
+      "recovery_queue_enqueued": 20,
+      "recovery_queue_full": 1,
+      "recovery_retry_count": 0,
+      "recovery_slot_incompatible": 0,
+      "recovery_snapshot_certified": 0,
+      "recovery_snapshot_recaptured": 0,
+      "recovery_started": 20,
+      "recovery_ws_superseded": 5
+    },
+    "negative_account_cache": {
+      "by_class": {
+        "missing_unknown_account": 15
+      },
+      "by_reason": {
+        "missing_after_recovery": 15
+      },
+      "hit_rate_bps": 2758,
+      "max_entries": 10000,
+      "missing_account_recovery_attempts_saved": 8,
+      "negative_cache_capacity_evictions": 0,
+      "negative_cache_deferred_routes": 8,
+      "negative_cache_expired": 6,
+      "negative_cache_false_invalidation_prevented": 0,
+      "negative_cache_hits": 8,
+      "negative_cache_inserted": 15,
+      "negative_cache_invalidated_by_rpc": 0,
+      "negative_cache_invalidated_by_ws": 0,
+      "negative_cache_misses": 21,
+      "negative_cache_recovery_suppressed": 8,
+      "size": 9,
+      "ttl_ms": 30000
+    },
+    "route_funnel_by_hop_count": {
+      "2_hop": {
+        "discovered": 143
+      },
+      "3_hop": {
+        "discovered": 7
+      }
+    },
+    "scheduler_by_hop": {
+      "budget": {
+        "2_hop_pct": 70,
+        "3_hop_pct": 30
+      },
+      "enqueued": {
+        "2_hop": 436,
+        "3_hop": 9
+      },
+      "consumed": {
+        "2_hop": 60,
+        "3_hop": 1
+      },
+      "borrowed": {
+        "2_hop": 60,
+        "3_hop": 0
+      }
+    },
+    "slot_stall_warnings": 0,
+    "unclassified_errors": 0,
+    "capture_p50_us": 105,
+    "cert_p50_us": 4,
+    "eq_p50_us": 10220,
+    "terminal_reasons": {
+      "fee_incomplete": 8,
+      "insufficient_liquidity": 7,
+      "marginal_spread": 11,
+      "no_initialized_tick_in_range": 2,
+      "price_impact_limit_exceeded": 3,
+      "snapshot_missing_account": 4,
+      "stale_discarded": 26
+    },
+    "rpc_efficiency": {
+      "accepted_evaluations": 35,
+      "account_level_requests": 11227,
+      "coalescer_batch_requests": 274,
+      "exact_quote_completed": 8,
+      "rpc_requests_per_accepted_eval_x100": 791,
+      "rpc_requests_per_exact_quote_x100": 3462,
+      "total_provider_requests": 277,
+      "unique_account_fetches_per_accepted_eval_x100": 24885,
+      "unique_account_fetches_per_exact_quote_x100": 108875,
+      "unique_account_keys_requested": 8710
+    }
+  },
+  "runC-targeted": {
+    "candidates": 146,
+    "monitored_pools": 9258,
+    "harvested": 73,
+    "accepted": 39,
+    "stale_discarded": 34,
+    "stale_discard_reasons": {
+      "snapshot_missing_account": 29,
+      "stale_or_incoherent_state": 5
+    },
+    "fee_incomplete_reasons": {
+      "priority_fee_cache_expired": 1,
+      "priority_fee_cache_miss": 13
+    },
+    "cancelled": 0,
+    "exact_quote_completed": 14,
+    "snapshot_rejected": 25,
+    "gross_positive": 0,
+    "net_positive": 0,
+    "fee_incomplete": 14,
+    "accounting_invariant_holds": true,
+    "lifecycle_invariant": true,
+    "p8_captured": 39,
+    "p8_certified": 39,
+    "p8_eq_started": 39,
+    "p8_eq_completed": 39,
+    "two_hop_quote_count": 39,
+    "three_hop_quote_count": 0,
+    "best_gross": null,
+    "best_net": null,
+    "fee_telemetry": {
+      "background_not_started": 30,
+      "background_pool_max_concurrent": 2,
+      "background_spawned": 12,
+      "fee_cache_expired_at_exact_quote": 3,
+      "fee_cache_fresh_at_exact_quote": 5,
+      "fee_cache_miss_at_exact_quote": 36,
+      "fee_oracle_cache_expired": 3,
+      "fee_oracle_cache_hits": 5,
+      "fee_oracle_cache_misses": 36,
+      "fee_prewarm_cache_updated": 342,
+      "fee_prewarm_cancelled": 0,
+      "fee_prewarm_completed": 342,
+      "fee_prewarm_cooldown_deferred": 3,
+      "fee_prewarm_created": 16,
+      "fee_prewarm_deduplicated": 0,
+      "fee_prewarm_expired_before_start": 0,
+      "fee_prewarm_failed": 0,
+      "fee_prewarm_provider_latency_p50_ms": 259,
+      "fee_prewarm_provider_latency_p95_ms": 566,
+      "fee_prewarm_queue_depth": 0,
+      "fee_prewarm_queue_full": 0,
+      "fee_prewarm_queue_wait_p50_ms": 671,
+      "fee_prewarm_queue_wait_p95_ms": 2345,
+      "fee_prewarm_queued": 345,
+      "fee_prewarm_started": 345,
+      "fee_refresh_coalesced": 90,
+      "fee_refresh_due": 419,
+      "fee_refresh_enqueued": 329,
+      "fee_refresh_expired_before_refresh": 250,
+      "fee_refresh_skipped_fresh": 333,
+      "helius_bounded_retries": 0,
+      "prewarm_completed": 342,
+      "prewarm_deduplicated": 0,
+      "prewarm_enqueued": 16,
+      "prewarm_failed": 0,
+      "prewarm_skipped_fresh": 0,
+      "prewarm_skipped_invalid": 0,
+      "provider_cooldown_skips": 0,
+      "provider_forbidden_failures": 0,
+      "provider_rate_limited_failures": 0,
+      "provider_transient_failures": 0,
+      "sync_attempts": 5,
+      "sync_concurrency_saturated": 0,
+      "sync_live_observed": 5,
+      "sync_pool_max_concurrent": 2,
+      "sync_timeout_ms_configured": 400,
+      "sync_timeout_ms_default": 400
+    },
+    "targeted_account_recovery": {
+      "by_class": {
+        "missing_unknown_account": 22
+      },
+      "by_reason": {
+        "missing_after_recovery": 15,
+        "recovery_ws_superseded": 4
+      },
+      "max_concurrent_recovery_fetches": 2,
+      "missing_accounts_detected": 22,
+      "recovery_account_store_updated": 0,
+      "recovery_candidate_rescued": 0,
+      "recovery_completed": 0,
+      "recovery_failed": 19,
+      "recovery_invalid_layout": 0,
+      "recovery_invalid_owner": 0,
+      "recovery_latency_p50_us": 93681,
+      "recovery_latency_p95_us": 388321,
+      "recovery_latency_sample_count": 19,
+      "recovery_provider_rate_limited": 0,
+      "recovery_provider_timeout": 0,
+      "recovery_queue_deduplicated": 2,
+      "recovery_queue_enqueued": 19,
+      "recovery_queue_full": 1,
+      "recovery_retry_count": 0,
+      "recovery_slot_incompatible": 0,
+      "recovery_snapshot_certified": 0,
+      "recovery_snapshot_recaptured": 0,
+      "recovery_started": 19,
+      "recovery_ws_superseded": 4
+    },
+    "negative_account_cache": {
+      "by_class": {
+        "missing_unknown_account": 15
+      },
+      "by_reason": {
+        "missing_after_recovery": 15
+      },
+      "hit_rate_bps": 2413,
+      "max_entries": 10000,
+      "missing_account_recovery_attempts_saved": 7,
+      "negative_cache_capacity_evictions": 0,
+      "negative_cache_deferred_routes": 7,
+      "negative_cache_expired": 6,
+      "negative_cache_false_invalidation_prevented": 0,
+      "negative_cache_hits": 7,
+      "negative_cache_inserted": 15,
+      "negative_cache_invalidated_by_rpc": 0,
+      "negative_cache_invalidated_by_ws": 0,
+      "negative_cache_misses": 22,
+      "negative_cache_recovery_suppressed": 7,
+      "size": 9,
+      "ttl_ms": 30000
+    },
+    "route_funnel_by_hop_count": {
+      "2_hop": {
+        "discovered": 140
+      },
+      "3_hop": {
+        "discovered": 6
+      }
+    },
+    "scheduler_by_hop": {
+      "budget": {
+        "2_hop_pct": 70,
+        "3_hop_pct": 30
+      },
+      "enqueued": {
+        "2_hop": 423,
+        "3_hop": 8
+      },
+      "consumed": {
+        "2_hop": 73,
+        "3_hop": 0
+      },
+      "borrowed": {
+        "2_hop": 73,
+        "3_hop": 0
+      }
+    },
+    "slot_stall_warnings": 0,
+    "unclassified_errors": 0,
+    "capture_p50_us": 147,
+    "cert_p50_us": 6,
+    "eq_p50_us": 14931,
+    "terminal_reasons": {
+      "fee_incomplete": 14,
+      "insufficient_liquidity": 5,
+      "marginal_spread": 15,
+      "no_initialized_tick_in_range": 2,
+      "price_impact_limit_exceeded": 3,
+      "stale_discarded": 34
+    },
+    "rpc_efficiency": {
+      "accepted_evaluations": 39,
+      "account_level_requests": 11427,
+      "coalescer_batch_requests": 294,
+      "exact_quote_completed": 14,
+      "rpc_requests_per_accepted_eval_x100": 761,
+      "rpc_requests_per_exact_quote_x100": 2121,
+      "total_provider_requests": 297,
+      "unique_account_fetches_per_accepted_eval_x100": 23066,
+      "unique_account_fetches_per_exact_quote_x100": 64257,
+      "unique_account_keys_requested": 8996
+    }
+  }
+}

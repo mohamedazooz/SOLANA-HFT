@@ -150,18 +150,23 @@ pub fn v1_total_from_cu_price_samples(
     max_cap_lamports: u64,
 ) -> (u64, &'static str) {
     let flat = flat_fallback_lamports.min(max_cap_lamports);
+    // Phase 21 P0-4: the flat amount is a policy floor applied to a live
+    // sample, not a missing-sample fallback. The two cases charge the same
+    // lamports (policy unchanged) but must stay distinguishable: a present
+    // sample floored to `flat` is "sample_floored_to_fallback", while only
+    // a genuinely missing sample is "flat_fallback".
     let Some(rate) = percentile_nearest_rank(samples, percentile_bps) else {
         return (flat, "flat_fallback");
     };
     if cu_limit == 0 {
-        return (flat, "flat_fallback");
+        return (flat, "sample_floored_to_fallback");
     }
     let converted = (u128::from(rate) * u128::from(cu_limit)).div_ceil(1_000_000);
     let converted = u64::try_from(converted).unwrap_or(u64::MAX);
     if converted > flat {
         (converted.min(max_cap_lamports), "sample_converted")
     } else {
-        (flat, "flat_fallback")
+        (flat, "sample_floored_to_fallback")
     }
 }
 
@@ -1558,8 +1563,9 @@ mod fee_snapshot_tests {
         // 2_000 micro/CU at p50 over 400k CU -> ceil(2_000*400_000/1e6)=800.
         let (fee, basis) =
             v1_total_from_cu_price_samples(&samples, 5_000, 400_000, 25_000, 100_000);
-        // Converted 800 < flat fallback 25_000: fallback applies, labeled.
-        assert_eq!((fee, basis), (25_000, "flat_fallback"));
+        // Converted 800 < flat floor 25_000: live sample floored to the
+        // policy amount, labeled distinctly from a missing-sample fallback.
+        assert_eq!((fee, basis), (25_000, "sample_floored_to_fallback"));
         // Hot samples: 1_000_000 micro/CU * 400_000 / 1e6 = 400_000 -> capped.
         let hot = [1_000_000u64; 4];
         let (fee, basis) = v1_total_from_cu_price_samples(&hot, 9_000, 400_000, 25_000, 100_000);
@@ -1580,7 +1586,9 @@ mod fee_snapshot_tests {
                 "low",
                 vec![10; 10],
                 25_000,
-                "flat_fallback",
+                // Present-but-tiny live sample floored to the policy amount:
+                // distinctly labeled, never a missing-sample fallback.
+                "sample_floored_to_fallback",
                 1_000_000 - 5_000 - 25_000,
             ),
             (

@@ -1,0 +1,38 @@
+{
+  "runA-curated": {
+    "best_gross_raw": -164,
+    "gross_profit_count": 7,
+    "gross_positive_count": 0,
+    "net_positive_count": 0,
+    "gross_p50_raw": -15718,
+    "gross_p95_raw": -1338,
+    "fee_complete_exact_quotes": 1,
+    "fee_incomplete_exact_quotes": 6,
+    "fee_complete_pct": 14.29,
+    "profitability_verdict": "NO PROFITABLE OPPORTUNITY PROVEN"
+  },
+  "runB-targeted": {
+    "best_gross_raw": -284,
+    "gross_profit_count": 19,
+    "gross_positive_count": 0,
+    "net_positive_count": 0,
+    "gross_p50_raw": -4531,
+    "gross_p95_raw": -292,
+    "fee_complete_exact_quotes": 7,
+    "fee_incomplete_exact_quotes": 12,
+    "fee_complete_pct": 36.84,
+    "profitability_verdict": "NO PROFITABLE OPPORTUNITY PROVEN"
+  },
+  "runC-targeted": {
+    "best_gross_raw": -287,
+    "gross_profit_count": 18,
+    "gross_positive_count": 0,
+    "net_positive_count": 0,
+    "gross_p50_raw": -21053,
+    "gross_p95_raw": -292,
+    "fee_complete_exact_quotes": 7,
+    "fee_incomplete_exact_quotes": 11,
+    "fee_complete_pct": 38.89,
+    "profitability_verdict": "NO PROFITABLE OPPORTUNITY PROVEN"
+  }
+}

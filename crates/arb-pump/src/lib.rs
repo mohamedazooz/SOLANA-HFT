@@ -553,6 +553,27 @@ fn transfer_fee_schedule(
                 ),
             })
         })?;
+        // Phase 21 P1-8: fail closed on every mint extension whose semantics
+        // are not modeled here. Indices verified against spl-token-2022
+        // 8.0.1 ExtensionType: 3=MintCloseAuthority, 18=MetadataPointer,
+        // 19=TokenMetadata, 20=GroupPointer, 21=TokenGroup,
+        // 22=GroupMemberPointer, 23=TokenGroupMember are amount-neutral;
+        // TransferHook(14), PermanentDelegate(12), NonTransferable(9),
+        // Confidential*(4,5,16,17,24), DefaultAccountState(6), Pausable(26),
+        // InterestBearing(10), MemoTransfer(8), CpiGuard(11), ImmutableOwner(7)
+        // and any unknown type can change or block raw-amount transfers and
+        // must reject (AGENTS.md rule 10), never silently pass as zero-fee.
+        const AMOUNT_NEUTRAL_MINT_EXTENSIONS: [u16; 7] = [3, 18, 19, 20, 21, 22, 23];
+        if ext_type != EXT_TRANSFER_FEE_CONFIG
+            && !AMOUNT_NEUTRAL_MINT_EXTENSIONS.contains(&ext_type)
+        {
+            return Err(ArbError::Decode(DecodeError::Malformed {
+                field: "mint_extensions",
+                reason: format!(
+                    "unsupported token-2022 mint extension type {ext_type}; refusing to guess transfer semantics"
+                ),
+            }));
+        }
         if ext_type == EXT_TRANSFER_FEE_CONFIG {
             if schedule.is_some() {
                 return Err(ArbError::Decode(DecodeError::Malformed {
@@ -959,11 +980,35 @@ impl DexAdapter for PumpFunAdapter {
         // Price impact measures the gross curve flow (what the reserves
         // actually move), so it uses the curve-consumed input and the
         // gross output before the output-side transfer fee.
+        // Phase 21 P1-8: price impact must measure the fee-excluded curve
+        // flow (the amounts that actually move the virtual reserves), not
+        // fee-inclusive wallet amounts. On a sell the protocol+creator fees
+        // are carved out of the SOL output; on a buy they are carved out of
+        // the SOL input before the curve consumes the remainder.
+        let (impact_amount_in, impact_amount_out) = if swap_for_y.0 {
+            (
+                curve_amount_in,
+                gross_amount_out
+                    .checked_add(protocol_fee)
+                    .and_then(|value| value.checked_add(creator_fee))
+                    .ok_or_else(|| ArbError::Protocol("pump gross output fee overflow".into()))?,
+            )
+        } else {
+            (
+                curve_amount_in
+                    .checked_sub(protocol_fee)
+                    .and_then(|value| value.checked_sub(creator_fee))
+                    .ok_or_else(|| {
+                        ArbError::Protocol("pump curve input below protocol+creator fees".into())
+                    })?,
+                gross_amount_out,
+            )
+        };
         let price_impact_bps = pump_price_impact_bps(
             curve.virtual_token_reserves,
             curve.virtual_quote_reserves,
-            curve_amount_in,
-            gross_amount_out,
+            impact_amount_in,
+            impact_amount_out,
             swap_for_y.0,
         );
         if price_impact_bps.is_none() || execution_price_x64.is_none() {
@@ -974,9 +1019,13 @@ impl DexAdapter for PumpFunAdapter {
         Ok(ProtocolQuote {
             amount_out,
             consumed_input: amount_in,
-            fee: protocol_fee
-                .checked_add(creator_fee)
-                .ok_or_else(|| ArbError::Protocol("pump aggregate fee overflow".into()))?,
+            // Phase 21 P1-8: ProtocolQuote.fee is the NON-protocol portion
+            // of the gross trade fee (arb-protocol-interface contract);
+            // protocol_fee is its subset share and creator_fee is disjoint.
+            // Reporting protocol+creator here double-counted the protocol
+            // share for any consumer summing the fields. The gross charged
+            // fee remains protocol_fee + creator_fee.
+            fee: creator_fee,
             fee_mint: WSOL_MINT,
             protocol_fee,
             creator_fee,
@@ -1399,7 +1448,10 @@ mod tests {
         assert!(quote.execution_price_x64.is_some());
         assert_eq!(quote.protocol_fee, 7_920_793);
         assert_eq!(quote.creator_fee, 1_980_199);
-        assert_eq!(quote.fee, quote.protocol_fee + quote.creator_fee);
+        // Phase 21 P1-8: `fee` is the non-protocol portion only; the gross
+        // charged fee is protocol + creator and must not double-count.
+        assert_eq!(quote.fee, quote.creator_fee);
+        assert_eq!(quote.protocol_fee + quote.creator_fee, 9_900_992);
         assert!(quote.required_accounts.contains(&fee_config_key));
 
         let user = Pubkey::new_unique();
@@ -1610,6 +1662,28 @@ mod tests {
         short_header.resize(100, 0);
         let short_header = mint_snapshot(Pubkey::new_unique(), token_2022_program(), short_header);
         assert!(transfer_fee(&short_header, 0, 10_000).is_err());
+    }
+
+    #[test]
+    fn phase21_transfer_fee_rejects_dangerous_mint_extensions() {
+        // Phase 21 P1-8 regression: a TransferHook (extension type 14 in
+        // spl-token-2022 8.0.1) mint must fail closed in the manual TLV
+        // walk, never quote at a silently-zero transfer fee.
+        let mut hooked = vec![0u8; 82];
+        hooked[44] = 6;
+        hooked[45] = 1;
+        hooked.resize(165, 0);
+        hooked.push(1); // AccountType::Mint
+        hooked.extend_from_slice(&14u16.to_le_bytes()); // TransferHook
+        hooked.extend_from_slice(&0u16.to_le_bytes());
+        let hooked = mint_snapshot(Pubkey::new_unique(), token_2022_program(), hooked);
+        let err = transfer_fee(&hooked, 0, 10_000)
+            .expect_err("transfer-hook mint must reject, not quote zero fee");
+        assert!(
+            err.to_string()
+                .contains("unsupported token-2022 mint extension"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

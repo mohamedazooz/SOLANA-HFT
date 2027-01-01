@@ -159,6 +159,26 @@ pub(super) fn build_candidates_bounded(
     (candidates, limit_reached)
 }
 
+/// Phase 21 P0-1 discovery accounting: explicit funnel counts so budget
+/// truncation and pair/DEX distribution are measurable instead of inferred
+/// from a single boolean. Heuristic ordering (depth rank) only prioritizes;
+/// no pool is pruned by an unproven liquidity/price bound here — the only
+/// reductions are the configured per-pair pools/routes caps and the route
+/// budgets, each recorded in `truncation_reasons` when binding.
+#[derive(Debug, Clone, Default)]
+pub(super) struct GlobalCandidateBuildAccounting {
+    pub pools_input: usize,
+    pub pools_in_graph: usize,
+    pub pairs_in_graph: usize,
+    pub routes_2hop_raw: usize,
+    pub routes_3hop_raw: usize,
+    pub candidates_output: usize,
+    pub limit_reached: bool,
+    pub truncation_reasons: Vec<String>,
+    pub routes_per_first_pair: std::collections::BTreeMap<(Pubkey, Pubkey), usize>,
+    pub hop_dex_appearances: std::collections::BTreeMap<String, usize>,
+}
+
 /// Build bounded arbitrage cycles for every loan mint whose lamport-cost
 /// conversion is available. WSOL uses an exact 1:1 lamport identity and does
 /// not require a Kamino USD oracle; other loan mints require both a fresh
@@ -171,8 +191,36 @@ pub(super) fn build_global_candidates(
     max_routes: usize,
     max_cycles_per_reserve: usize,
 ) -> (Vec<Candidate>, bool) {
+    let (candidates, limit_reached, _accounting) = build_global_candidates_with_accounting(
+        pools,
+        reserves,
+        wsol_reserve,
+        max_hops,
+        max_routes,
+        max_cycles_per_reserve,
+    );
+    (candidates, limit_reached)
+}
+
+/// Accounting-returning form of [`build_global_candidates`].
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_global_candidates_with_accounting(
+    pools: &[Pool],
+    reserves: &HashMap<Pubkey, LoanReserve>,
+    wsol_reserve: Option<Pubkey>,
+    max_hops: usize,
+    max_routes: usize,
+    max_cycles_per_reserve: usize,
+) -> (Vec<Candidate>, bool, GlobalCandidateBuildAccounting) {
+    let mut accounting = GlobalCandidateBuildAccounting {
+        pools_input: pools.len(),
+        ..Default::default()
+    };
     if max_routes == 0 || max_cycles_per_reserve == 0 {
-        return (Vec::new(), false);
+        accounting
+            .truncation_reasons
+            .push("zero_route_budget".to_string());
+        return (Vec::new(), false, accounting);
     }
 
     let mut graph = RouteGraph::new();
@@ -229,6 +277,18 @@ pub(super) fn build_global_candidates(
         graph.add_bidirectional_pool(pool.key, pool.mint_x, pool.mint_y, mechanism, None, None);
     }
 
+    accounting.pools_in_graph = graph.pool_count();
+    {
+        let mut pairs: std::collections::HashSet<(Pubkey, Pubkey)> = HashSet::new();
+        for pool in pool_by_key.values() {
+            pairs.insert(if pool.mint_x < pool.mint_y {
+                (pool.mint_x, pool.mint_y)
+            } else {
+                (pool.mint_y, pool.mint_x)
+            });
+        }
+        accounting.pairs_in_graph = pairs.len();
+    }
     let mut loan_reserves = reserves
         .values()
         .filter(|reserve| {
@@ -267,7 +327,8 @@ pub(super) fn build_global_candidates(
     let mut reserve_candidates = Vec::with_capacity(loan_reserves.len());
     let mut seen_routes = HashSet::new();
     let mut seen_two_leg_identities = HashSet::new();
-    let mut routes_per_pair: HashMap<(Pubkey, Pubkey, (Pubkey, Pubkey)), usize> = HashMap::new();
+    let mut routes_per_pair: HashMap<(Pubkey, Pubkey, (Pubkey, Pubkey), usize), usize> =
+        HashMap::new();
     let mut reserve_search_truncated = false;
     // Tier-4 generation opt-in (see tiered generation below).
     let allow_4hop = std::env::var("SCAN_ENABLE_4HOP")
@@ -293,7 +354,14 @@ pub(super) fn build_global_candidates(
             0
         };
         let two_hop_budget = per_reserve_budget.saturating_sub(multi_hop_reserve);
-        let two_hop_routes = graph.discover_cycles(reserve.key, reserve.mint, 2, two_hop_budget);
+        // Phase 21 P0-1: pair-fair round-robin enumeration replaces the
+        // depth-first scan that exhausted the budget on the first few
+        // intermediate mints (Phase 20 RC-01).
+        let two_hop_routes =
+            graph.discover_two_hop_cycles_fair(reserve.key, reserve.mint, two_hop_budget);
+        accounting.routes_2hop_raw = accounting
+            .routes_2hop_raw
+            .saturating_add(two_hop_routes.len());
         let mut routes = two_hop_routes.clone();
         let mut multi_fetch_truncated = false;
         // Hop-tiered generation (throughput): depth-3 DFS is orders of
@@ -308,16 +376,16 @@ pub(super) fn build_global_candidates(
         if max_hops >= 3 {
             let unused_two_hop = two_hop_budget.saturating_sub(two_hop_routes.len());
             let multi_hop_budget = multi_hop_reserve.saturating_add(unused_two_hop);
-            let tier3_fetch_budget = multi_hop_budget.saturating_add(two_hop_budget);
-            let tier3_fetch =
-                graph.discover_cycles(reserve.key, reserve.mint, 3, tier3_fetch_budget);
-            multi_fetch_truncated |= tier3_fetch.len() >= tier3_fetch_budget;
-            routes.extend(
-                tier3_fetch
-                    .into_iter()
-                    .filter(|route| route.hops.len() == 3)
-                    .take(multi_hop_budget),
-            );
+            // Phase 21 P0-1: exact three-hop pair-fair enumeration replaces
+            // the over-fetch-and-filter DFS whose head was saturated with
+            // already-discovered two-hop routes.
+            let tier3_routes =
+                graph.discover_three_hop_cycles_fair(reserve.key, reserve.mint, multi_hop_budget);
+            accounting.routes_3hop_raw = accounting
+                .routes_3hop_raw
+                .saturating_add(tier3_routes.len());
+            multi_fetch_truncated |= tier3_routes.len() >= multi_hop_budget;
+            routes.extend(tier3_routes);
             if allow_4hop && max_hops >= 4 {
                 let tier4_budget = multi_hop_budget / 2;
                 if tier4_budget > 0 {
@@ -419,9 +487,10 @@ pub(super) fn build_global_candidates(
                 }
             }
             // Per-pair route cap (`SCAN_MAX_ROUTES_PER_PAIR`, default 16),
-            // scoped to this exact reserve and its loan mint. Otherwise the
-            // first reserve would consume the pair cap and starve the other
-            // Pareto-optimal reserves of the same mint.
+            // scoped to this exact reserve, loan mint, first-hop pair, AND
+            // hop-count bucket (2 vs 3+). Otherwise deep 2-hop cycles fill
+            // the pair cap and starve cross-venue 3-hop triangular routes.
+            let hop_bucket = route.hops.len().min(3);
             let pair_key = (
                 reserve.key,
                 reserve.mint,
@@ -430,9 +499,15 @@ pub(super) fn build_global_candidates(
                 } else {
                     (first.direction.output_mint, first.direction.input_mint)
                 },
+                hop_bucket,
             );
+            let bucket_cap = if hop_bucket >= 3 {
+                (max_routes_per_pair / 2).max(4).min(max_routes_per_pair)
+            } else {
+                max_routes_per_pair
+            };
             let pair_route_count = routes_per_pair.entry(pair_key).or_default();
-            if *pair_route_count >= max_routes_per_pair {
+            if *pair_route_count >= bucket_cap {
                 continue;
             }
             *pair_route_count = pair_route_count.saturating_add(1);
@@ -448,6 +523,23 @@ pub(super) fn build_global_candidates(
                 .collect::<Vec<_>>();
             if route_dexes.len() != route.hops.len() || route_ranks.len() != route.hops.len() {
                 continue;
+            }
+            {
+                let first_pair = if first.direction.input_mint < first.direction.output_mint {
+                    (first.direction.input_mint, first.direction.output_mint)
+                } else {
+                    (first.direction.output_mint, first.direction.input_mint)
+                };
+                *accounting
+                    .routes_per_first_pair
+                    .entry(first_pair)
+                    .or_default() += 1;
+                for dex in &route_dexes {
+                    *accounting
+                        .hop_dex_appearances
+                        .entry((*dex).to_string())
+                        .or_default() += 1;
+                }
             }
             candidates_for_reserve.push(Candidate {
                 flash_reserve: reserve.key,
@@ -524,7 +616,19 @@ pub(super) fn build_global_candidates(
     let limit_reached = reserve_search_truncated
         || candidates_skipped_by_global_budget
         || candidates.len() >= max_routes;
-    (candidates, limit_reached)
+    accounting.candidates_output = candidates.len();
+    accounting.limit_reached = limit_reached;
+    if reserve_search_truncated {
+        accounting
+            .truncation_reasons
+            .push("per_reserve_route_budget".to_string());
+    }
+    if candidates_skipped_by_global_budget {
+        accounting
+            .truncation_reasons
+            .push("global_route_budget".to_string());
+    }
+    (candidates, limit_reached, accounting)
 }
 
 /// `SCAN_MAX_POOLS_PER_PAIR` (default 8): maximum graph pools kept per

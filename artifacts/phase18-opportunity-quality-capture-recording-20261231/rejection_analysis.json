@@ -1,0 +1,94 @@
+{
+  "runA-curated": {
+    "stale_discard_reasons": {
+      "snapshot_coherence_violation": 1,
+      "snapshot_missing_account": 4,
+      "unclassified": 3
+    },
+    "fee_incomplete_reasons": {
+      "priority_fee_cache_expired": 7,
+      "priority_fee_cache_miss": 12
+    },
+    "recorded_event_rejections": {
+      "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 19,
+      "insufficient_liquidity": 11,
+      "price_impact_limit_exceeded": 10,
+      "marginal_spread": 5,
+      "unclassified": 4,
+      "snapshot_missing_account": 4,
+      "snapshot_coherence_violation": 1
+    },
+    "final_unique_route_status_counts": {
+      "awaiting_exact_quote": 54,
+      "no_positive_size_after_modeled_costs": 1,
+      "quote_rejected": 3
+    },
+    "recovery_by_reason": {
+      "missing_after_recovery": 3
+    }
+  },
+  "runB-targeted": {
+    "stale_discard_reasons": {
+      "snapshot_missing_account": 56,
+      "stale_or_incoherent_state": 5,
+      "unclassified": 4
+    },
+    "fee_incomplete_reasons": {
+      "priority_fee_cache_expired": 15,
+      "priority_fee_cache_miss": 36
+    },
+    "recorded_event_rejections": {
+      "snapshot_missing_account": 99,
+      "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 51,
+      "marginal_spread": 44,
+      "price_impact_limit_exceeded": 30,
+      "insufficient_liquidity": 10,
+      "stale_or_incoherent_state": 5,
+      "unclassified": 4,
+      "no_initialized_tick_in_range": 4,
+      "invalid_price": 1,
+      "insufficient_bin_array_coverage": 1
+    },
+    "final_unique_route_status_counts": {
+      "awaiting_exact_quote": 79,
+      "no_positive_size_after_modeled_costs": 20,
+      "quote_rejected": 55
+    },
+    "recovery_by_reason": {
+      "missing_after_recovery": 43,
+      "recovery_ws_superseded": 17
+    }
+  },
+  "runC-targeted": {
+    "stale_discard_reasons": {
+      "snapshot_coherence_violation": 1,
+      "snapshot_missing_account": 37,
+      "stale_or_incoherent_state": 2,
+      "unclassified": 1
+    },
+    "fee_incomplete_reasons": {
+      "priority_fee_cache_expired": 12,
+      "priority_fee_cache_miss": 23
+    },
+    "recorded_event_rejections": {
+      "snapshot_missing_account": 64,
+      "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 35,
+      "marginal_spread": 31,
+      "price_impact_limit_exceeded": 28,
+      "insufficient_liquidity": 12,
+      "no_initialized_tick_in_range": 5,
+      "stale_or_incoherent_state": 2,
+      "unclassified": 2,
+      "snapshot_coherence_violation": 1
+    },
+    "final_unique_route_status_counts": {
+      "awaiting_exact_quote": 99,
+      "no_positive_size_after_modeled_costs": 10,
+      "quote_rejected": 42
+    },
+    "recovery_by_reason": {
+      "missing_after_recovery": 33,
+      "recovery_ws_superseded": 6
+    }
+  }
+}

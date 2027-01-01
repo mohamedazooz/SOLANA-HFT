@@ -810,16 +810,289 @@ fn evaluate_candidate_inner(
         + usize::from(!final_snapshot_reused_discovery_view);
     view.coherent(0)?;
 
-    for key in refined_all.required.iter().chain(refined_flash.iter()) {
-        if view.get(key).is_none() {
-            return Err(
-                format!("required quote account missing from coherent snapshot: {key}").into(),
+    let mut missing_keys: Vec<Pubkey> = refined_all
+        .required
+        .iter()
+        .chain(refined_flash.iter())
+        .copied()
+        .filter(|key| view.get(key).is_none())
+        .collect();
+    missing_keys.sort_unstable();
+    missing_keys.dedup();
+    let mut recovered_via_targeted = false;
+    let view = if missing_keys.is_empty() {
+        view
+    } else {
+        let neg_cache = super::recovery::global_negative_cache();
+        let now_check = std::time::Instant::now();
+        if let Some((quarantined_key, q_reason)) = missing_keys
+            .iter()
+            .find_map(|k| neg_cache.check_quarantined(k, now_check).map(|r| (*k, r)))
+        {
+            neg_cache
+                .deferred_routes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            neg_cache
+                .recovery_suppressed
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            neg_cache
+                .recovery_attempts_saved
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(format!(
+                "required quote account missing from coherent snapshot (negative_cache_quarantined:{}): {quarantined_key}",
+                q_reason.as_str()
+            )
+            .into());
+        }
+        let rec_tel = super::recovery::global_recovery_telemetry();
+        // Phase 21 P0-2: label missing accounts from the actual pool states
+        // in this snapshot (traversal-adjacent tick/bin arrays only) instead
+        // of collapsing every miss to MissingUnknownAccount. DLMM bin-array
+        // index = floor(active_bin_id / 70) (KB 01); Raydium CLMM tick-array
+        // width = 60 * tick_spacing (arb-raydium TICK_ARRAY_SIZE=60).
+        let (tick_array_pdas, bin_array_pdas) = {
+            let mut tick_pdas: Vec<Pubkey> = Vec::new();
+            let mut bin_pdas: Vec<Pubkey> = Vec::new();
+            for (hop, dex_name) in candidate
+                .route_hops
+                .iter()
+                .zip(candidate.route_dexes.iter())
+            {
+                let Some(pool_snap) = view.get(&hop.pool) else {
+                    continue;
+                };
+                match *dex_name {
+                    "Raydium-CLMM" => {
+                        if let Ok(adapter) = arb_raydium::RaydiumClmmAdapter::mainnet(0) {
+                            if let Ok(state) = adapter.decode_pool(pool_snap) {
+                                let width = 60i32.saturating_mul(i32::from(state.tick_spacing));
+                                if width > 0 {
+                                    let base =
+                                        state.tick_current.div_euclid(width).saturating_mul(width);
+                                    for step in -8i32..=8 {
+                                        let start = base.saturating_add(step.saturating_mul(width));
+                                        let (pda, _) = Pubkey::find_program_address(
+                                            &[
+                                                b"tick_array",
+                                                hop.pool.as_ref(),
+                                                &start.to_be_bytes(),
+                                            ],
+                                            &arb_raydium::CLMM_PROGRAM_ID,
+                                        );
+                                        tick_pdas.push(pda);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "Meteora-DLMM" => {
+                        if let Ok(pair) = MeteoraDlmmAdapter::mainnet(0)
+                            .and_then(|adapter| adapter.decode_lb_pair(pool_snap))
+                        {
+                            let active_index = i64::from(pair.active_id).div_euclid(70);
+                            for step in -16i64..=16 {
+                                let index = active_index.saturating_add(step);
+                                let (pda, _) = Pubkey::find_program_address(
+                                    &[b"bin_array", hop.pool.as_ref(), &index.to_le_bytes()],
+                                    &MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID,
+                                );
+                                bin_pdas.push(pda);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (tick_pdas, bin_pdas)
+        };
+        let route_pool_keys: Vec<Pubkey> =
+            candidate.route_hops.iter().map(|hop| hop.pool).collect();
+        let missing_classes: Vec<super::recovery::MissingAccountClass> = missing_keys
+            .iter()
+            .map(|key| {
+                super::recovery::classify_missing_account(
+                    key,
+                    &route_pool_keys,
+                    &tick_array_pdas,
+                    &bin_array_pdas,
+                )
+            })
+            .collect();
+        for class in &missing_classes {
+            rec_tel.record_missing(1, *class);
+        }
+        for key in &missing_keys {
+            super::integrity::global_auditor()
+                .record_missing_account(*key, "missing from coherent snapshot before recovery");
+        }
+        // Phase 21 P0-2: keep the permit's uniquely-owned keys. Keys already
+        // in flight under another worker's recovery must not be recorded as
+        // absent by this attempt when its fetch fails.
+        let (permit, unique_new_keys) =
+            super::recovery::try_acquire_recovery_permit(&missing_keys, rec_tel).map_err(
+                |code| -> Box<dyn Error> {
+                    format!(
+                        "required quote account missing from coherent snapshot ({code}): {}",
+                        missing_keys[0]
+                    )
+                    .into()
+                },
+            )?;
+        let recovered_view = super::recovery::run_bounded_recovery(rec_tel, |_attempt| {
+            // Re-fetch strictly the coherent view via existing provider/coalescer path.
+            // Never mutates any previously captured immutable snapshot.
+            let fresh = fetch_snapshot_view(urls, &final_keys).map_err(|e| e.to_string())?;
+            fresh.coherent(0).map_err(|e| e.to_string())?;
+            if let Some(still_missing) = refined_all
+                .required
+                .iter()
+                .chain(refined_flash.iter())
+                .find(|key| fresh.get(key).is_none())
+            {
+                return Err(format!(
+                    "required quote account missing after recovery: {still_missing}"
+                ));
+            }
+            Ok(fresh)
+        });
+        drop(permit);
+        match recovered_view {
+            Ok(fresh) => {
+                let fresh_slot = Some(fresh.clock.slot.0);
+                for key in &unique_new_keys {
+                    neg_cache.invalidate_by_rpc(key, fresh_slot);
+                }
+                recovered_via_targeted = true;
+                fresh
+            }
+            Err(code) => {
+                let reason = super::recovery::NegativeAccountReason::from_recovery_code(code);
+                if reason.is_cacheable() {
+                    let obs_slot = Some(view.clock.slot.0);
+                    let now_insert = std::time::Instant::now();
+                    for key in &unique_new_keys {
+                        let class = missing_keys
+                            .iter()
+                            .position(|candidate_key| candidate_key == key)
+                            .and_then(|index| missing_classes.get(index).copied())
+                            .unwrap_or(super::recovery::MissingAccountClass::MissingUnknownAccount);
+                        neg_cache.record_absence(*key, None, class, reason, obs_slot, now_insert);
+                    }
+                }
+                return Err(format!(
+                    "required quote account missing from coherent snapshot ({code}): {}",
+                    missing_keys[0]
+                )
+                .into());
+            }
+        }
+    };
+    for hop in &candidate.route_hops {
+        if let Err(err) = ensure_pool_unchanged(&discovery_view, &view, &hop.pool) {
+            let _ = super::integrity::certify_snapshot_before_quote(
+                super::integrity::global_auditor(),
+                &hop.pool.to_string(),
+                &final_keys,
+                &view,
+                live_snapshot.account_store.head_slot(),
+                0,
+                live_snapshot.max_staleness_slots,
+                false,
             );
+            return Err(err);
         }
     }
-    for hop in &candidate.route_hops {
-        ensure_pool_unchanged(&discovery_view, &view, &hop.pool)?;
+    let cert_pool_label = candidate
+        .route_hops
+        .first()
+        .map_or_else(|| candidate.pool_a.to_string(), |hop| hop.pool.to_string());
+    // RC-04: certify every account actually loaded into the quote view,
+    // including optional (expanded tick/bin-array) accounts that were
+    // fetched; required-only certification left loaded optionals unverified.
+    let mut cert_required_keys: Vec<Pubkey> = refined_all
+        .required
+        .iter()
+        .chain(refined_flash.iter())
+        .copied()
+        .chain(
+            final_optional_keys
+                .iter()
+                .copied()
+                .filter(|key| view.get(key).is_some()),
+        )
+        .chain(std::iter::once(CLOCK_SYSVAR_ID))
+        .collect();
+    // Phase 21 P1-6: certify every account actually loaded into the quote
+    // view, including optional accounts present for this route/direction.
+    // Absent optional PDAs stay uncertified-by-design (not needed for this
+    // traversal); present ones must not bypass owner/layout certification.
+    for key in &final_optional_keys {
+        if view.get(key).is_some() {
+            cert_required_keys.push(*key);
+        }
     }
+    cert_required_keys.sort_unstable();
+    cert_required_keys.dedup();
+    let capture_ctx = super::immutable_snapshot::CaptureContext::from_live(
+        cert_pool_label.clone(),
+        live_snapshot.account_store.head_slot(),
+        live_snapshot.max_staleness_slots,
+    );
+    let freshness_policy = super::immutable_snapshot::FreshnessPolicy::strict_default(
+        live_snapshot.max_staleness_slots,
+    );
+    let immutable_snapshot = super::immutable_snapshot::capture_route_snapshot(
+        super::integrity::global_auditor(),
+        &cert_required_keys,
+        &view,
+        &capture_ctx,
+    )
+    .map_err(|err| -> Box<dyn Error> { err.to_string().into() })?;
+    let certified_snapshot = super::immutable_snapshot::certify_snapshot(
+        immutable_snapshot,
+        super::integrity::global_auditor(),
+        &freshness_policy,
+        &capture_ctx,
+    )
+    .map_err(|err| -> Box<dyn Error> {
+        format!("snapshot_certification_rejected: {err}").into()
+    })?;
+    if recovered_via_targeted {
+        let rec_tel = super::recovery::global_recovery_telemetry();
+        rec_tel
+            .recovery_snapshot_recaptured
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        rec_tel
+            .recovery_snapshot_certified
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        rec_tel
+            .recovery_candidate_rescued
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let snapshot_age_at_quote_start_ms = certified_snapshot.age_ms();
+    if !certified_snapshot.is_within_quote_start_budget(&freshness_policy) {
+        super::immutable_snapshot::global_phase8_metrics()
+            .record_rejection(super::immutable_snapshot::StaleDiscardReason::SnapshotTooOld);
+        return Err(format!(
+            "snapshot_too_old: age_at_quote_start={snapshot_age_at_quote_start_ms}ms max={}ms",
+            freshness_policy.max_age_at_quote_start_ms
+        )
+        .into());
+    }
+    let snapshot_id = certified_snapshot.snapshot().snapshot_id;
+    let snapshot_digest = certified_snapshot.snapshot().snapshot_digest;
+    let snapshot_slot_skew = certified_snapshot.snapshot().slot_skew;
+    let snapshot_account_count = certified_snapshot.snapshot().account_count;
+    let snapshot_memory_bytes = certified_snapshot.snapshot().memory_bytes;
+    let snapshot_data_revision_digest = certified_snapshot.snapshot().data_revision_digest;
+    let snapshot_provider_provenance = certified_snapshot.snapshot().provider_provenance.clone();
+    // Exact Quote consumes strictly `&SnapshotView` from `&CertifiedSnapshot`.
+    // No reads from mutable `AccountStore` occur after this line.
+    let view = certified_snapshot.view();
+    let exact_quote_guard = super::immutable_snapshot::ExactQuoteSpanGuard::start(
+        &certified_snapshot,
+        candidate.route_hops.len(),
+    );
 
     used_account_digests.clear();
     let mut oldest_snapshot_received_ns = u64::MAX;
@@ -895,7 +1168,7 @@ fn evaluate_candidate_inner(
     } else {
         "local_conservative_floor"
     };
-    let flash_fee_fraction = flash.flash_fee_fraction(&candidate.flash_reserve, &view);
+    let flash_fee_fraction = flash.flash_fee_fraction(&candidate.flash_reserve, view);
     if flash_fee_fraction != Some((effective_flash_loan_fee_sf, KAMINO_FEE_SF_ONE)) {
         return Err(format!(
             "Kamino flash-fee model mismatch: reserve_sf={reserve_flash_loan_fee_sf}, minimum_sf={minimum_flash_loan_fee_sf}, effective_sf={effective_flash_loan_fee_sf}, adapter_fraction={flash_fee_fraction:?}"
@@ -908,7 +1181,7 @@ fn evaluate_candidate_inner(
         &candidate.route_hops,
         dex,
         flash,
-        &view,
+        view,
     )
     .map_err(|reason| format!("static_gate rejected route: {reason:?}"))?;
     // Ordered segment hops for the multi-hop marginal verdict. This runs for
@@ -928,7 +1201,7 @@ fn evaluate_candidate_inner(
         .contains(&segment_hops.len())
     {
         flash_fee_fraction.map_or(SpreadVerdict::Unknown, |fee| {
-            arb_strategy::segments::route_marginal_verdict(dex, &view, &segment_hops, Some(fee), 0)
+            arb_strategy::segments::route_marginal_verdict(dex, view, &segment_hops, Some(fee), 0)
         })
     } else {
         SpreadVerdict::Unknown
@@ -942,8 +1215,8 @@ fn evaluate_candidate_inner(
                     pool_a: loop_def.pool_b,
                     pool_b: loop_def.pool_a,
                 };
-                let fwd = marginal_spread_filter(&loop_def, dex, Some(fee), 0, &view);
-                let rev = marginal_spread_filter(&reversed_loop, dex, Some(fee), 0, &view);
+                let fwd = marginal_spread_filter(&loop_def, dex, Some(fee), 0, view);
+                let rev = marginal_spread_filter(&reversed_loop, dex, Some(fee), 0, view);
                 let combined =
                     arb_strategy::evaluation::combine_bidirectional_marginal_verdicts(fwd, rev);
                 (combined, fwd, rev)
@@ -969,7 +1242,7 @@ fn evaluate_candidate_inner(
         };
     if marginal_spread_verdict == SpreadVerdict::Reject {
         let effective_flash_loan_fee_sf = flash_fee_fraction.map(|(numerator, _)| numerator);
-        return Ok(marginal_spread_rejected_report(
+        let mut rejected = marginal_spread_rejected_report(
             candidate,
             MarginalSpreadRejectContext {
                 reserve_available,
@@ -982,27 +1255,49 @@ fn evaluate_candidate_inner(
                 route_marginal_verdict,
                 adapter_verification_statuses: adapter_verification_statuses(candidate, dex),
             },
-        ));
+        );
+        if let Some(obj) = rejected.as_object_mut() {
+            obj.insert("snapshot_certified".to_string(), Value::Bool(true));
+            obj.insert("snapshot_id".to_string(), serde_json::json!(snapshot_id));
+            obj.insert(
+                "snapshot_digest".to_string(),
+                serde_json::json!(snapshot_digest.to_string()),
+            );
+            obj.insert(
+                "snapshot_slot_skew".to_string(),
+                serde_json::json!(snapshot_slot_skew),
+            );
+            obj.insert(
+                "snapshot_account_count".to_string(),
+                serde_json::json!(snapshot_account_count),
+            );
+            obj.insert(
+                "snapshot_memory_bytes".to_string(),
+                serde_json::json!(snapshot_memory_bytes),
+            );
+        }
+        // Phase 21 P1-6: a marginal-spread rejection before any exact quote
+        // is not a successful exact-quote span.
+        exact_quote_guard.finish_failure();
+        return Ok(rejected);
     }
 
     // Priority-fee writable set: route pools alone understate the locks of
     // the composed transaction (Kamino borrow/repay also write-locks the
     // reserve, lending market, mint and supply/fee vaults). Include the
-    // flash source's required accounts, deduplicated.
+    // flash source's required accounts, deduplicated via the canonical helper
+    // shared with proactive Fee Oracle refresh (Phase 19).
     let route_pool_keys = {
-        let mut keys = candidate
-            .route_hops
-            .iter()
-            .map(|hop| hop.pool)
-            .collect::<Vec<_>>();
-        keys.extend(
-            flash
-                .required_accounts(&candidate.flash_reserve, &view)
-                .map_err(|error| -> Box<dyn Error> { error.to_string().into() })?,
+        let hop_pools: Vec<Pubkey> = candidate.route_hops.iter().map(|hop| hop.pool).collect();
+        let flash_keys = flash
+            .required_accounts(&candidate.flash_reserve, view)
+            .map_err(|error| -> Box<dyn Error> { error.to_string().into() })?;
+        let keys = super::pricing::canonical_fee_writable_keys(
+            &hop_pools,
+            &flash_keys,
+            candidate.loan_mint,
         );
-        keys.push(candidate.loan_mint);
-        keys.sort_unstable();
-        keys.dedup();
+        super::pricing::register_active_route_fee_keys(&keys);
         keys
     };
     let external_costs_started_at = Instant::now();
@@ -1010,7 +1305,7 @@ fn evaluate_candidate_inner(
         urls,
         dex,
         flash,
-        &view,
+        view,
         &loop_def,
         candidate.mid_mint,
         candidate.wsol_reserve,
@@ -1058,7 +1353,7 @@ fn evaluate_candidate_inner(
             &route,
             flash,
             dex,
-            &view,
+            view,
             SizingBounds {
                 min_loan_amount,
                 max_loan_amount: upper_loan,
@@ -1115,7 +1410,33 @@ fn evaluate_candidate_inner(
         })
     };
 
-    let mut convergence = run_sizing(&cost_quote, &mut modeled_costs, max_loan_amount)?;
+    let mut convergence = match run_sizing(&cost_quote, &mut modeled_costs, max_loan_amount) {
+        Ok(value) => value,
+        Err(error) => {
+            let reason = error.to_string();
+            let rejection_code = arb_errors::classify_rejection_text(&reason).code;
+            exact_quote_guard.finish_failure();
+            return Ok(serde_json::json!({
+                "status": "quote_rejected",
+                "rejection_code": rejection_code,
+                "reason": reason,
+                "loan_mint": candidate.loan_mint,
+                "pool_a": candidate.pool_a,
+                "pool_b": candidate.pool_b,
+                "quote_slot": view.clock.slot.0,
+                "all_quote_accounts_same_slot": true,
+                "snapshot_certified": true,
+                "snapshot_id": snapshot_id,
+                "snapshot_digest": snapshot_digest.to_string(),
+                "snapshot_slot_skew": snapshot_slot_skew,
+                "snapshot_account_count": snapshot_account_count,
+                "snapshot_memory_bytes": snapshot_memory_bytes,
+                "snapshot_age_ms_at_quote_start": snapshot_age_at_quote_start_ms,
+                "snapshot_age_ms_at_quote_end": certified_snapshot.age_ms(),
+                "snapshot_provider_provenance": snapshot_provider_provenance,
+            }));
+        }
+    };
 
     // Scope Lock #2 (Conditional Sync Priority Fee): only if the exact quote is
     // gross-positive AND priority fee lacked a fresh market observation, fetch
@@ -1241,10 +1562,10 @@ fn evaluate_candidate_inner(
     let selected_pool_b = selected_hop_b.pool;
     let selected_mid_mint = selected_hop_a.direction.output_mint;
     let loan_mint_decimals = dex
-        .mint_identity(&selected_pool_a, &view, &candidate.loan_mint)?
+        .mint_identity(&selected_pool_a, view, &candidate.loan_mint)?
         .decimals;
     let mid_mint_decimals = dex
-        .mint_identity(&selected_pool_a, &view, &selected_mid_mint)?
+        .mint_identity(&selected_pool_a, view, &selected_mid_mint)?
         .decimals;
     let route_dex_for_pool = |pool: Pubkey| {
         candidate
@@ -1300,15 +1621,15 @@ fn evaluate_candidate_inner(
         .iter()
         .enumerate()
         .map(|(index, hop)| {
-            let depth = dex.depth_profile(&hop.pool, &view, hop.direction.swap_for_y);
+            let depth = dex.depth_profile(&hop.pool, view, hop.direction.swap_for_y);
             let boundary_count = dex
-                .depth_boundaries(&hop.pool, &view, hop.direction.swap_for_y)
+                .depth_boundaries(&hop.pool, view, hop.direction.swap_for_y)
                 .map_or(0, |boundaries| boundaries.len());
             serde_json::json!({
                 "hop_index": index,
                 "pool": hop.pool,
                 "dex": selected_route_dexes.get(index).copied().unwrap_or("Unknown"),
-                "mechanism": format!("{:?}", dex.mechanism(&hop.pool, &view)),
+                "mechanism": format!("{:?}", dex.mechanism(&hop.pool, view)),
                 "absorbable_input_hint_raw": depth.map(|profile| profile.absorbable_input.to_string()),
                 "first_step_depth_raw": depth.map(|profile| profile.first_step_depth),
                 "step_bps": depth.map(|profile| profile.step_bps),
@@ -1317,10 +1638,10 @@ fn evaluate_candidate_inner(
         })
         .collect::<Vec<_>>();
     let leg_a_marginal_rate = dex
-        .depth_profile(&selected_pool_a, &view, selected_hop_a.direction.swap_for_y)
+        .depth_profile(&selected_pool_a, view, selected_hop_a.direction.swap_for_y)
         .and_then(|depth| depth.rate());
     let leg_b_marginal_rate = dex
-        .depth_profile(&selected_pool_b, &view, selected_hop_b.direction.swap_for_y)
+        .depth_profile(&selected_pool_b, view, selected_hop_b.direction.swap_for_y)
         .and_then(|depth| depth.rate());
     // The shim is the executor's 2-pool tracking projection (admission,
     // observability, pending tracking); totals stay the exact multi-hop
@@ -1368,7 +1689,7 @@ fn evaluate_candidate_inner(
                             urls,
                             &payer,
                             &bounded.plan.route,
-                            &view,
+                            view,
                         ) {
                             Err(error) => {
                                 status = "positive_candidate_simulation_failed";
@@ -1380,7 +1701,7 @@ fn evaluate_candidate_inner(
                                     &accounts,
                                     flash,
                                     dex,
-                                    &view,
+                                    view,
                                     &bounded.plan,
                                     costs,
                                     Some(pre_balance),
@@ -1402,14 +1723,14 @@ fn evaluate_candidate_inner(
                         }
                     } else {
                         match ensure_simulation_prerequisites_with_pre_balance(
-                            urls, &payer, &plan, &view,
+                            urls, &payer, &plan, view,
                         ) {
                             Ok((accounts, pre_balance)) => {
                                 match simulate_flash_plan_with_pre_balance(
                                     urls,
                                     flash,
                                     dex,
-                                    &view,
+                                    view,
                                     &plan,
                                     costs,
                                     &accounts,
@@ -1595,6 +1916,9 @@ fn evaluate_candidate_inner(
         "ata_rent_deducted_from_route_profit": false,
         "costs_complete": costs_complete,
         "costs_incomplete_reasons": cost_quote.incomplete_reasons(),
+        "typed_costs_incomplete_reasons": cost_quote.typed_incomplete_reasons(),
+        "priority_fee_basis": cost_quote.priority_fee_basis,
+        "priority_fee_floor_applied": cost_quote.priority_fee_basis == "sample_floored_to_fallback",
         "fallback_flags": {
             "priority_fallback": final_fee_snapshot.fallback_flags.priority_fallback,
             "priority_stale": final_fee_snapshot.fallback_flags.priority_stale,
@@ -2060,6 +2384,10 @@ fn evaluate_candidate_inner(
         })
     );
     put!("costs_incomplete_reasons", cost_quote.incomplete_reasons());
+    put!(
+        "typed_costs_incomplete_reasons",
+        cost_quote.typed_incomplete_reasons()
+    );
     put!("network_cost_valuation_source", cost_quote.valuation_source);
     put!(
         "wsol_price_reserve",
@@ -2121,6 +2449,44 @@ fn evaluate_candidate_inner(
     put!("net_profit_usd", Value::Null);
     put!("snapshot_slot", view.clock.slot.0);
     put!("quote_age_ms", quote_age_ms);
+    let snapshot_age_at_quote_end_ms = certified_snapshot.age_ms();
+    // Phase 21 P1-6: a quote that ends outside its freshness budget is a
+    // failed/expired span, not a success — while still emitting the
+    // evaluation so harvest freshness decides acceptance explicitly.
+    let quote_end_within_budget = certified_snapshot.is_within_quote_end_budget(&freshness_policy);
+    if !quote_end_within_budget {
+        super::immutable_snapshot::global_phase8_metrics()
+            .record_rejection(super::immutable_snapshot::StaleDiscardReason::SnapshotTooOld);
+    }
+    if quote_end_within_budget {
+        exact_quote_guard.finish_success(
+            Some(plan.gross_profit_raw),
+            if costs_complete {
+                Some(plan.net_profit_raw)
+            } else {
+                None
+            },
+        );
+    } else {
+        exact_quote_guard.finish_failure();
+    }
+    put!("snapshot_certified", true);
+    put!("snapshot_id", snapshot_id);
+    put!("snapshot_digest", snapshot_digest.to_string());
+    put!(
+        "snapshot_data_revision_digest",
+        snapshot_data_revision_digest.to_string()
+    );
+    put!("snapshot_slot_skew", snapshot_slot_skew);
+    put!("snapshot_account_count", snapshot_account_count);
+    put!("snapshot_memory_bytes", snapshot_memory_bytes);
+    put!(
+        "snapshot_age_ms_at_quote_start",
+        snapshot_age_at_quote_start_ms
+    );
+    put!("snapshot_age_ms_at_quote_end", snapshot_age_at_quote_end_ms);
+    put!("snapshot_fresh_at_quote_end", quote_end_within_budget);
+    put!("snapshot_provider_provenance", snapshot_provider_provenance);
     put!("leg_a_fee_raw", plan.leg_a.fee);
     put!("leg_a_protocol_fee_raw", plan.leg_a.protocol_fee);
     put!("leg_a_creator_fee_raw", plan.leg_a.creator_fee);

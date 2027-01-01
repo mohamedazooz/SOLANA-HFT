@@ -1,0 +1,152 @@
+{
+  "runA-curated": {
+    "capture_p50_us": null,
+    "capture_p95_us": null,
+    "cert_p50_us": null,
+    "eq_p50_us": null,
+    "eq_p95_us": null,
+    "scheduler_wait_p50_us": 78,
+    "scheduler_wait_p95_us": 15026378,
+    "scheduler_wait_p99_us": 15072117,
+    "scheduler_wait_by_hop_us": {
+      "2_hop": {
+        "p50": 84,
+        "p95": 15026378,
+        "p99": 15072117
+      },
+      "3_hop": {
+        "p50": 9,
+        "p95": 9,
+        "p99": 9
+      }
+    },
+    "scheduler_wait_by_tier_us": {
+      "tier_0_near_profit": {
+        "p50": null,
+        "p95": null,
+        "p99": null
+      },
+      "tier_1_ws_triggered": {
+        "p50": 74,
+        "p95": 15026378,
+        "p99": 15026378
+      },
+      "tier_2_route_refresh": {
+        "p50": null,
+        "p95": null,
+        "p99": null
+      },
+      "tier_3_first_quote": {
+        "p50": 78,
+        "p95": 237,
+        "p99": 237
+      }
+    },
+    "evicted_expired_total": 0,
+    "expired_total": 0,
+    "penalized_routes_count": 2,
+    "execution_p50_us": 6231656,
+    "execution_p95_us": 16074282,
+    "execution_p99_us": 16881498
+  },
+  "runB-targeted": {
+    "capture_p50_us": null,
+    "capture_p95_us": null,
+    "cert_p50_us": null,
+    "eq_p50_us": null,
+    "eq_p95_us": null,
+    "scheduler_wait_p50_us": 2270281,
+    "scheduler_wait_p95_us": 17808389,
+    "scheduler_wait_p99_us": 45138323,
+    "scheduler_wait_by_hop_us": {
+      "2_hop": {
+        "p50": 2354258,
+        "p95": 17808389,
+        "p99": 45138323
+      },
+      "3_hop": {
+        "p50": 1982457,
+        "p95": 1982457,
+        "p99": 1982457
+      }
+    },
+    "scheduler_wait_by_tier_us": {
+      "tier_0_near_profit": {
+        "p50": null,
+        "p95": null,
+        "p99": null
+      },
+      "tier_1_ws_triggered": {
+        "p50": null,
+        "p95": null,
+        "p99": null
+      },
+      "tier_2_route_refresh": {
+        "p50": null,
+        "p95": null,
+        "p99": null
+      },
+      "tier_3_first_quote": {
+        "p50": 2270281,
+        "p95": 17808389,
+        "p99": 45138323
+      }
+    },
+    "evicted_expired_total": 0,
+    "expired_total": 0,
+    "penalized_routes_count": 14,
+    "execution_p50_us": 735973,
+    "execution_p95_us": 11826164,
+    "execution_p99_us": 24215850
+  },
+  "runC-targeted": {
+    "capture_p50_us": null,
+    "capture_p95_us": null,
+    "cert_p50_us": null,
+    "eq_p50_us": null,
+    "eq_p95_us": null,
+    "scheduler_wait_p50_us": 1510,
+    "scheduler_wait_p95_us": 3036785,
+    "scheduler_wait_p99_us": 9877556,
+    "scheduler_wait_by_hop_us": {
+      "2_hop": {
+        "p50": 1304,
+        "p95": 3036785,
+        "p99": 9877556
+      },
+      "3_hop": {
+        "p50": 340076,
+        "p95": 340076,
+        "p99": 340076
+      }
+    },
+    "scheduler_wait_by_tier_us": {
+      "tier_0_near_profit": {
+        "p50": null,
+        "p95": null,
+        "p99": null
+      },
+      "tier_1_ws_triggered": {
+        "p50": null,
+        "p95": null,
+        "p99": null
+      },
+      "tier_2_route_refresh": {
+        "p50": null,
+        "p95": null,
+        "p99": null
+      },
+      "tier_3_first_quote": {
+        "p50": 1510,
+        "p95": 3036785,
+        "p99": 9877556
+      }
+    },
+    "evicted_expired_total": 0,
+    "expired_total": 0,
+    "penalized_routes_count": 13,
+    "execution_p50_us": 669520,
+    "execution_p95_us": 1879525,
+    "execution_p99_us": 3223228
+  }
+}

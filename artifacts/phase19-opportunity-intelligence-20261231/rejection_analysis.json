@@ -1,0 +1,86 @@
+{
+  "runA-curated": {
+    "stale_discard_reasons": {
+      "snapshot_missing_account": 3,
+      "unclassified": 2
+    },
+    "fee_incomplete_reasons": {
+      "priority_fee_cache_miss": 6
+    },
+    "replay_rejection_counts": {
+      "insufficient_liquidity": 3,
+      "marginal_spread": 1,
+      "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 7,
+      "price_impact_limit_exceeded": 8,
+      "snapshot_missing_account": 3,
+      "unclassified": 2
+    },
+    "recovery_by_reason": {
+      "missing_after_recovery": 3
+    },
+    "final_unique_route_status_counts": {
+      "awaiting_exact_quote": 43,
+      "no_positive_size_after_modeled_costs": 1
+    }
+  },
+  "runB-targeted": {
+    "stale_discard_reasons": {
+      "insufficient_bin_array_coverage": 1,
+      "snapshot_missing_account": 26,
+      "stale_or_incoherent_state": 8,
+      "unclassified": 4
+    },
+    "fee_incomplete_reasons": {
+      "priority_fee_cache_expired": 3,
+      "priority_fee_cache_miss": 9
+    },
+    "replay_rejection_counts": {
+      "insufficient_bin_array_coverage": 1,
+      "insufficient_liquidity": 7,
+      "marginal_spread": 18,
+      "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 19,
+      "no_initialized_tick_in_range": 1,
+      "price_impact_limit_exceeded": 10,
+      "snapshot_missing_account": 39,
+      "stale_or_incoherent_state": 9,
+      "unclassified": 7
+    },
+    "recovery_by_reason": {
+      "missing_after_recovery": 19,
+      "recovery_ws_superseded": 5
+    },
+    "final_unique_route_status_counts": {
+      "awaiting_exact_quote": 132,
+      "no_positive_size_after_modeled_costs": 3,
+      "quote_rejected": 8
+    }
+  },
+  "runC-targeted": {
+    "stale_discard_reasons": {
+      "snapshot_missing_account": 42,
+      "unclassified": 2
+    },
+    "fee_incomplete_reasons": {
+      "priority_fee_cache_expired": 1,
+      "priority_fee_cache_miss": 10
+    },
+    "replay_rejection_counts": {
+      "insufficient_liquidity": 6,
+      "marginal_spread": 11,
+      "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 18,
+      "no_initialized_tick_in_range": 1,
+      "price_impact_limit_exceeded": 7,
+      "snapshot_missing_account": 55,
+      "unclassified": 2
+    },
+    "recovery_by_reason": {
+      "missing_after_recovery": 23,
+      "recovery_ws_superseded": 11
+    },
+    "final_unique_route_status_counts": {
+      "awaiting_exact_quote": 122,
+      "no_positive_size_after_modeled_costs": 5,
+      "quote_rejected": 7
+    }
+  }
+}

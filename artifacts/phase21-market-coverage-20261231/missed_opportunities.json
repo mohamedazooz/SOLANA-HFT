@@ -1,0 +1,204 @@
+{
+  "runA-curated": {
+    "enqueued_events": 376,
+    "dispatched_events": 31,
+    "note": "event counts include re-enqueues per revision; unique-route never-dispatched counts are in candidate_lifecycle/final_unique_route_status_counts of run_summary.json",
+    "final_unique_route_status_counts": {
+      "awaiting_exact_quote": 79,
+      "quote_rejected": 2
+    },
+    "replay": {
+      "by_hop_count": {
+        "2": 204,
+        "3": 169
+      },
+      "classifications": {
+        "disappeared_before_quote": 20,
+        "incomplete_market_data": 1,
+        "unverifiable": 352
+      },
+      "events_by_kind": {
+        "candidate_dispatched": 31,
+        "candidate_enqueued": 376,
+        "exact_quote_completed": 1,
+        "exact_quote_rejected": 4,
+        "opportunity_expired": 20
+      },
+      "exact_quote_completed_by_hop": {
+        "2": 1
+      },
+      "fee_complete_count": 0,
+      "fee_incomplete_count": 1,
+      "gross_positive_count": 0,
+      "missed_opportunity_reasons": {
+        "insufficient_liquidity": 3,
+        "marginal_spread": 1,
+        "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 1,
+        "no_positive_size_after_modeled_costs": 10,
+        "price_impact_limit_exceeded": 5,
+        "snapshot_missing_account": 1,
+        "stale_or_incoherent_state": 1,
+        "unclassified": 3,
+        "unverifiable": 348
+      },
+      "net_positive_count": 0,
+      "qualified_count": 0,
+      "rejection_counts": {
+        "insufficient_liquidity": 3,
+        "marginal_spread": 1,
+        "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 1,
+        "no_positive_size_after_modeled_costs": 10,
+        "price_impact_limit_exceeded": 5,
+        "snapshot_missing_account": 1,
+        "stale_or_incoherent_state": 1,
+        "unclassified": 3
+      },
+      "stage_latency_max_us": 45005021,
+      "stage_latency_p50_us": 661323,
+      "stage_latency_p95_us": 4906950,
+      "stage_latency_p99_us": 42697386,
+      "total_events": 432,
+      "total_opportunities": 373
+    }
+  },
+  "runB-targeted": {
+    "enqueued_events": 4672,
+    "dispatched_events": 219,
+    "note": "event counts include re-enqueues per revision; unique-route never-dispatched counts are in candidate_lifecycle/final_unique_route_status_counts of run_summary.json",
+    "final_unique_route_status_counts": {
+      "awaiting_exact_quote": 193,
+      "no_positive_size_after_modeled_costs": 11,
+      "quote_rejected": 31
+    },
+    "replay": {
+      "by_hop_count": {
+        "2": 3521,
+        "3": 1086
+      },
+      "classifications": {
+        "disappeared_before_quote": 86,
+        "evaluated_unprofitable": 10,
+        "incomplete_market_data": 13,
+        "unverifiable": 4498
+      },
+      "events_by_kind": {
+        "candidate_dispatched": 219,
+        "candidate_enqueued": 4672,
+        "exact_quote_completed": 23,
+        "exact_quote_rejected": 100,
+        "opportunity_expired": 86
+      },
+      "exact_quote_completed_by_hop": {
+        "2": 23
+      },
+      "fee_complete_count": 10,
+      "fee_incomplete_count": 13,
+      "gross_positive_count": 0,
+      "missed_opportunity_reasons": {
+        "insufficient_bin_array_coverage": 12,
+        "insufficient_liquidity": 6,
+        "invalid_price": 4,
+        "marginal_spread": 30,
+        "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 23,
+        "no_initialized_tick_in_range": 8,
+        "no_positive_size_after_modeled_costs": 3,
+        "price_impact_limit_exceeded": 2,
+        "snapshot_missing_account": 84,
+        "stale_or_incoherent_state": 2,
+        "unclassified": 35,
+        "unverifiable": 4398
+      },
+      "net_positive_count": 0,
+      "qualified_count": 0,
+      "rejection_counts": {
+        "insufficient_bin_array_coverage": 12,
+        "insufficient_liquidity": 6,
+        "invalid_price": 4,
+        "marginal_spread": 30,
+        "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 23,
+        "no_initialized_tick_in_range": 8,
+        "no_positive_size_after_modeled_costs": 3,
+        "price_impact_limit_exceeded": 2,
+        "snapshot_missing_account": 84,
+        "stale_or_incoherent_state": 2,
+        "unclassified": 35
+      },
+      "stage_latency_max_us": 43386557,
+      "stage_latency_p50_us": 2295905,
+      "stage_latency_p95_us": 22334841,
+      "stage_latency_p99_us": 33906742,
+      "total_events": 5100,
+      "total_opportunities": 4607
+    }
+  },
+  "runC-targeted": {
+    "enqueued_events": 5061,
+    "dispatched_events": 281,
+    "note": "event counts include re-enqueues per revision; unique-route never-dispatched counts are in candidate_lifecycle/final_unique_route_status_counts of run_summary.json",
+    "final_unique_route_status_counts": {
+      "awaiting_exact_quote": 175,
+      "no_positive_size_after_modeled_costs": 8,
+      "quote_rejected": 52
+    },
+    "replay": {
+      "by_hop_count": {
+        "2": 3852,
+        "3": 1178
+      },
+      "classifications": {
+        "disappeared_before_quote": 127,
+        "evaluated_unprofitable": 11,
+        "incomplete_market_data": 13,
+        "unverifiable": 4879
+      },
+      "events_by_kind": {
+        "candidate_dispatched": 281,
+        "candidate_enqueued": 5061,
+        "exact_quote_completed": 24,
+        "exact_quote_rejected": 118,
+        "opportunity_expired": 127
+      },
+      "exact_quote_completed_by_hop": {
+        "2": 24
+      },
+      "fee_complete_count": 11,
+      "fee_incomplete_count": 13,
+      "gross_positive_count": 0,
+      "missed_opportunity_reasons": {
+        "insufficient_bin_array_coverage": 7,
+        "insufficient_liquidity": 18,
+        "invalid_price": 7,
+        "marginal_spread": 40,
+        "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 24,
+        "no_initialized_tick_in_range": 11,
+        "no_positive_size_after_modeled_costs": 4,
+        "price_impact_limit_exceeded": 3,
+        "snapshot_missing_account": 121,
+        "stale_or_incoherent_state": 8,
+        "unclassified": 26,
+        "unverifiable": 4761
+      },
+      "net_positive_count": 0,
+      "qualified_count": 0,
+      "rejection_counts": {
+        "insufficient_bin_array_coverage": 7,
+        "insufficient_liquidity": 18,
+        "invalid_price": 7,
+        "marginal_spread": 40,
+        "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 24,
+        "no_initialized_tick_in_range": 11,
+        "no_positive_size_after_modeled_costs": 4,
+        "price_impact_limit_exceeded": 3,
+        "snapshot_missing_account": 121,
+        "stale_or_incoherent_state": 8,
+        "unclassified": 26
+      },
+      "stage_latency_max_us": 97219405,
+      "stage_latency_p50_us": 4465650,
+      "stage_latency_p95_us": 52020350,
+      "stage_latency_p99_us": 79516687,
+      "total_events": 5611,
+      "total_opportunities": 5030
+    }
+  }
+}

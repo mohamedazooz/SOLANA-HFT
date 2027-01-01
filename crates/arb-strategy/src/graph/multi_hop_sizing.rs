@@ -255,6 +255,13 @@ pub struct MultiHopSizingReport {
     pub evaluation_budget_exhausted: bool,
     /// True when every hop supported boundary enumeration without truncation.
     pub boundaries_complete: bool,
+    /// Number of exact adapter curve segments composed by the analytical
+    /// solver on the fast path; 0 when the legacy bounded search produced
+    /// the plan (it does not compose analytical curve segments).
+    pub analytical_curve_segments: usize,
+    /// Why the returned plan was selected: `analytical_neighbor`,
+    /// `boundary_min`, `boundary_max`, or `bounded_search`.
+    pub selection_reason: &'static str,
 }
 
 const GOLDEN_LEFT_NUMERATOR: u128 = 381_966_011;
@@ -850,5 +857,7 @@ where
         evaluation_budget: budget_total,
         evaluation_budget_exhausted: state.budget == 0,
         boundaries_complete,
+        analytical_curve_segments: 0,
+        selection_reason: "bounded_search",
     })
 }

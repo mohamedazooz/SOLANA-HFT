@@ -1,0 +1,473 @@
+{
+  "runA-curated": {
+    "accounting_invariant": null,
+    "negative_account_cache": {
+      "by_class": {
+        "missing_unknown_account": 3
+      },
+      "by_reason": {
+        "missing_after_recovery": 3
+      },
+      "hit_rate_bps": 0,
+      "max_entries": 10000,
+      "missing_account_recovery_attempts_saved": 0,
+      "negative_cache_capacity_evictions": 0,
+      "negative_cache_deferred_routes": 0,
+      "negative_cache_expired": 2,
+      "negative_cache_false_invalidation_prevented": 0,
+      "negative_cache_hits": 0,
+      "negative_cache_inserted": 3,
+      "negative_cache_invalidated_by_rpc": 0,
+      "negative_cache_invalidated_by_ws": 0,
+      "negative_cache_misses": 3,
+      "negative_cache_recovery_suppressed": 0,
+      "size": 1,
+      "ttl_ms": 30000
+    },
+    "fee": {
+      "fee_oracle_cache_hits": 8,
+      "fee_oracle_cache_misses": 17,
+      "fee_oracle_cache_expired": 4,
+      "fee_cache_fresh_at_exact_quote": 8,
+      "fee_cache_expired_at_exact_quote": 4,
+      "fee_cache_miss_at_exact_quote": 17,
+      "fee_active_key_registrations": 17,
+      "fee_active_registered_key_sets": 17,
+      "fee_prewarm_completed": 50,
+      "fee_prewarm_failed": 35,
+      "fee_prewarm_cache_updated": 50,
+      "fee_refresh_cooldown_skipped": 33,
+      "fee_refresh_backoff_skipped": 4,
+      "provider_cooldown_skips": 110,
+      "sync_attempts": 5,
+      "sync_live_observed": 5,
+      "probe_complete": null,
+      "probe_total": null
+    },
+    "funnel": {
+      "monitored_pools": 140,
+      "candidates_discovered": 44,
+      "discovered_by_hop": {
+        "2_hop": {
+          "discovered": 42
+        },
+        "3_hop": {
+          "discovered": 2
+        }
+      },
+      "harvested": null,
+      "accepted": null,
+      "stale_discarded": null,
+      "exact_quotes_completed": 7,
+      "guard_captured": null,
+      "guard_certified": null,
+      "guard_eq_started": null,
+      "guard_eq_completed": null,
+      "two_hop_certified": null,
+      "three_hop_certified": null,
+      "scheduler_enqueued_by_hop": {
+        "2_hop": 85,
+        "3_hop": 2
+      },
+      "scheduler_consumed_by_hop": {
+        "2_hop": 30,
+        "3_hop": 2
+      },
+      "scheduler_borrowed_by_hop": {
+        "2_hop": 26,
+        "3_hop": 2
+      },
+      "fee_complete_exact_quotes": 1,
+      "fee_incomplete_exact_quotes": 6,
+      "gross_positive": 0,
+      "net_positive": 0,
+      "qualified": 0
+    },
+    "latency": {
+      "capture_p50_us": null,
+      "capture_p95_us": null,
+      "cert_p50_us": null,
+      "eq_p50_us": null,
+      "eq_p95_us": null,
+      "scheduler_wait_p50_us": 78,
+      "scheduler_wait_p95_us": 15026378,
+      "scheduler_wait_p99_us": 15072117,
+      "scheduler_wait_by_hop_us": {
+        "2_hop": {
+          "p50": 84,
+          "p95": 15026378,
+          "p99": 15072117
+        },
+        "3_hop": {
+          "p50": 9,
+          "p95": 9,
+          "p99": 9
+        }
+      },
+      "scheduler_wait_by_tier_us": {
+        "tier_0_near_profit": {
+          "p50": null,
+          "p95": null,
+          "p99": null
+        },
+        "tier_1_ws_triggered": {
+          "p50": 74,
+          "p95": 15026378,
+          "p99": 15026378
+        },
+        "tier_2_route_refresh": {
+          "p50": null,
+          "p95": null,
+          "p99": null
+        },
+        "tier_3_first_quote": {
+          "p50": 78,
+          "p95": 237,
+          "p99": 237
+        }
+      },
+      "evicted_expired_total": 0,
+      "expired_total": 0,
+      "penalized_routes_count": 2,
+      "execution_p50_us": 6231656,
+      "execution_p95_us": 16074282,
+      "execution_p99_us": 16881498
+    },
+    "quality": {
+      "best_gross_raw": -164,
+      "gross_profit_count": 7,
+      "gross_positive_count": 0,
+      "net_positive_count": 0,
+      "gross_p50_raw": -15718,
+      "gross_p95_raw": -1338,
+      "fee_complete_exact_quotes": 1,
+      "fee_incomplete_exact_quotes": 6,
+      "fee_complete_pct": 14.29,
+      "profitability_verdict": "NO PROFITABLE OPPORTUNITY PROVEN"
+    },
+    "events_written": 654,
+    "events_dropped": 0,
+    "degraded": false,
+    "events_by_kind": {
+      "candidate_dispatched": 32,
+      "candidate_enqueued": 598,
+      "exact_quote_completed": 7,
+      "exact_quote_rejected": 12,
+      "opportunity_expired": 5
+    }
+  },
+  "runB-targeted": {
+    "accounting_invariant": null,
+    "negative_account_cache": {
+      "by_class": {
+        "missing_unknown_account": 19
+      },
+      "by_reason": {
+        "missing_after_recovery": 19
+      },
+      "hit_rate_bps": 3076,
+      "max_entries": 10000,
+      "missing_account_recovery_attempts_saved": 12,
+      "negative_cache_capacity_evictions": 0,
+      "negative_cache_deferred_routes": 12,
+      "negative_cache_expired": 10,
+      "negative_cache_false_invalidation_prevented": 0,
+      "negative_cache_hits": 12,
+      "negative_cache_inserted": 19,
+      "negative_cache_invalidated_by_rpc": 0,
+      "negative_cache_invalidated_by_ws": 0,
+      "negative_cache_misses": 27,
+      "negative_cache_recovery_suppressed": 12,
+      "size": 9,
+      "ttl_ms": 30000
+    },
+    "fee": {
+      "fee_oracle_cache_hits": 18,
+      "fee_oracle_cache_misses": 30,
+      "fee_oracle_cache_expired": 12,
+      "fee_cache_fresh_at_exact_quote": 18,
+      "fee_cache_expired_at_exact_quote": 12,
+      "fee_cache_miss_at_exact_quote": 30,
+      "fee_active_key_registrations": 25,
+      "fee_active_registered_key_sets": 25,
+      "fee_prewarm_completed": 203,
+      "fee_prewarm_failed": 12,
+      "fee_prewarm_cache_updated": 203,
+      "fee_refresh_cooldown_skipped": 12,
+      "fee_refresh_backoff_skipped": 0,
+      "provider_cooldown_skips": 63,
+      "sync_attempts": 5,
+      "sync_live_observed": 0,
+      "probe_complete": null,
+      "probe_total": null
+    },
+    "funnel": {
+      "monitored_pools": 9258,
+      "candidates_discovered": 143,
+      "discovered_by_hop": {
+        "2_hop": {
+          "discovered": 136
+        },
+        "3_hop": {
+          "discovered": 7
+        }
+      },
+      "harvested": null,
+      "accepted": null,
+      "stale_discarded": null,
+      "exact_quotes_completed": 19,
+      "guard_captured": null,
+      "guard_certified": null,
+      "guard_eq_started": null,
+      "guard_eq_completed": null,
+      "two_hop_certified": null,
+      "three_hop_certified": null,
+      "scheduler_enqueued_by_hop": {
+        "2_hop": 624,
+        "3_hop": 16
+      },
+      "scheduler_consumed_by_hop": {
+        "2_hop": 108,
+        "3_hop": 3
+      },
+      "scheduler_borrowed_by_hop": {
+        "2_hop": 108,
+        "3_hop": 0
+      },
+      "fee_complete_exact_quotes": 7,
+      "fee_incomplete_exact_quotes": 12,
+      "gross_positive": 0,
+      "net_positive": 0,
+      "qualified": 0
+    },
+    "latency": {
+      "capture_p50_us": null,
+      "capture_p95_us": null,
+      "cert_p50_us": null,
+      "eq_p50_us": null,
+      "eq_p95_us": null,
+      "scheduler_wait_p50_us": 2270281,
+      "scheduler_wait_p95_us": 17808389,
+      "scheduler_wait_p99_us": 45138323,
+      "scheduler_wait_by_hop_us": {
+        "2_hop": {
+          "p50": 2354258,
+          "p95": 17808389,
+          "p99": 45138323
+        },
+        "3_hop": {
+          "p50": 1982457,
+          "p95": 1982457,
+          "p99": 1982457
+        }
+      },
+      "scheduler_wait_by_tier_us": {
+        "tier_0_near_profit": {
+          "p50": null,
+          "p95": null,
+          "p99": null
+        },
+        "tier_1_ws_triggered": {
+          "p50": null,
+          "p95": null,
+          "p99": null
+        },
+        "tier_2_route_refresh": {
+          "p50": null,
+          "p95": null,
+          "p99": null
+        },
+        "tier_3_first_quote": {
+          "p50": 2270281,
+          "p95": 17808389,
+          "p99": 45138323
+        }
+      },
+      "evicted_expired_total": 0,
+      "expired_total": 0,
+      "penalized_routes_count": 14,
+      "execution_p50_us": 735973,
+      "execution_p95_us": 11826164,
+      "execution_p99_us": 24215850
+    },
+    "quality": {
+      "best_gross_raw": -284,
+      "gross_profit_count": 19,
+      "gross_positive_count": 0,
+      "net_positive_count": 0,
+      "gross_p50_raw": -4531,
+      "gross_p95_raw": -292,
+      "fee_complete_exact_quotes": 7,
+      "fee_incomplete_exact_quotes": 12,
+      "fee_complete_pct": 36.84,
+      "profitability_verdict": "NO PROFITABLE OPPORTUNITY PROVEN"
+    },
+    "events_written": 1406,
+    "events_dropped": 0,
+    "degraded": false,
+    "events_by_kind": {
+      "candidate_dispatched": 111,
+      "candidate_enqueued": 1184,
+      "exact_quote_completed": 19,
+      "exact_quote_rejected": 53,
+      "opportunity_expired": 39
+    }
+  },
+  "runC-targeted": {
+    "accounting_invariant": null,
+    "negative_account_cache": {
+      "by_class": {
+        "missing_unknown_account": 23
+      },
+      "by_reason": {
+        "missing_after_recovery": 23
+      },
+      "hit_rate_bps": 2181,
+      "max_entries": 10000,
+      "missing_account_recovery_attempts_saved": 12,
+      "negative_cache_capacity_evictions": 0,
+      "negative_cache_deferred_routes": 12,
+      "negative_cache_expired": 14,
+      "negative_cache_false_invalidation_prevented": 0,
+      "negative_cache_hits": 12,
+      "negative_cache_inserted": 23,
+      "negative_cache_invalidated_by_rpc": 0,
+      "negative_cache_invalidated_by_ws": 0,
+      "negative_cache_misses": 43,
+      "negative_cache_recovery_suppressed": 12,
+      "size": 9,
+      "ttl_ms": 30000
+    },
+    "fee": {
+      "fee_oracle_cache_hits": 14,
+      "fee_oracle_cache_misses": 29,
+      "fee_oracle_cache_expired": 5,
+      "fee_cache_fresh_at_exact_quote": 14,
+      "fee_cache_expired_at_exact_quote": 5,
+      "fee_cache_miss_at_exact_quote": 29,
+      "fee_active_key_registrations": 25,
+      "fee_active_registered_key_sets": 25,
+      "fee_prewarm_completed": 332,
+      "fee_prewarm_failed": 0,
+      "fee_prewarm_cache_updated": 332,
+      "fee_refresh_cooldown_skipped": 0,
+      "fee_refresh_backoff_skipped": 0,
+      "provider_cooldown_skips": 50,
+      "sync_attempts": 5,
+      "sync_live_observed": 1,
+      "probe_complete": null,
+      "probe_total": null
+    },
+    "funnel": {
+      "monitored_pools": 9258,
+      "candidates_discovered": 134,
+      "discovered_by_hop": {
+        "2_hop": {
+          "discovered": 127
+        },
+        "3_hop": {
+          "discovered": 7
+        }
+      },
+      "harvested": null,
+      "accepted": null,
+      "stale_discarded": null,
+      "exact_quotes_completed": 18,
+      "guard_captured": null,
+      "guard_certified": null,
+      "guard_eq_started": null,
+      "guard_eq_completed": null,
+      "two_hop_certified": null,
+      "three_hop_certified": null,
+      "scheduler_enqueued_by_hop": {
+        "2_hop": 534,
+        "3_hop": 8
+      },
+      "scheduler_consumed_by_hop": {
+        "2_hop": 98,
+        "3_hop": 2
+      },
+      "scheduler_borrowed_by_hop": {
+        "2_hop": 98,
+        "3_hop": 0
+      },
+      "fee_complete_exact_quotes": 7,
+      "fee_incomplete_exact_quotes": 11,
+      "gross_positive": 0,
+      "net_positive": 0,
+      "qualified": 0
+    },
+    "latency": {
+      "capture_p50_us": null,
+      "capture_p95_us": null,
+      "cert_p50_us": null,
+      "eq_p50_us": null,
+      "eq_p95_us": null,
+      "scheduler_wait_p50_us": 1510,
+      "scheduler_wait_p95_us": 3036785,
+      "scheduler_wait_p99_us": 9877556,
+      "scheduler_wait_by_hop_us": {
+        "2_hop": {
+          "p50": 1304,
+          "p95": 3036785,
+          "p99": 9877556
+        },
+        "3_hop": {
+          "p50": 340076,
+          "p95": 340076,
+          "p99": 340076
+        }
+      },
+      "scheduler_wait_by_tier_us": {
+        "tier_0_near_profit": {
+          "p50": null,
+          "p95": null,
+          "p99": null
+        },
+        "tier_1_ws_triggered": {
+          "p50": null,
+          "p95": null,
+          "p99": null
+        },
+        "tier_2_route_refresh": {
+          "p50": null,
+          "p95": null,
+          "p99": null
+        },
+        "tier_3_first_quote": {
+          "p50": 1510,
+          "p95": 3036785,
+          "p99": 9877556
+        }
+      },
+      "evicted_expired_total": 0,
+      "expired_total": 0,
+      "penalized_routes_count": 13,
+      "execution_p50_us": 669520,
+      "execution_p95_us": 1879525,
+      "execution_p99_us": 3223228
+    },
+    "quality": {
+      "best_gross_raw": -287,
+      "gross_profit_count": 18,
+      "gross_positive_count": 0,
+      "net_positive_count": 0,
+      "gross_p50_raw": -21053,
+      "gross_p95_raw": -292,
+      "fee_complete_exact_quotes": 7,
+      "fee_incomplete_exact_quotes": 11,
+      "fee_complete_pct": 38.89,
+      "profitability_verdict": "NO PROFITABLE OPPORTUNITY PROVEN"
+    },
+    "events_written": 905,
+    "events_dropped": 0,
+    "degraded": false,
+    "events_by_kind": {
+      "candidate_dispatched": 100,
+      "candidate_enqueued": 705,
+      "exact_quote_completed": 18,
+      "exact_quote_rejected": 38,
+      "opportunity_expired": 44
+    }
+  }
+}

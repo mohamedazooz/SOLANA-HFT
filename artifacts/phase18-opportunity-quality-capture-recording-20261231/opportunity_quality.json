@@ -1,0 +1,47 @@
+{
+  "runA-curated": {
+    "best_gross_raw": -436,
+    "gross_profit_count": 19,
+    "gross_positive_count": 0,
+    "net_positive_count": 0,
+    "gross_p50_raw": -3853,
+    "gross_p95_raw": -622,
+    "fee_complete_events": 0,
+    "fee_incomplete_events": 46,
+    "events_by_hop": {
+      "2": 51,
+      "3": 3
+    },
+    "profitability_verdict": "NO PROFITABLE OPPORTUNITY PROVEN"
+  },
+  "runB-targeted": {
+    "best_gross_raw": -145,
+    "gross_profit_count": 51,
+    "gross_positive_count": 0,
+    "net_positive_count": 0,
+    "gross_p50_raw": -9307,
+    "gross_p95_raw": -192,
+    "fee_complete_events": 0,
+    "fee_incomplete_events": 184,
+    "events_by_hop": {
+      "2": 245,
+      "3": 4
+    },
+    "profitability_verdict": "NO PROFITABLE OPPORTUNITY PROVEN"
+  },
+  "runC-targeted": {
+    "best_gross_raw": -264,
+    "gross_profit_count": 35,
+    "gross_positive_count": 0,
+    "net_positive_count": 0,
+    "gross_p50_raw": -9636,
+    "gross_p95_raw": -935,
+    "fee_complete_events": 0,
+    "fee_incomplete_events": 139,
+    "events_by_hop": {
+      "2": 179,
+      "3": 1
+    },
+    "profitability_verdict": "NO PROFITABLE OPPORTUNITY PROVEN"
+  }
+}

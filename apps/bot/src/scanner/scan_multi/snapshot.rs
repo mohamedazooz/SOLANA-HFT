@@ -295,6 +295,13 @@ struct AccountKeyCoalescerMetrics {
     cancelled_upstream_requests: u64,
     coalescer_queue_wait_us_total: u64,
     coalescer_execution_us_total: u64,
+    // Phase 6 slot-coherence telemetry: observed context-slot skew across the
+    // keys of one assembled batch, and coherent refetches triggered by it.
+    slot_skew_max: u64,
+    slot_skew_sum: u64,
+    slot_skew_samples: u64,
+    coherent_refetch_count: u64,
+    coherent_refetch_keys: u64,
 }
 
 struct AccountKeyCoalescer {
@@ -477,8 +484,13 @@ impl AccountKeyCoalescer {
                     m.batch_key_sum = m.batch_key_sum.saturating_add(chunk.len() as u64);
                     m.max_batch_size = m.max_batch_size.max(chunk.len());
                 }
+                let batch_start_ns = now_unix_ns().0;
+                let batch_timer = Instant::now();
+                let req_id = super::integrity::global_auditor().next_http_request_id();
                 let rpc_res = transport(chunk, min_context_slot);
                 let fetch_ts_ns = now_unix_ns().0;
+                let batch_latency_ms =
+                    u64::try_from(batch_timer.elapsed().as_millis()).unwrap_or(u64::MAX);
                 let provider_label = arb_provider::probe::redact_url(url);
                 match rpc_res {
                     Ok(resp) => {
@@ -488,10 +500,43 @@ impl AccountKeyCoalescer {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let mut missing_in_resp = 0u64;
+                        let mut missing_keys_vec = Vec::new();
+                        let mut returned_count = 0usize;
+                        let mut seen_chunk = HashSet::with_capacity(chunk.len());
+                        let mut duplicate_count = 0usize;
                         for (idx, &pk) in chunk.iter().enumerate() {
+                            if !seen_chunk.insert(pk) {
+                                duplicate_count += 1;
+                            }
                             let acc = resp.value.get(idx).cloned().flatten();
-                            if acc.is_none() {
+                            if let Some(ref account) = acc {
+                                returned_count += 1;
+                                let hash = super::evaluation::raw_account_digest(
+                                    &account.owner,
+                                    &account.data,
+                                );
+                                super::integrity::global_auditor().record_http_observation(
+                                    pk,
+                                    slot_val,
+                                    account.owner,
+                                    account.data.len(),
+                                    hash,
+                                    &provider_label,
+                                    None,
+                                    None,
+                                    None,
+                                );
+                            } else {
                                 missing_in_resp = missing_in_resp.saturating_add(1);
+                                if missing_keys_vec.len() < 16 {
+                                    missing_keys_vec.push(pk.to_string());
+                                }
+                                super::integrity::global_auditor().record_missing_account(
+                                    pk,
+                                    format!(
+                                        "missing from getMultipleAccounts at slot {slot_val} provider={provider_label}"
+                                    ),
+                                );
                             }
                             let digest = acc
                                 .as_ref()
@@ -521,6 +566,29 @@ impl AccountKeyCoalescer {
                             }
                         }
                         drop(inflight);
+                        super::integrity::global_auditor().record_http_batch(
+                            super::integrity::HttpBatchAuditRecord {
+                                request_id: req_id,
+                                provider: provider_label.clone(),
+                                start_time_ns: batch_start_ns,
+                                completion_time_ns: fetch_ts_ns,
+                                requested_keys_count: chunk.len(),
+                                returned_keys_count: returned_count,
+                                context_slot: slot_val,
+                                missing_keys: missing_keys_vec,
+                                missing_keys_count: usize::try_from(missing_in_resp)
+                                    .unwrap_or(usize::MAX),
+                                duplicate_keys: duplicate_count,
+                                failed_keys: 0,
+                                latency_ms: batch_latency_ms,
+                                validation_result: if missing_in_resp == 0 {
+                                    "ok"
+                                } else {
+                                    "partial_missing"
+                                },
+                                error_class: None,
+                            },
+                        );
                         if missing_in_resp > 0 {
                             let mut m = self
                                 .metrics
@@ -531,6 +599,25 @@ impl AccountKeyCoalescer {
                         }
                     }
                     Err(err) => {
+                        let err_class = super::integrity::classify_http_audit_error(&err);
+                        super::integrity::global_auditor().record_http_batch(
+                            super::integrity::HttpBatchAuditRecord {
+                                request_id: req_id,
+                                provider: provider_label.clone(),
+                                start_time_ns: batch_start_ns,
+                                completion_time_ns: fetch_ts_ns,
+                                requested_keys_count: chunk.len(),
+                                returned_keys_count: 0,
+                                context_slot: 0,
+                                missing_keys: Vec::new(),
+                                missing_keys_count: 0,
+                                duplicate_keys: 0,
+                                failed_keys: chunk.len(),
+                                latency_ms: batch_latency_ms,
+                                validation_result: err_class,
+                                error_class: Some(err_class),
+                            },
+                        );
                         leader_error = Some(err.clone());
                         let mut inflight = self
                             .inflight
@@ -593,6 +680,21 @@ impl AccountKeyCoalescer {
             .map(|r| r.context_slot)
             .max()
             .unwrap_or(0);
+        let min_slot = by_pubkey
+            .values()
+            .map(|r| r.context_slot)
+            .min()
+            .unwrap_or(max_slot);
+        let slot_skew = max_slot.saturating_sub(min_slot);
+        {
+            let mut m = self
+                .metrics
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            m.slot_skew_max = m.slot_skew_max.max(slot_skew);
+            m.slot_skew_sum = m.slot_skew_sum.saturating_add(slot_skew);
+            m.slot_skew_samples = m.slot_skew_samples.saturating_add(1);
+        }
         let mismatched_keys: Vec<Pubkey> = dedup_unique
             .iter()
             .copied()
@@ -613,6 +715,10 @@ impl AccountKeyCoalescer {
                     .saturating_add(mismatched_keys.len() as u64);
                 m.batch_requests = m.batch_requests.saturating_add(1);
                 m.batch_key_sum = m.batch_key_sum.saturating_add(dedup_unique.len() as u64);
+                m.coherent_refetch_count = m.coherent_refetch_count.saturating_add(1);
+                m.coherent_refetch_keys = m
+                    .coherent_refetch_keys
+                    .saturating_add(dedup_unique.len() as u64);
             }
             // Fetch the whole batch pinned to min_context_slot=Some(max_slot) so
             // Clock + pools + vaults come from one verified coherent RPC context.
@@ -620,12 +726,18 @@ impl AccountKeyCoalescer {
             let c_slot = coherent.context.slot;
             for (idx, &pk) in dedup_unique.iter().enumerate() {
                 let acc = coherent.value.get(idx).cloned().flatten();
+                // Phase 6: compute the revision digest on the coherent refetch
+                // exactly like the primary path (was None, silently dropping
+                // revision evidence for refetched batches).
+                let digest = acc
+                    .as_ref()
+                    .map(|a| super::evaluation::raw_account_digest(&a.owner, &a.data));
                 by_pubkey.insert(
                     pk,
                     CoalescedAccountResult {
                         context_slot: c_slot,
                         account: acc,
-                        revision_digest: None,
+                        revision_digest: digest,
                         fetch_timestamp_ns: now_unix_ns().0,
                         provider: arb_provider::probe::redact_url(url),
                     },
@@ -686,6 +798,16 @@ impl AccountKeyCoalescer {
             "cancelled_upstream_requests": m.cancelled_upstream_requests,
             "coalescer_queue_wait_us": m.coalescer_queue_wait_us_total,
             "coalescer_execution_us": m.coalescer_execution_us_total,
+            "slot_skew_max": m.slot_skew_max,
+            "slot_skew_sum": m.slot_skew_sum,
+            "slot_skew_samples": m.slot_skew_samples,
+            "slot_skew_avg_x100": m
+                .slot_skew_sum
+                .saturating_mul(100)
+                .checked_div(m.slot_skew_samples)
+                .unwrap_or(0),
+            "coherent_refetch_count": m.coherent_refetch_count,
+            "coherent_refetch_keys": m.coherent_refetch_keys,
         })
     }
 }
@@ -823,16 +945,34 @@ pub(super) fn rpc_concurrency_and_dedup_summary() -> serde_json::Value {
         .collect();
     labels.sort();
     labels.dedup();
+    let health_summary = snapshot_provider_health_summary();
     for label in labels {
-        providers.insert(
-            label.clone(),
-            serde_json::json!({
-                "requests_issued": guard.per_provider_requests.get(&label).copied().unwrap_or(0),
-                "singleflight_dedup_hits": guard.per_provider_dedup_hits.get(&label).copied().unwrap_or(0),
-                "active_concurrency": guard.per_provider_active.get(&label).copied().unwrap_or(0),
-                "peak_concurrency": guard.per_provider_peak.get(&label).copied().unwrap_or(0),
-            }),
-        );
+        let mut entry = serde_json::json!({
+            "requests_issued": guard.per_provider_requests.get(&label).copied().unwrap_or(0),
+            "singleflight_dedup_hits": guard.per_provider_dedup_hits.get(&label).copied().unwrap_or(0),
+            "active_concurrency": guard.per_provider_active.get(&label).copied().unwrap_or(0),
+            "peak_concurrency": guard.per_provider_peak.get(&label).copied().unwrap_or(0),
+        });
+        // Phase 6: deterministic health observability (no selection change).
+        // A provider with RPC traffic but no latency evidence is reported
+        // honestly as unavailable rather than healthy.
+        let health = health_summary
+            .get(&label)
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({"health": "unavailable"}));
+        if let (Some(entry_obj), serde_json::Value::Object(health_obj)) =
+            (entry.as_object_mut(), health)
+        {
+            for (key, value) in health_obj {
+                entry_obj.insert(key, value);
+            }
+        }
+        providers.insert(label.clone(), entry);
+    }
+    // Include health-only providers (cooldown/failure evidence, no counted
+    // RPC traffic in this window) so a fully-cooled provider is observable.
+    for (label, health) in health_summary {
+        providers.entry(label).or_insert(health);
     }
     serde_json::json!({
         "singleflight_dedup_hits": dedup_hits,
@@ -1012,6 +1152,120 @@ enum SnapshotRpcFailureClass {
     Forbidden,
     UnsupportedRequest,
     Transient,
+}
+
+/// Phase 6 deterministic provider health derivation. Observability only:
+/// selection order is unchanged (configured primary pinned, fallbacks by
+/// EWMA latency, cooled providers filtered), so health reporting can never
+/// cause uncontrolled provider switching or incoherent snapshot mixing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RpcProviderHealth {
+    Healthy,
+    Degraded,
+    Cooldown,
+    Unavailable,
+}
+
+impl RpcProviderHealth {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            RpcProviderHealth::Healthy => "healthy",
+            RpcProviderHealth::Degraded => "degraded",
+            RpcProviderHealth::Cooldown => "cooldown",
+            RpcProviderHealth::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// Pure health transition rules (unit-tested):
+/// - no latency evidence at all -> `Unavailable` (never succeeded; do not
+///   present an unproven endpoint as healthy);
+/// - active cooldown longer than 120s (the 403-class 300s cooldown) ->
+///   `Unavailable`, shorter cooldown -> `Cooldown`;
+/// - consecutive transient failures >= 3 (the default
+///   `RPC_MAX_FAILURES_BEFORE_COOLDOWN` threshold) or EWMA latency above
+///   4s -> `Degraded`;
+/// - otherwise `Healthy`.
+fn rpc_provider_health(
+    cooldown_remaining: Option<Duration>,
+    consecutive_transient_failures: u32,
+    ewma_latency: Option<Duration>,
+    latency_samples: u64,
+) -> RpcProviderHealth {
+    if let Some(remaining) = cooldown_remaining {
+        if remaining > Duration::from_secs(120) {
+            return RpcProviderHealth::Unavailable;
+        }
+        return RpcProviderHealth::Cooldown;
+    }
+    if latency_samples == 0 && ewma_latency.is_none() {
+        return RpcProviderHealth::Unavailable;
+    }
+    if consecutive_transient_failures >= 3
+        || ewma_latency.is_some_and(|latency| latency > Duration::from_secs(4))
+    {
+        return RpcProviderHealth::Degraded;
+    }
+    RpcProviderHealth::Healthy
+}
+
+/// Per-provider Phase 6 health snapshot keyed by redacted provider label.
+/// Sources are the existing latency EWMA cache, cooldown cache, and
+/// consecutive-transient-failure counts; no new probe traffic is generated.
+fn snapshot_provider_health_summary() -> serde_json::Map<String, serde_json::Value> {
+    let mut by_label: std::collections::BTreeMap<
+        String,
+        (Option<Duration>, u32, Option<Duration>, u64),
+    > = std::collections::BTreeMap::new();
+    {
+        let cache = SNAPSHOT_PROVIDER_LATENCY.get_or_init(Default::default);
+        if let Ok(entries) = cache.lock() {
+            for (url, (ewma_ns, samples)) in entries.iter() {
+                let label = arb_provider::probe::redact_url(url);
+                let ewma = Duration::from_nanos(u64::try_from(*ewma_ns).unwrap_or(u64::MAX));
+                let slot = by_label.entry(label).or_default();
+                slot.2 = Some(ewma);
+                slot.3 = *samples;
+            }
+        }
+    }
+    {
+        let cache = SNAPSHOT_PROVIDER_COOLDOWNS.get_or_init(Default::default);
+        if let Ok(entries) = cache.lock() {
+            let now = Instant::now();
+            for (url, until) in entries.iter() {
+                if *until <= now {
+                    continue;
+                }
+                let label = arb_provider::probe::redact_url(url);
+                by_label.entry(label).or_default().0 = Some(until.saturating_duration_since(now));
+            }
+        }
+    }
+    {
+        let cache = SNAPSHOT_PROVIDER_FAILURES.get_or_init(Default::default);
+        if let Ok(guard) = cache.lock() {
+            for (url, count) in guard.counts.iter() {
+                let label = arb_provider::probe::redact_url(url);
+                by_label.entry(label).or_default().1 = *count;
+            }
+        }
+    }
+    let mut out = serde_json::Map::new();
+    for (label, (cooldown, failures, ewma, samples)) in by_label {
+        let health = rpc_provider_health(cooldown, failures, ewma, samples);
+        out.insert(
+            label,
+            serde_json::json!({
+                "health": health.as_str(),
+                "cooldown_remaining_ms": cooldown.map(|d| d.as_millis()),
+                "consecutive_transient_failures": failures,
+                "ewma_latency_ms": ewma.map(|d| d.as_millis()),
+                "latency_samples": samples,
+            }),
+        );
+    }
+    out
 }
 
 fn classify_snapshot_rpc_failure(error: &str) -> SnapshotRpcFailureClass {
@@ -2865,6 +3119,12 @@ mod drift_and_quota_cap_tests {
                 .unwrap()
                 >= 1
         );
+        // Phase 6: slot skew (801-800) and the coherent refetch are counted.
+        let metrics = coalescer.metrics_snapshot();
+        assert_eq!(metrics["slot_skew_max"].as_u64().unwrap(), 1);
+        assert!(metrics["slot_skew_samples"].as_u64().unwrap() >= 1);
+        assert_eq!(metrics["coherent_refetch_count"].as_u64().unwrap(), 1);
+        assert_eq!(metrics["coherent_refetch_keys"].as_u64().unwrap(), 2);
     }
 
     #[test]
@@ -2906,5 +3166,51 @@ mod drift_and_quota_cap_tests {
         // Clean up leader slot.
         let mut inf = coalescer.inflight.lock().unwrap();
         inf.remove(&k);
+    }
+
+    #[test]
+    fn phase6_rpc_provider_health_transitions_are_deterministic() {
+        use super::RpcProviderHealth;
+        // No evidence -> unavailable (never claim an unproven provider healthy).
+        assert_eq!(
+            super::rpc_provider_health(None, 0, None, 0),
+            RpcProviderHealth::Unavailable
+        );
+        // Proven low-latency provider -> healthy.
+        assert_eq!(
+            super::rpc_provider_health(None, 0, Some(Duration::from_millis(200)), 12,),
+            RpcProviderHealth::Healthy
+        );
+        // Failure streak at the cooldown threshold -> degraded.
+        assert_eq!(
+            super::rpc_provider_health(None, 3, Some(Duration::from_millis(200)), 12,),
+            RpcProviderHealth::Degraded
+        );
+        // EWMA tail above 4s -> degraded even with no failure streak.
+        assert_eq!(
+            super::rpc_provider_health(None, 0, Some(Duration::from_secs(5)), 12,),
+            RpcProviderHealth::Degraded
+        );
+        // Short cooldown overrides otherwise-healthy evidence.
+        assert_eq!(
+            super::rpc_provider_health(
+                Some(Duration::from_secs(30)),
+                0,
+                Some(Duration::from_millis(200)),
+                12,
+            ),
+            RpcProviderHealth::Cooldown
+        );
+        // Long (403-class) cooldown -> unavailable until it lapses.
+        assert_eq!(
+            super::rpc_provider_health(
+                Some(Duration::from_secs(300)),
+                0,
+                Some(Duration::from_millis(200)),
+                12,
+            ),
+            RpcProviderHealth::Unavailable
+        );
+        assert_eq!(RpcProviderHealth::Degraded.as_str(), "degraded");
     }
 }

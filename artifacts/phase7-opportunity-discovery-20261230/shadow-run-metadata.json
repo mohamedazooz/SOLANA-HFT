@@ -1,0 +1,2186 @@
+[
+  {
+    "run": "runA-curated",
+    "start_utc": "2026-12-30T22:29:59.730529+00:00",
+    "end_utc": "2026-12-30T22:34:07.676379+00:00",
+    "elapsed_s": 247.95,
+    "exit_code": 0,
+    "process_config": {
+      "APP_MODE": "shadow",
+      "CONFIG_PROFILE": "shadow",
+      "ENABLE_LIVE_SUBMIT": "false",
+      "SCAN_CURATED_MARKETS": "1",
+      "SCAN_FEE_DIAGNOSTIC_PROBE": "1",
+      "SCAN_FINAL_DRAIN_TIMEOUT_SECONDS": "45",
+      "SCAN_INVENTORY_MODE": "targeted",
+      "SCAN_REPORT_FILE": "artifacts\\phase7-opportunity-discovery-20261230\\runA-curated-report.json",
+      "SCAN_SIMULATE": "0",
+      "SCAN_WATCH_SECONDS": "120",
+      "SIGNER_BACKEND": "disabled",
+      "SOLANA_CLUSTER": "mainnet-beta"
+    },
+    "headline": {
+      "simulation_enabled": false,
+      "service_mode": false,
+      "cluster": "mainnet-beta",
+      "monitored_pool_count": 140,
+      "candidate_route_count": 49,
+      "harvest_accounting": {
+        "accepted": 3,
+        "accounting_invariant_holds": true,
+        "cancelled": 35,
+        "duplicate_completion_detected": 0,
+        "exact_quote_completed": 3,
+        "fee_incomplete": 3,
+        "gross_positive": 0,
+        "gross_unprofitable": 3,
+        "harvested": 55,
+        "invalid_transition_detected": 0,
+        "net_positive": 0,
+        "net_unprofitable": 0,
+        "queue_expired": 0,
+        "snapshot_rejected": 0,
+        "stale_discarded": 52,
+        "terminal_reasons": {
+          "fee_incomplete": 3,
+          "stale_discarded": 52
+        },
+        "worker_completed": 59,
+        "worker_started": 63
+      },
+      "rpc_efficiency": {
+        "accepted_evaluations": 3,
+        "account_level_requests": 16371,
+        "coalescer_batch_requests": 289,
+        "exact_quote_completed": 3,
+        "rpc_requests_per_accepted_eval_x100": 9733,
+        "rpc_requests_per_exact_quote_x100": 9733,
+        "total_provider_requests": 292,
+        "unique_account_fetches_per_accepted_eval_x100": 287433,
+        "unique_account_fetches_per_exact_quote_x100": 287433,
+        "unique_account_keys_requested": 8623
+      },
+      "stage0_mint_hygiene": {
+        "admitted_to_scheduler": 49,
+        "discovered": 10664,
+        "eligible_for_route_construction": 9258,
+        "extension_classified": 3210,
+        "mint_parsed": 7899,
+        "rejected_by_adapter": 0,
+        "rejected_by_allowlist_denylist": 0,
+        "rejected_by_extension": 1406,
+        "rejected_by_missing_accounts": 0,
+        "reserves_dropped_transfer_fee": 0,
+        "unique_mints_checked": 7899
+      },
+      "worker_utilization": {
+        "busy_ms": 458790,
+        "utilization_permille": 657,
+        "workers": 4
+      },
+      "fee_diagnostic_probe": {
+        "elapsed_ms": 1229,
+        "fee_telemetry": {
+          "background_not_started": 3,
+          "background_pool_max_concurrent": 2,
+          "background_spawned": 16,
+          "helius_bounded_retries": 0,
+          "provider_cooldown_skips": 25,
+          "provider_forbidden_failures": 0,
+          "provider_rate_limited_failures": 0,
+          "provider_transient_failures": 14,
+          "sync_attempts": 5,
+          "sync_concurrency_saturated": 0,
+          "sync_live_observed": 0,
+          "sync_pool_max_concurrent": 2,
+          "sync_timeout_ms_configured": 400,
+          "sync_timeout_ms_default": 400
+        },
+        "freshness_threshold_ms": 10000,
+        "probe_enabled": true,
+        "probed_routes": 5,
+        "results": [
+          {
+            "base_fee_configured": true,
+            "base_fee_lamports": 5000,
+            "budget_capped": false,
+            "costs_complete": false,
+            "cu_limit": 1400000,
+            "followup_cached_age_ms": null,
+            "followup_cached_status": "fallback_estimate",
+            "jito_tip_applicable": false,
+            "jito_tip_status": "not_applicable",
+            "observation_slot": null,
+            "observation_timestamp_ms": null,
+            "percentile_bps": 9000,
+            "priority_fee_basis": "flat_fallback",
+            "priority_fee_lamports": 25000,
+            "priority_fee_provider": null,
+            "priority_fee_source": "configured-cap-rpc-unavailable-cooldown",
+            "priority_fee_status": "provider_unavailable",
+            "raw_cu_price_micro_lamports": null,
+            "sample_age_ms": null,
+            "sample_count": 0,
+            "writable_account_count": 4
+          },
+          {
+            "base_fee_configured": true,
+            "base_fee_lamports": 5000,
+            "budget_capped": false,
+            "costs_complete": false,
+            "cu_limit": 1400000,
+            "followup_cached_age_ms": null,
+            "followup_cached_status": "fallback_estimate",
+            "jito_tip_applicable": false,
+            "jito_tip_status": "not_applicable",
+            "observation_slot": null,
+            "observation_timestamp_ms": null,
+            "percentile_bps": 9000,
+            "priority_fee_basis": "flat_fallback",
+            "priority_fee_lamports": 25000,
+            "priority_fee_provider": null,
+            "priority_fee_source": "configured-cap-rpc-unavailable",
+            "priority_fee_status": "provider_unavailable",
+            "raw_cu_price_micro_lamports": null,
+            "sample_age_ms": null,
+            "sample_count": 0,
+            "writable_account_count": 4
+          },
+          {
+            "base_fee_configured": true,
+            "base_fee_lamports": 5000,
+            "budget_capped": false,
+            "costs_complete": false,
+            "cu_limit": 1400000,
+            "followup_cached_age_ms": null,
+            "followup_cached_status": "fallback_estimate",
+            "jito_tip_applicable": false,
+            "jito_tip_status": "not_applicable",
+            "observation_slot": null,
+            "observation_timestamp_ms": null,
+            "percentile_bps": 9000,
+            "priority_fee_basis": "flat_fallback",
+            "priority_fee_lamports": 25000,
+            "priority_fee_provider": null,
+            "priority_fee_source": "configured-cap-rpc-unavailable",
+            "priority_fee_status": "provider_unavailable",
+            "raw_cu_price_micro_lamports": null,
+            "sample_age_ms": null,
+            "sample_count": 0,
+            "writable_account_count": 4
+          },
+          {
+            "base_fee_configured": true,
+            "base_fee_lamports": 5000,
+            "budget_capped": false,
+            "costs_complete": false,
+            "cu_limit": 1400000,
+            "followup_cached_age_ms": null,
+            "followup_cached_status": "fallback_estimate",
+            "jito_tip_applicable": false,
+            "jito_tip_status": "not_applicable",
+            "observation_slot": null,
+            "observation_timestamp_ms": null,
+            "percentile_bps": 9000,
+            "priority_fee_basis": "flat_fallback",
+            "priority_fee_lamports": 25000,
+            "priority_fee_provider": null,
+            "priority_fee_source": "configured-cap-rpc-unavailable-cooldown",
+            "priority_fee_status": "provider_unavailable",
+            "raw_cu_price_micro_lamports": null,
+            "sample_age_ms": null,
+            "sample_count": 0,
+            "writable_account_count": 4
+          },
+          {
+            "base_fee_configured": true,
+            "base_fee_lamports": 5000,
+            "budget_capped": false,
+            "costs_complete": false,
+            "cu_limit": 1400000,
+            "followup_cached_age_ms": null,
+            "followup_cached_status": "fallback_estimate",
+            "jito_tip_applicable": false,
+            "jito_tip_status": "not_applicable",
+            "observation_slot": null,
+            "observation_timestamp_ms": null,
+            "percentile_bps": 9000,
+            "priority_fee_basis": "flat_fallback",
+            "priority_fee_lamports": 25000,
+            "priority_fee_provider": null,
+            "priority_fee_source": "configured-cap-rpc-unavailable-cooldown",
+            "priority_fee_status": "provider_unavailable",
+            "raw_cu_price_micro_lamports": null,
+            "sample_age_ms": null,
+            "sample_count": 0,
+            "writable_account_count": 4
+          }
+        ],
+        "sync_timeout_ms": 400,
+        "sync_timeout_ms_default": 400
+      },
+      "priority_fee_telemetry": {
+        "background_not_started": 3,
+        "background_pool_max_concurrent": 2,
+        "background_spawned": 16,
+        "helius_bounded_retries": 0,
+        "provider_cooldown_skips": 25,
+        "provider_forbidden_failures": 0,
+        "provider_rate_limited_failures": 0,
+        "provider_transient_failures": 14,
+        "sync_attempts": 5,
+        "sync_concurrency_saturated": 0,
+        "sync_live_observed": 0,
+        "sync_pool_max_concurrent": 2,
+        "sync_timeout_ms_configured": 400,
+        "sync_timeout_ms_default": 400
+      },
+      "rpc_singleflight_and_concurrency": {
+        "active_rpc_requests": 4,
+        "active_rpc_requests_peak": 6,
+        "clock_temporal_cache_enabled": false,
+        "key_coalescing": {
+          "account_level_requests": 16371,
+          "avg_batch_size_x100": 5889,
+          "batch_requests": 289,
+          "cancelled_consumers": 4,
+          "cancelled_upstream_requests": 0,
+          "coalesced_waiters": 52,
+          "coalescer_execution_us": 421474648,
+          "coalescer_queue_wait_us": 12936052,
+          "coalescing_hit_count": 256,
+          "coherent_refetch_count": 19,
+          "coherent_refetch_keys": 907,
+          "context_slot_mismatch_count": 258,
+          "max_batch_size": 100,
+          "missing_account_count": 117,
+          "partial_overlap_count": 51,
+          "revision_mismatch_count": 11,
+          "slot_skew_avg_x100": 65,
+          "slot_skew_max": 26,
+          "slot_skew_samples": 227,
+          "slot_skew_sum": 148,
+          "unique_account_keys_requested": 8623
+        },
+        "per_provider": {
+          "https://mainnet.helius-rpc.com": {
+            "active_concurrency": 2,
+            "consecutive_transient_failures": 0,
+            "cooldown_remaining_ms": null,
+            "ewma_latency_ms": 11268,
+            "health": "degraded",
+            "latency_samples": 171,
+            "peak_concurrency": 6,
+            "requests_issued": 184,
+            "singleflight_dedup_hits": 0
+          },
+          "https://rpc.solami.dev": {
+            "active_concurrency": 2,
+            "consecutive_transient_failures": 0,
+            "cooldown_remaining_ms": null,
+            "ewma_latency_ms": 5744,
+            "health": "degraded",
+            "latency_samples": 30,
+            "peak_concurrency": 5,
+            "requests_issued": 56,
+            "singleflight_dedup_hits": 0
+          },
+          "https://solana-mainnet.g.alchemy.com": {
+            "active_concurrency": 0,
+            "consecutive_transient_failures": 4,
+            "cooldown_remaining_ms": null,
+            "ewma_latency_ms": 12000,
+            "health": "degraded",
+            "latency_samples": 32,
+            "peak_concurrency": 5,
+            "requests_issued": 52,
+            "singleflight_dedup_hits": 0
+          }
+        },
+        "singleflight_dedup_hits": 0,
+        "singleflight_dedup_misses": 3
+      },
+      "stage_latency": {
+        "account_batch_fetch_rpc": {
+          "count": 195,
+          "p50_us": 935835,
+          "p95_us": 6705224,
+          "p99_us": 7859387
+        },
+        "clock_fetch_rpc": {
+          "count": 3,
+          "p50_us": 826494,
+          "p95_us": 826494,
+          "p99_us": 826494
+        },
+        "harvest_cpu": {
+          "count": 15,
+          "p50_us": 53,
+          "p95_us": 16468664,
+          "p99_us": 16468664
+        },
+        "multi_hop_route_eval_cpu": {
+          "count": 7,
+          "p50_us": 200796,
+          "p95_us": 225704,
+          "p99_us": 225704
+        },
+        "provider_attempt_total_rpc": {
+          "count": 188,
+          "p50_us": 914724,
+          "p95_us": 5961085,
+          "p99_us": 7564205
+        },
+        "provider_selection_cpu": {
+          "count": 73,
+          "p50_us": 2,
+          "p95_us": 4,
+          "p99_us": 4
+        },
+        "quote_execution_cpu": {
+          "count": 7,
+          "p50_us": 188618,
+          "p95_us": 219951,
+          "p99_us": 219951
+        },
+        "snapshot_assembly_cpu": {
+          "count": 188,
+          "p50_us": 26,
+          "p95_us": 137,
+          "p99_us": 584
+        },
+        "snapshot_validation_cpu": {
+          "count": 146,
+          "p50_us": 10,
+          "p95_us": 1218,
+          "p99_us": 2292
+        }
+      },
+      "quote_scheduler": {
+        "capacity": 256,
+        "coalesced_total": 857,
+        "dispatched_total": 63,
+        "execution_p50_us": 18057862,
+        "execution_p95_us": 39053877,
+        "execution_p99_us": 39053877,
+        "expired_total": 0,
+        "fast_reject_p50_us": 2,
+        "fast_reject_p95_us": 3,
+        "fast_reject_p99_us": 3,
+        "fast_reject_total": 35,
+        "full_total": 0,
+        "in_flight": 8,
+        "max_window": 256,
+        "min_window": 4,
+        "obsolete_total": 95,
+        "pending": 6,
+        "per_family": {
+          "DAMM-V2->Meteora-DLMM": {
+            "execution_p50_us": null,
+            "execution_p95_us": null,
+            "execution_p99_us": null,
+            "fast_reject_p50_us": 1,
+            "fast_reject_p95_us": 1,
+            "fast_reject_total": 3,
+            "in_flight": 0,
+            "served": 3
+          },
+          "DAMM-V2->Raydium-CLMM": {
+            "execution_p50_us": 11672052,
+            "execution_p95_us": 11672052,
+            "execution_p99_us": 11672052,
+            "fast_reject_p50_us": null,
+            "fast_reject_p95_us": null,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "served": 1
+          },
+          "Meteora-DLMM->DAMM-V2": {
+            "execution_p50_us": null,
+            "execution_p95_us": null,
+            "execution_p99_us": null,
+            "fast_reject_p50_us": null,
+            "fast_reject_p95_us": null,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "served": 0
+          },
+          "Meteora-DLMM->Meteora-DLMM": {
+            "execution_p50_us": 11313858,
+            "execution_p95_us": 20483134,
+            "execution_p99_us": 20483134,
+            "fast_reject_p50_us": 2,
+            "fast_reject_p95_us": 2,
+            "fast_reject_total": 13,
+            "in_flight": 3,
+            "served": 23
+          },
+          "Meteora-DLMM->Raydium-CLMM": {
+            "execution_p50_us": 14556442,
+            "execution_p95_us": 22154483,
+            "execution_p99_us": 22154483,
+            "fast_reject_p50_us": 2,
+            "fast_reject_p95_us": 3,
+            "fast_reject_total": 9,
+            "in_flight": 2,
+            "served": 17
+          },
+          "Raydium-CLMM->Meteora-DLMM": {
+            "execution_p50_us": 19560621,
+            "execution_p95_us": 22277736,
+            "execution_p99_us": 22277736,
+            "fast_reject_p50_us": 1,
+            "fast_reject_p95_us": 3,
+            "fast_reject_total": 7,
+            "in_flight": 3,
+            "served": 14
+          },
+          "Raydium-CLMM->Raydium-CLMM": {
+            "execution_p50_us": 24487296,
+            "execution_p95_us": 24487296,
+            "execution_p99_us": 24487296,
+            "fast_reject_p50_us": 2,
+            "fast_reject_p95_us": 2,
+            "fast_reject_total": 3,
+            "in_flight": 0,
+            "served": 5
+          }
+        },
+        "per_family_cap": 4,
+        "per_market": {
+          "JUP/SOL": {
+            "dispatched": 7,
+            "exact_completed": 2,
+            "fast_reject_total": 3,
+            "in_flight": 2,
+            "mint_a": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+            "mint_b": "So11111111111111111111111111111111111111112"
+          },
+          "SOL/USDC": {
+            "dispatched": 17,
+            "exact_completed": 4,
+            "fast_reject_total": 9,
+            "in_flight": 4,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+          },
+          "SOL/USDT": {
+            "dispatched": 20,
+            "exact_completed": 6,
+            "fast_reject_total": 12,
+            "in_flight": 2,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"
+          },
+          "WBTC/SOL": {
+            "dispatched": 18,
+            "exact_completed": 8,
+            "fast_reject_total": 10,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh"
+          },
+          "ZEC/SOL": {
+            "dispatched": 1,
+            "exact_completed": 0,
+            "fast_reject_total": 1,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS"
+          }
+        },
+        "scheduler_wait_p50_us": 8282275,
+        "scheduler_wait_p95_us": 28908855,
+        "scheduler_wait_p99_us": 37705034,
+        "ttl_ms": 180000,
+        "window": 9
+      }
+    }
+  },
+  {
+    "run": "runB-targeted",
+    "start_utc": "2026-12-30T22:34:37.680449+00:00",
+    "end_utc": "2026-12-30T22:38:41.377472+00:00",
+    "elapsed_s": 243.7,
+    "exit_code": 0,
+    "process_config": {
+      "APP_MODE": "shadow",
+      "CONFIG_PROFILE": "shadow",
+      "ENABLE_LIVE_SUBMIT": "false",
+      "SCAN_CURATED_MARKETS": "0",
+      "SCAN_FEE_DIAGNOSTIC_PROBE": "1",
+      "SCAN_FINAL_DRAIN_TIMEOUT_SECONDS": "45",
+      "SCAN_INVENTORY_MODE": "targeted",
+      "SCAN_REPORT_FILE": "artifacts\\phase7-opportunity-discovery-20261230\\runB-targeted-report.json",
+      "SCAN_SIMULATE": "0",
+      "SCAN_WATCH_SECONDS": "120",
+      "SIGNER_BACKEND": "disabled",
+      "SOLANA_CLUSTER": "mainnet-beta"
+    },
+    "headline": {
+      "simulation_enabled": false,
+      "service_mode": false,
+      "cluster": "mainnet-beta",
+      "monitored_pool_count": 9258,
+      "candidate_route_count": 139,
+      "harvest_accounting": {
+        "accepted": 4,
+        "accounting_invariant_holds": true,
+        "cancelled": 4,
+        "duplicate_completion_detected": 0,
+        "exact_quote_completed": 3,
+        "fee_incomplete": 3,
+        "gross_positive": 0,
+        "gross_unprofitable": 3,
+        "harvested": 20,
+        "invalid_transition_detected": 0,
+        "net_positive": 0,
+        "net_unprofitable": 0,
+        "queue_expired": 0,
+        "snapshot_rejected": 1,
+        "stale_discarded": 16,
+        "terminal_reasons": {
+          "fee_incomplete": 3,
+          "marginal_spread": 1,
+          "stale_discarded": 16
+        },
+        "worker_completed": 20,
+        "worker_started": 20
+      },
+      "rpc_efficiency": {
+        "accepted_evaluations": 4,
+        "account_level_requests": 9390,
+        "coalescer_batch_requests": 158,
+        "exact_quote_completed": 3,
+        "rpc_requests_per_accepted_eval_x100": 4025,
+        "rpc_requests_per_exact_quote_x100": 5366,
+        "total_provider_requests": 161,
+        "unique_account_fetches_per_accepted_eval_x100": 210525,
+        "unique_account_fetches_per_exact_quote_x100": 280700,
+        "unique_account_keys_requested": 8421
+      },
+      "stage0_mint_hygiene": {
+        "admitted_to_scheduler": 139,
+        "discovered": 10664,
+        "eligible_for_route_construction": 9258,
+        "extension_classified": 3210,
+        "mint_parsed": 7899,
+        "rejected_by_adapter": 0,
+        "rejected_by_allowlist_denylist": 0,
+        "rejected_by_extension": 1406,
+        "rejected_by_missing_accounts": 0,
+        "reserves_dropped_transfer_fee": 0,
+        "unique_mints_checked": 7899
+      },
+      "worker_utilization": {
+        "busy_ms": 107755,
+        "utilization_permille": 138,
+        "workers": 4
+      },
+      "fee_diagnostic_probe": {
+        "elapsed_ms": 820,
+        "fee_telemetry": {
+          "background_not_started": 2,
+          "background_pool_max_concurrent": 2,
+          "background_spawned": 11,
+          "helius_bounded_retries": 0,
+          "provider_cooldown_skips": 30,
+          "provider_forbidden_failures": 0,
+          "provider_rate_limited_failures": 0,
+          "provider_transient_failures": 11,
+          "sync_attempts": 5,
+          "sync_concurrency_saturated": 0,
+          "sync_live_observed": 0,
+          "sync_pool_max_concurrent": 2,
+          "sync_timeout_ms_configured": 400,
+          "sync_timeout_ms_default": 400
+        },
+        "freshness_threshold_ms": 10000,
+        "probe_enabled": true,
+        "probed_routes": 5,
+        "results": [
+          {
+            "base_fee_configured": true,
+            "base_fee_lamports": 5000,
+            "budget_capped": false,
+            "costs_complete": false,
+            "cu_limit": 1400000,
+            "followup_cached_age_ms": null,
+            "followup_cached_status": "fallback_estimate",
+            "jito_tip_applicable": false,
+            "jito_tip_status": "not_applicable",
+            "observation_slot": null,
+            "observation_timestamp_ms": null,
+            "percentile_bps": 9000,
+            "priority_fee_basis": "flat_fallback",
+            "priority_fee_lamports": 25000,
+            "priority_fee_provider": null,
+            "priority_fee_source": "configured-cap-rpc-unavailable",
+            "priority_fee_status": "provider_unavailable",
+            "raw_cu_price_micro_lamports": null,
+            "sample_age_ms": null,
+            "sample_count": 0,
+            "writable_account_count": 4
+          },
+          {
+            "base_fee_configured": true,
+            "base_fee_lamports": 5000,
+            "budget_capped": false,
+            "costs_complete": false,
+            "cu_limit": 1400000,
+            "followup_cached_age_ms": null,
+            "followup_cached_status": "fallback_estimate",
+            "jito_tip_applicable": false,
+            "jito_tip_status": "not_applicable",
+            "observation_slot": null,
+            "observation_timestamp_ms": null,
+            "percentile_bps": 9000,
+            "priority_fee_basis": "flat_fallback",
+            "priority_fee_lamports": 25000,
+            "priority_fee_provider": null,
+            "priority_fee_source": "configured-cap-rpc-unavailable",
+            "priority_fee_status": "provider_unavailable",
+            "raw_cu_price_micro_lamports": null,
+            "sample_age_ms": null,
+            "sample_count": 0,
+            "writable_account_count": 4
+          },
+          {
+            "base_fee_configured": true,
+            "base_fee_lamports": 5000,
+            "budget_capped": false,
+            "costs_complete": false,
+            "cu_limit": 1400000,
+            "followup_cached_age_ms": null,
+            "followup_cached_status": "fallback_estimate",
+            "jito_tip_applicable": false,
+            "jito_tip_status": "not_applicable",
+            "observation_slot": null,
+            "observation_timestamp_ms": null,
+            "percentile_bps": 9000,
+            "priority_fee_basis": "flat_fallback",
+            "priority_fee_lamports": 25000,
+            "priority_fee_provider": null,
+            "priority_fee_source": "configured-cap-rpc-unavailable-cooldown",
+            "priority_fee_status": "provider_unavailable",
+            "raw_cu_price_micro_lamports": null,
+            "sample_age_ms": null,
+            "sample_count": 0,
+            "writable_account_count": 4
+          },
+          {
+            "base_fee_configured": true,
+            "base_fee_lamports": 5000,
+            "budget_capped": false,
+            "costs_complete": false,
+            "cu_limit": 1400000,
+            "followup_cached_age_ms": null,
+            "followup_cached_status": "fallback_estimate",
+            "jito_tip_applicable": false,
+            "jito_tip_status": "not_applicable",
+            "observation_slot": null,
+            "observation_timestamp_ms": null,
+            "percentile_bps": 9000,
+            "priority_fee_basis": "flat_fallback",
+            "priority_fee_lamports": 25000,
+            "priority_fee_provider": null,
+            "priority_fee_source": "configured-cap-rpc-unavailable-cooldown",
+            "priority_fee_status": "provider_unavailable",
+            "raw_cu_price_micro_lamports": null,
+            "sample_age_ms": null,
+            "sample_count": 0,
+            "writable_account_count": 4
+          },
+          {
+            "base_fee_configured": true,
+            "base_fee_lamports": 5000,
+            "budget_capped": false,
+            "costs_complete": false,
+            "cu_limit": 1400000,
+            "followup_cached_age_ms": null,
+            "followup_cached_status": "fallback_estimate",
+            "jito_tip_applicable": false,
+            "jito_tip_status": "not_applicable",
+            "observation_slot": null,
+            "observation_timestamp_ms": null,
+            "percentile_bps": 9000,
+            "priority_fee_basis": "flat_fallback",
+            "priority_fee_lamports": 25000,
+            "priority_fee_provider": null,
+            "priority_fee_source": "configured-cap-rpc-unavailable-cooldown",
+            "priority_fee_status": "provider_unavailable",
+            "raw_cu_price_micro_lamports": null,
+            "sample_age_ms": null,
+            "sample_count": 0,
+            "writable_account_count": 4
+          }
+        ],
+        "sync_timeout_ms": 400,
+        "sync_timeout_ms_default": 400
+      },
+      "priority_fee_telemetry": {
+        "background_not_started": 2,
+        "background_pool_max_concurrent": 2,
+        "background_spawned": 11,
+        "helius_bounded_retries": 0,
+        "provider_cooldown_skips": 30,
+        "provider_forbidden_failures": 0,
+        "provider_rate_limited_failures": 0,
+        "provider_transient_failures": 11,
+        "sync_attempts": 5,
+        "sync_concurrency_saturated": 0,
+        "sync_live_observed": 0,
+        "sync_pool_max_concurrent": 2,
+        "sync_timeout_ms_configured": 400,
+        "sync_timeout_ms_default": 400
+      },
+      "rpc_singleflight_and_concurrency": {
+        "active_rpc_requests": 0,
+        "active_rpc_requests_peak": 4,
+        "clock_temporal_cache_enabled": false,
+        "key_coalescing": {
+          "account_level_requests": 9390,
+          "avg_batch_size_x100": 5950,
+          "batch_requests": 158,
+          "cancelled_consumers": 0,
+          "cancelled_upstream_requests": 0,
+          "coalesced_waiters": 17,
+          "coalescer_execution_us": 130592991,
+          "coalescer_queue_wait_us": 14326624,
+          "coalescing_hit_count": 78,
+          "coherent_refetch_count": 10,
+          "coherent_refetch_keys": 90,
+          "context_slot_mismatch_count": 36,
+          "max_batch_size": 92,
+          "missing_account_count": 33,
+          "partial_overlap_count": 17,
+          "revision_mismatch_count": 0,
+          "slot_skew_avg_x100": 17,
+          "slot_skew_max": 8,
+          "slot_skew_samples": 145,
+          "slot_skew_sum": 25,
+          "unique_account_keys_requested": 8421
+        },
+        "per_provider": {
+          "https://mainnet.helius-rpc.com": {
+            "active_concurrency": 0,
+            "consecutive_transient_failures": 0,
+            "cooldown_remaining_ms": null,
+            "ewma_latency_ms": 9608,
+            "health": "degraded",
+            "latency_samples": 146,
+            "peak_concurrency": 4,
+            "requests_issued": 156,
+            "singleflight_dedup_hits": 0
+          },
+          "https://rpc.solami.dev": {
+            "active_concurrency": 0,
+            "consecutive_transient_failures": 0,
+            "cooldown_remaining_ms": null,
+            "ewma_latency_ms": 1049,
+            "health": "healthy",
+            "latency_samples": 3,
+            "peak_concurrency": 2,
+            "requests_issued": 3,
+            "singleflight_dedup_hits": 0
+          },
+          "https://solana-mainnet.g.alchemy.com": {
+            "active_concurrency": 0,
+            "consecutive_transient_failures": 0,
+            "cooldown_remaining_ms": null,
+            "ewma_latency_ms": 653,
+            "health": "healthy",
+            "latency_samples": 2,
+            "peak_concurrency": 1,
+            "requests_issued": 2,
+            "singleflight_dedup_hits": 0
+          }
+        },
+        "singleflight_dedup_hits": 0,
+        "singleflight_dedup_misses": 3
+      },
+      "stage_latency": {
+        "account_batch_fetch_rpc": {
+          "count": 145,
+          "p50_us": 440161,
+          "p95_us": 2572344,
+          "p99_us": 7081386
+        },
+        "clock_fetch_rpc": {
+          "count": 3,
+          "p50_us": 440569,
+          "p95_us": 440569,
+          "p99_us": 440569
+        },
+        "harvest_cpu": {
+          "count": 6,
+          "p50_us": 5149340,
+          "p95_us": 50335144,
+          "p99_us": 50335144
+        },
+        "multi_hop_route_eval_cpu": {
+          "count": 4,
+          "p50_us": 29501,
+          "p95_us": 41606,
+          "p99_us": 41606
+        },
+        "provider_attempt_total_rpc": {
+          "count": 145,
+          "p50_us": 440190,
+          "p95_us": 2572386,
+          "p99_us": 7081681
+        },
+        "provider_selection_cpu": {
+          "count": 36,
+          "p50_us": 1,
+          "p95_us": 3,
+          "p99_us": 3
+        },
+        "quote_execution_cpu": {
+          "count": 4,
+          "p50_us": 28202,
+          "p95_us": 35989,
+          "p99_us": 35989
+        },
+        "snapshot_assembly_cpu": {
+          "count": 145,
+          "p50_us": 19,
+          "p95_us": 49,
+          "p99_us": 143
+        },
+        "snapshot_validation_cpu": {
+          "count": 75,
+          "p50_us": 30,
+          "p95_us": 1239,
+          "p99_us": 1524
+        }
+      },
+      "quote_scheduler": {
+        "capacity": 256,
+        "coalesced_total": 13,
+        "dispatched_total": 20,
+        "execution_p50_us": 3330434,
+        "execution_p95_us": 18375643,
+        "execution_p99_us": 18375643,
+        "expired_total": 0,
+        "fast_reject_p50_us": 4,
+        "fast_reject_p95_us": 4,
+        "fast_reject_p99_us": 4,
+        "fast_reject_total": 4,
+        "full_total": 0,
+        "in_flight": 0,
+        "max_window": 256,
+        "min_window": 4,
+        "obsolete_total": 160,
+        "pending": 0,
+        "per_family": {
+          "DAMM-V2->DAMM-V2": {
+            "execution_p50_us": 1504848,
+            "execution_p95_us": 1504848,
+            "execution_p99_us": 1504848,
+            "fast_reject_p50_us": null,
+            "fast_reject_p95_us": null,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "served": 1
+          },
+          "DAMM-V2->Meteora-DLMM": {
+            "execution_p50_us": 2137987,
+            "execution_p95_us": 3153995,
+            "execution_p99_us": 3153995,
+            "fast_reject_p50_us": 3,
+            "fast_reject_p95_us": 3,
+            "fast_reject_total": 2,
+            "in_flight": 0,
+            "served": 7
+          },
+          "DAMM-V2->Raydium-CLMM": {
+            "execution_p50_us": null,
+            "execution_p95_us": null,
+            "execution_p99_us": null,
+            "fast_reject_p50_us": null,
+            "fast_reject_p95_us": null,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "served": 0
+          },
+          "Meteora-DLMM->DAMM-V2": {
+            "execution_p50_us": 2109837,
+            "execution_p95_us": 2109837,
+            "execution_p99_us": 2109837,
+            "fast_reject_p50_us": null,
+            "fast_reject_p95_us": null,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "served": 1
+          },
+          "Meteora-DLMM->Meteora-DLMM": {
+            "execution_p50_us": 4008469,
+            "execution_p95_us": 4008469,
+            "execution_p99_us": 4008469,
+            "fast_reject_p50_us": 4,
+            "fast_reject_p95_us": 4,
+            "fast_reject_total": 2,
+            "in_flight": 0,
+            "served": 5
+          },
+          "Meteora-DLMM->Raydium-CLMM": {
+            "execution_p50_us": 18375643,
+            "execution_p95_us": 18375643,
+            "execution_p99_us": 18375643,
+            "fast_reject_p50_us": null,
+            "fast_reject_p95_us": null,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "served": 1
+          },
+          "Raydium-CLMM->DAMM-V2": {
+            "execution_p50_us": 2755242,
+            "execution_p95_us": 2755242,
+            "execution_p99_us": 2755242,
+            "fast_reject_p50_us": null,
+            "fast_reject_p95_us": null,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "served": 1
+          },
+          "Raydium-CLMM->Meteora-DLMM": {
+            "execution_p50_us": 3471664,
+            "execution_p95_us": 3471664,
+            "execution_p99_us": 3471664,
+            "fast_reject_p50_us": null,
+            "fast_reject_p95_us": null,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "served": 2
+          },
+          "Raydium-CLMM->Raydium-AMMv4": {
+            "execution_p50_us": 7578394,
+            "execution_p95_us": 7578394,
+            "execution_p99_us": 7578394,
+            "fast_reject_p50_us": null,
+            "fast_reject_p95_us": null,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "served": 1
+          },
+          "Raydium-CLMM->Raydium-CLMM": {
+            "execution_p50_us": 42904071,
+            "execution_p95_us": 42904071,
+            "execution_p99_us": 42904071,
+            "fast_reject_p50_us": null,
+            "fast_reject_p95_us": null,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "served": 1
+          },
+          "Raydium-CPMM->Meteora-DLMM": {
+            "execution_p50_us": null,
+            "execution_p95_us": null,
+            "execution_p99_us": null,
+            "fast_reject_p50_us": null,
+            "fast_reject_p95_us": null,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "served": 0
+          }
+        },
+        "per_family_cap": 4,
+        "per_market": {
+          "8avjtjHAHFqp4g2RR9ALAGBpSTqKPZR8nRbzSTwZERA:So11111111111111111111111111111111111111112": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "8avjtjHAHFqp4g2RR9ALAGBpSTqKPZR8nRbzSTwZERA",
+            "mint_b": "So11111111111111111111111111111111111111112"
+          },
+          "METAewgxyPbgwsseH8T16a39CQ5VyVxZi9zXiDPY18m:So11111111111111111111111111111111111111112": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "METAewgxyPbgwsseH8T16a39CQ5VyVxZi9zXiDPY18m",
+            "mint_b": "So11111111111111111111111111111111111111112"
+          },
+          "METvsvVRapdj9cFLzq4Tr43xK4tAjQfwX76z3n6mWQL:So11111111111111111111111111111111111111112": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "METvsvVRapdj9cFLzq4Tr43xK4tAjQfwX76z3n6mWQL",
+            "mint_b": "So11111111111111111111111111111111111111112"
+          },
+          "PerPsCe2SJ7Q25CN4R5TTX4fmBdmknE2hQmqCt96fHL:So11111111111111111111111111111111111111112": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "PerPsCe2SJ7Q25CN4R5TTX4fmBdmknE2hQmqCt96fHL",
+            "mint_b": "So11111111111111111111111111111111111111112"
+          },
+          "SOL/USDC": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+          },
+          "SOL/USDT": {
+            "dispatched": 1,
+            "exact_completed": 1,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"
+          },
+          "So11111111111111111111111111111111111111112:27G8MtK7VtTcCHkpASjSDdkWWYfoqT6ggEuKidVJidD4": {
+            "dispatched": 3,
+            "exact_completed": 1,
+            "fast_reject_total": 2,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "27G8MtK7VtTcCHkpASjSDdkWWYfoqT6ggEuKidVJidD4"
+          },
+          "So11111111111111111111111111111111111111112:2j5SaS7xy776qCBpyPQbZjyQSAtKiFgrwjfErthnW2ZM": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "2j5SaS7xy776qCBpyPQbZjyQSAtKiFgrwjfErthnW2ZM"
+          },
+          "So11111111111111111111111111111111111111112:38PgzpJYu2HkiYvV8qePFakB8tuobPdGm2FFEn7Dpump": {
+            "dispatched": 2,
+            "exact_completed": 2,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "38PgzpJYu2HkiYvV8qePFakB8tuobPdGm2FFEn7Dpump"
+          },
+          "So11111111111111111111111111111111111111112:4CxjZyMNoF1p6eXHXHv1TWpS2X47CuUmLwtGe18spump": {
+            "dispatched": 2,
+            "exact_completed": 2,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "4CxjZyMNoF1p6eXHXHv1TWpS2X47CuUmLwtGe18spump"
+          },
+          "So11111111111111111111111111111111111111112:4MPGEXpxmi51CC1y57uP6rJ3SKUPvtca8m3tzLgQcBLV": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "4MPGEXpxmi51CC1y57uP6rJ3SKUPvtca8m3tzLgQcBLV"
+          },
+          "So11111111111111111111111111111111111111112:4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R": {
+            "dispatched": 1,
+            "exact_completed": 1,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R"
+          },
+          "So11111111111111111111111111111111111111112:5oVNBeEEQvYi1cX3ir8Dx5n1P7pdxydbGF2X4TxVusJm": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "5oVNBeEEQvYi1cX3ir8Dx5n1P7pdxydbGF2X4TxVusJm"
+          },
+          "So11111111111111111111111111111111111111112:63bpnCja1pGB2HSazkS8FAPAUkYgcXoDwYHfvZZveBot": {
+            "dispatched": 2,
+            "exact_completed": 2,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "63bpnCja1pGB2HSazkS8FAPAUkYgcXoDwYHfvZZveBot"
+          },
+          "So11111111111111111111111111111111111111112:65iH8k736QNhuUHm1tt8X7yJXpJ517HPPq8BrVdwring": {
+            "dispatched": 1,
+            "exact_completed": 1,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "65iH8k736QNhuUHm1tt8X7yJXpJ517HPPq8BrVdwring"
+          },
+          "So11111111111111111111111111111111111111112:6GmAFSYs4gk3FDao5FzzySQpPZaWsa4rUJHacpMpUNgx": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "6GmAFSYs4gk3FDao5FzzySQpPZaWsa4rUJHacpMpUNgx"
+          },
+          "So11111111111111111111111111111111111111112:7tbuLDPa5RFZcZDPRrJG3PaaDw2g5LEpiawkHhPDtech": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "7tbuLDPa5RFZcZDPRrJG3PaaDw2g5LEpiawkHhPDtech"
+          },
+          "So11111111111111111111111111111111111111112:9Dhqtqn6CbMobNBcEZVDD6MUNJjsxdx4RNrtKWAUSoLC": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "9Dhqtqn6CbMobNBcEZVDD6MUNJjsxdx4RNrtKWAUSoLC"
+          },
+          "So11111111111111111111111111111111111111112:BPxxfRCXkUVhig4HS1Lh7kZqV6SPJhzfEk4x6fVBjPCy": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "BPxxfRCXkUVhig4HS1Lh7kZqV6SPJhzfEk4x6fVBjPCy"
+          },
+          "So11111111111111111111111111111111111111112:C5xph2yL6gMdxmuLGxJBkGpmuDFfyi5fqkBNhvL6pump": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "C5xph2yL6gMdxmuLGxJBkGpmuDFfyi5fqkBNhvL6pump"
+          },
+          "So11111111111111111111111111111111111111112:Ce2gx9KGXJ6C9Mp5b5x1sn9Mg87JwEbrQby4Zqo3pump": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "Ce2gx9KGXJ6C9Mp5b5x1sn9Mg87JwEbrQby4Zqo3pump"
+          },
+          "So11111111111111111111111111111111111111112:D25bi7oHQjqkVrzbfuM6k2gzVNHTSpBLhtakDCzCCDUB": {
+            "dispatched": 1,
+            "exact_completed": 1,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "D25bi7oHQjqkVrzbfuM6k2gzVNHTSpBLhtakDCzCCDUB"
+          },
+          "So11111111111111111111111111111111111111112:DEW9dSN6QpWyNthphCpMmAbZP1Q4cEKR9xQXAri98WDP": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "DEW9dSN6QpWyNthphCpMmAbZP1Q4cEKR9xQXAri98WDP"
+          },
+          "So11111111111111111111111111111111111111112:Dz9mQ9NzkBcCsuGPFJ3r1bS4wgqKMHBPiVuniW8Mbonk": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "Dz9mQ9NzkBcCsuGPFJ3r1bS4wgqKMHBPiVuniW8Mbonk"
+          },
+          "So11111111111111111111111111111111111111112:EsSzJa8xsyehSvVsNUy6t1KxMXgZYYaJKBAqyJxT3bid": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "EsSzJa8xsyehSvVsNUy6t1KxMXgZYYaJKBAqyJxT3bid"
+          },
+          "So11111111111111111111111111111111111111112:Etd4QU7PGuzh4ozkzzBBjMmySNkU21BZamB7qPR1xBLV": {
+            "dispatched": 2,
+            "exact_completed": 1,
+            "fast_reject_total": 1,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "Etd4QU7PGuzh4ozkzzBBjMmySNkU21BZamB7qPR1xBLV"
+          },
+          "So11111111111111111111111111111111111111112:FjPKUGnF5zBpdEv18gT8FJCtxh3MKrFkoeYekgYr1win": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "FjPKUGnF5zBpdEv18gT8FJCtxh3MKrFkoeYekgYr1win"
+          },
+          "So11111111111111111111111111111111111111112:GAV5a9WJVLm9geL9ti8YQGzoxgmN9AGLbkEgANAHaeCy": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "GAV5a9WJVLm9geL9ti8YQGzoxgmN9AGLbkEgANAHaeCy"
+          },
+          "So11111111111111111111111111111111111111112:GM8EysYT8NRSsoULdeYShbRsUdhoUoiB9EN4eW3YETCH": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "GM8EysYT8NRSsoULdeYShbRsUdhoUoiB9EN4eW3YETCH"
+          },
+          "So11111111111111111111111111111111111111112:GdZ9rwHyKcriLdbSzhtEFLe5MLs7Vk6AY1aE5ei7nsmP": {
+            "dispatched": 2,
+            "exact_completed": 2,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "GdZ9rwHyKcriLdbSzhtEFLe5MLs7Vk6AY1aE5ei7nsmP"
+          },
+          "So11111111111111111111111111111111111111112:Grass7B4RdKfBCjTKgSqnXkqjwiGvQyFbuSCUJr3XXjs": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "Grass7B4RdKfBCjTKgSqnXkqjwiGvQyFbuSCUJr3XXjs"
+          },
+          "So11111111111111111111111111111111111111112:HZ1JovNiVvGrGNiiYvEozEVgZ58xaU3RKwX8eACQBCt3": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "HZ1JovNiVvGrGNiiYvEozEVgZ58xaU3RKwX8eACQBCt3"
+          },
+          "So11111111111111111111111111111111111111112:HcRLc9VDgjLeK154xDawfb1dmVJ98DoSqcwTHGqiDeJR": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "HcRLc9VDgjLeK154xDawfb1dmVJ98DoSqcwTHGqiDeJR"
+          },
+          "So11111111111111111111111111111111111111112:J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn": {
+            "dispatched": 1,
+            "exact_completed": 1,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn"
+          },
+          "So11111111111111111111111111111111111111112:J6pQQ3FAcJQeWPPGppWRb4nM8jU3wLyYbRrLh7feMfvd": {
+            "dispatched": 1,
+            "exact_completed": 0,
+            "fast_reject_total": 1,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "J6pQQ3FAcJQeWPPGppWRb4nM8jU3wLyYbRrLh7feMfvd"
+          },
+          "So11111111111111111111111111111111111111112:USD1ttGY1N17NEEHLmELoaybftRBUSErhqYiQzvEmuB": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "USD1ttGY1N17NEEHLmELoaybftRBUSErhqYiQzvEmuB"
+          },
+          "So11111111111111111111111111111111111111112:cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij"
+          },
+          "So11111111111111111111111111111111111111112:he1iusmfkpAdwvxLNGV8Y1iSbj4rUy6yMhEA3fotn9A": {
+            "dispatched": 1,
+            "exact_completed": 1,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "he1iusmfkpAdwvxLNGV8Y1iSbj4rUy6yMhEA3fotn9A"
+          },
+          "So11111111111111111111111111111111111111112:mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So"
+          },
+          "So11111111111111111111111111111111111111112:rndrizKT3MK1iimdxRdWabcF7Zg7AR5T4nud4EkHBof": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "rndrizKT3MK1iimdxRdWabcF7Zg7AR5T4nud4EkHBof"
+          },
+          "WBTC/SOL": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh"
+          },
+          "ZEC/SOL": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS"
+          }
+        },
+        "scheduler_wait_p50_us": 78,
+        "scheduler_wait_p95_us": 1384082,
+        "scheduler_wait_p99_us": 1384082,
+        "ttl_ms": 180000,
+        "window": 6
+      }
+    }
+  },
+  {
+    "run": "runC-targeted",
+    "start_utc": "2026-12-30T22:38:41.462928+00:00",
+    "end_utc": "2026-12-30T22:44:13.412018+00:00",
+    "elapsed_s": 331.95,
+    "exit_code": 0,
+    "process_config": {
+      "APP_MODE": "shadow",
+      "CONFIG_PROFILE": "shadow",
+      "ENABLE_LIVE_SUBMIT": "false",
+      "SCAN_CURATED_MARKETS": "0",
+      "SCAN_FEE_DIAGNOSTIC_PROBE": "1",
+      "SCAN_FINAL_DRAIN_TIMEOUT_SECONDS": "45",
+      "SCAN_INVENTORY_MODE": "targeted",
+      "SCAN_REPORT_FILE": "artifacts\\phase7-opportunity-discovery-20261230\\runC-targeted-report.json",
+      "SCAN_SIMULATE": "0",
+      "SCAN_WATCH_SECONDS": "120",
+      "SIGNER_BACKEND": "disabled",
+      "SOLANA_CLUSTER": "mainnet-beta"
+    },
+    "headline": {
+      "simulation_enabled": false,
+      "service_mode": false,
+      "cluster": "mainnet-beta",
+      "monitored_pool_count": 9258,
+      "candidate_route_count": 142,
+      "harvest_accounting": {
+        "accepted": 10,
+        "accounting_invariant_holds": true,
+        "cancelled": 71,
+        "duplicate_completion_detected": 0,
+        "exact_quote_completed": 4,
+        "fee_incomplete": 4,
+        "gross_positive": 0,
+        "gross_unprofitable": 4,
+        "harvested": 142,
+        "invalid_transition_detected": 0,
+        "net_positive": 0,
+        "net_unprofitable": 0,
+        "queue_expired": 0,
+        "snapshot_rejected": 6,
+        "stale_discarded": 132,
+        "terminal_reasons": {
+          "fee_incomplete": 4,
+          "marginal_spread": 3,
+          "price_impact_limit_exceeded": 1,
+          "snapshot_missing_account": 2,
+          "stale_discarded": 132
+        },
+        "worker_completed": 151,
+        "worker_started": 155
+      },
+      "rpc_efficiency": {
+        "accepted_evaluations": 10,
+        "account_level_requests": 12542,
+        "coalescer_batch_requests": 358,
+        "exact_quote_completed": 4,
+        "rpc_requests_per_accepted_eval_x100": 3610,
+        "rpc_requests_per_exact_quote_x100": 9025,
+        "total_provider_requests": 361,
+        "unique_account_fetches_per_accepted_eval_x100": 88930,
+        "unique_account_fetches_per_exact_quote_x100": 222325,
+        "unique_account_keys_requested": 8893
+      },
+      "stage0_mint_hygiene": {
+        "admitted_to_scheduler": 142,
+        "discovered": 10664,
+        "eligible_for_route_construction": 9258,
+        "extension_classified": 3210,
+        "mint_parsed": 7899,
+        "rejected_by_adapter": 0,
+        "rejected_by_allowlist_denylist": 0,
+        "rejected_by_extension": 1406,
+        "rejected_by_missing_accounts": 0,
+        "reserves_dropped_transfer_fee": 0,
+        "unique_mints_checked": 7899
+      },
+      "worker_utilization": {
+        "busy_ms": 542591,
+        "utilization_permille": 666,
+        "workers": 4
+      },
+      "fee_diagnostic_probe": {
+        "elapsed_ms": 1210,
+        "fee_telemetry": {
+          "background_not_started": 9,
+          "background_pool_max_concurrent": 2,
+          "background_spawned": 44,
+          "helius_bounded_retries": 0,
+          "provider_cooldown_skips": 42,
+          "provider_forbidden_failures": 0,
+          "provider_rate_limited_failures": 0,
+          "provider_transient_failures": 27,
+          "sync_attempts": 5,
+          "sync_concurrency_saturated": 0,
+          "sync_live_observed": 0,
+          "sync_pool_max_concurrent": 2,
+          "sync_timeout_ms_configured": 400,
+          "sync_timeout_ms_default": 400
+        },
+        "freshness_threshold_ms": 10000,
+        "probe_enabled": true,
+        "probed_routes": 5,
+        "results": [
+          {
+            "base_fee_configured": true,
+            "base_fee_lamports": 5000,
+            "budget_capped": false,
+            "costs_complete": false,
+            "cu_limit": 1400000,
+            "followup_cached_age_ms": null,
+            "followup_cached_status": "fallback_estimate",
+            "jito_tip_applicable": false,
+            "jito_tip_status": "not_applicable",
+            "observation_slot": null,
+            "observation_timestamp_ms": null,
+            "percentile_bps": 9000,
+            "priority_fee_basis": "flat_fallback",
+            "priority_fee_lamports": 25000,
+            "priority_fee_provider": null,
+            "priority_fee_source": "configured-cap-rpc-unavailable-cooldown",
+            "priority_fee_status": "provider_unavailable",
+            "raw_cu_price_micro_lamports": null,
+            "sample_age_ms": null,
+            "sample_count": 0,
+            "writable_account_count": 4
+          },
+          {
+            "base_fee_configured": true,
+            "base_fee_lamports": 5000,
+            "budget_capped": false,
+            "costs_complete": false,
+            "cu_limit": 1400000,
+            "followup_cached_age_ms": null,
+            "followup_cached_status": "fallback_estimate",
+            "jito_tip_applicable": false,
+            "jito_tip_status": "not_applicable",
+            "observation_slot": null,
+            "observation_timestamp_ms": null,
+            "percentile_bps": 9000,
+            "priority_fee_basis": "flat_fallback",
+            "priority_fee_lamports": 25000,
+            "priority_fee_provider": null,
+            "priority_fee_source": "configured-cap-rpc-unavailable",
+            "priority_fee_status": "provider_unavailable",
+            "raw_cu_price_micro_lamports": null,
+            "sample_age_ms": null,
+            "sample_count": 0,
+            "writable_account_count": 4
+          },
+          {
+            "base_fee_configured": true,
+            "base_fee_lamports": 5000,
+            "budget_capped": false,
+            "costs_complete": false,
+            "cu_limit": 1400000,
+            "followup_cached_age_ms": null,
+            "followup_cached_status": "fallback_estimate",
+            "jito_tip_applicable": false,
+            "jito_tip_status": "not_applicable",
+            "observation_slot": null,
+            "observation_timestamp_ms": null,
+            "percentile_bps": 9000,
+            "priority_fee_basis": "flat_fallback",
+            "priority_fee_lamports": 25000,
+            "priority_fee_provider": null,
+            "priority_fee_source": "configured-cap-rpc-unavailable",
+            "priority_fee_status": "provider_unavailable",
+            "raw_cu_price_micro_lamports": null,
+            "sample_age_ms": null,
+            "sample_count": 0,
+            "writable_account_count": 4
+          },
+          {
+            "base_fee_configured": true,
+            "base_fee_lamports": 5000,
+            "budget_capped": false,
+            "costs_complete": false,
+            "cu_limit": 1400000,
+            "followup_cached_age_ms": null,
+            "followup_cached_status": "fallback_estimate",
+            "jito_tip_applicable": false,
+            "jito_tip_status": "not_applicable",
+            "observation_slot": null,
+            "observation_timestamp_ms": null,
+            "percentile_bps": 9000,
+            "priority_fee_basis": "flat_fallback",
+            "priority_fee_lamports": 25000,
+            "priority_fee_provider": null,
+            "priority_fee_source": "configured-cap-rpc-unavailable-cooldown",
+            "priority_fee_status": "provider_unavailable",
+            "raw_cu_price_micro_lamports": null,
+            "sample_age_ms": null,
+            "sample_count": 0,
+            "writable_account_count": 4
+          },
+          {
+            "base_fee_configured": true,
+            "base_fee_lamports": 5000,
+            "budget_capped": false,
+            "costs_complete": false,
+            "cu_limit": 1400000,
+            "followup_cached_age_ms": null,
+            "followup_cached_status": "fallback_estimate",
+            "jito_tip_applicable": false,
+            "jito_tip_status": "not_applicable",
+            "observation_slot": null,
+            "observation_timestamp_ms": null,
+            "percentile_bps": 9000,
+            "priority_fee_basis": "flat_fallback",
+            "priority_fee_lamports": 25000,
+            "priority_fee_provider": null,
+            "priority_fee_source": "configured-cap-rpc-unavailable-cooldown",
+            "priority_fee_status": "provider_unavailable",
+            "raw_cu_price_micro_lamports": null,
+            "sample_age_ms": null,
+            "sample_count": 0,
+            "writable_account_count": 4
+          }
+        ],
+        "sync_timeout_ms": 400,
+        "sync_timeout_ms_default": 400
+      },
+      "priority_fee_telemetry": {
+        "background_not_started": 9,
+        "background_pool_max_concurrent": 2,
+        "background_spawned": 44,
+        "helius_bounded_retries": 0,
+        "provider_cooldown_skips": 42,
+        "provider_forbidden_failures": 0,
+        "provider_rate_limited_failures": 0,
+        "provider_transient_failures": 27,
+        "sync_attempts": 5,
+        "sync_concurrency_saturated": 0,
+        "sync_live_observed": 0,
+        "sync_pool_max_concurrent": 2,
+        "sync_timeout_ms_configured": 400,
+        "sync_timeout_ms_default": 400
+      },
+      "rpc_singleflight_and_concurrency": {
+        "active_rpc_requests": 4,
+        "active_rpc_requests_peak": 5,
+        "clock_temporal_cache_enabled": false,
+        "key_coalescing": {
+          "account_level_requests": 12542,
+          "avg_batch_size_x100": 3549,
+          "batch_requests": 358,
+          "cancelled_consumers": 2,
+          "cancelled_upstream_requests": 0,
+          "coalesced_waiters": 81,
+          "coalescer_execution_us": 583313688,
+          "coalescer_queue_wait_us": 35784549,
+          "coalescing_hit_count": 333,
+          "coherent_refetch_count": 33,
+          "coherent_refetch_keys": 498,
+          "context_slot_mismatch_count": 132,
+          "max_batch_size": 100,
+          "missing_account_count": 168,
+          "partial_overlap_count": 81,
+          "revision_mismatch_count": 2,
+          "slot_skew_avg_x100": 43,
+          "slot_skew_max": 17,
+          "slot_skew_samples": 314,
+          "slot_skew_sum": 138,
+          "unique_account_keys_requested": 8893
+        },
+        "per_provider": {
+          "https://mainnet.helius-rpc.com": {
+            "active_concurrency": 4,
+            "consecutive_transient_failures": 0,
+            "cooldown_remaining_ms": null,
+            "ewma_latency_ms": 7717,
+            "health": "degraded",
+            "latency_samples": 268,
+            "peak_concurrency": 5,
+            "requests_issued": 302,
+            "singleflight_dedup_hits": 0
+          },
+          "https://rpc.solami.dev": {
+            "active_concurrency": 0,
+            "consecutive_transient_failures": 0,
+            "cooldown_remaining_ms": null,
+            "ewma_latency_ms": 3046,
+            "health": "healthy",
+            "latency_samples": 31,
+            "peak_concurrency": 3,
+            "requests_issued": 30,
+            "singleflight_dedup_hits": 0
+          },
+          "https://solana-mainnet.g.alchemy.com": {
+            "active_concurrency": 0,
+            "consecutive_transient_failures": 0,
+            "cooldown_remaining_ms": null,
+            "ewma_latency_ms": 12000,
+            "health": "degraded",
+            "latency_samples": 22,
+            "peak_concurrency": 5,
+            "requests_issued": 29,
+            "singleflight_dedup_hits": 0
+          }
+        },
+        "singleflight_dedup_hits": 0,
+        "singleflight_dedup_misses": 3
+      },
+      "stage_latency": {
+        "account_batch_fetch_rpc": {
+          "count": 308,
+          "p50_us": 1322928,
+          "p95_us": 5518004,
+          "p99_us": 7555555
+        },
+        "clock_fetch_rpc": {
+          "count": 3,
+          "p50_us": 627799,
+          "p95_us": 627799,
+          "p99_us": 627799
+        },
+        "harvest_cpu": {
+          "count": 39,
+          "p50_us": 39,
+          "p95_us": 9420353,
+          "p99_us": 22441374
+        },
+        "multi_hop_route_eval_cpu": {
+          "count": 10,
+          "p50_us": 22643,
+          "p95_us": 657834,
+          "p99_us": 657834
+        },
+        "provider_attempt_total_rpc": {
+          "count": 307,
+          "p50_us": 1423909,
+          "p95_us": 5359840,
+          "p99_us": 7555570
+        },
+        "provider_selection_cpu": {
+          "count": 166,
+          "p50_us": 1,
+          "p95_us": 3,
+          "p99_us": 12
+        },
+        "quote_execution_cpu": {
+          "count": 10,
+          "p50_us": 20978,
+          "p95_us": 653719,
+          "p99_us": 653719
+        },
+        "snapshot_assembly_cpu": {
+          "count": 307,
+          "p50_us": 14,
+          "p95_us": 42,
+          "p99_us": 64
+        },
+        "snapshot_validation_cpu": {
+          "count": 363,
+          "p50_us": 21,
+          "p95_us": 349,
+          "p99_us": 1188
+        }
+      },
+      "quote_scheduler": {
+        "capacity": 256,
+        "coalesced_total": 1558,
+        "dispatched_total": 155,
+        "execution_p50_us": 4538060,
+        "execution_p95_us": 15061707,
+        "execution_p99_us": 22069315,
+        "expired_total": 0,
+        "fast_reject_p50_us": 2,
+        "fast_reject_p95_us": 8,
+        "fast_reject_p99_us": 20,
+        "fast_reject_total": 71,
+        "full_total": 0,
+        "in_flight": 13,
+        "max_window": 256,
+        "min_window": 4,
+        "obsolete_total": 524,
+        "pending": 51,
+        "per_family": {
+          "DAMM-V2->DAMM-V2": {
+            "execution_p50_us": 2179602,
+            "execution_p95_us": 2179602,
+            "execution_p99_us": 2179602,
+            "fast_reject_p50_us": 2,
+            "fast_reject_p95_us": 2,
+            "fast_reject_total": 2,
+            "in_flight": 1,
+            "served": 5
+          },
+          "DAMM-V2->Meteora-DLMM": {
+            "execution_p50_us": 2616474,
+            "execution_p95_us": 5462873,
+            "execution_p99_us": 10485333,
+            "fast_reject_p50_us": 2,
+            "fast_reject_p95_us": 8,
+            "fast_reject_total": 22,
+            "in_flight": 3,
+            "served": 51
+          },
+          "DAMM-V2->Raydium-CLMM": {
+            "execution_p50_us": 5410360,
+            "execution_p95_us": 5410360,
+            "execution_p99_us": 5410360,
+            "fast_reject_p50_us": null,
+            "fast_reject_p95_us": null,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "served": 1
+          },
+          "Meteora-DLMM->DAMM-V2": {
+            "execution_p50_us": 4352213,
+            "execution_p95_us": 6251879,
+            "execution_p99_us": 6251879,
+            "fast_reject_p50_us": 1,
+            "fast_reject_p95_us": 2,
+            "fast_reject_total": 4,
+            "in_flight": 0,
+            "served": 9
+          },
+          "Meteora-DLMM->Meteora-DLMM": {
+            "execution_p50_us": 4756125,
+            "execution_p95_us": 15061707,
+            "execution_p99_us": 15061707,
+            "fast_reject_p50_us": 2,
+            "fast_reject_p95_us": 15,
+            "fast_reject_total": 21,
+            "in_flight": 3,
+            "served": 41
+          },
+          "Meteora-DLMM->Raydium-CLMM": {
+            "execution_p50_us": 9965141,
+            "execution_p95_us": 10813517,
+            "execution_p99_us": 10813517,
+            "fast_reject_p50_us": 1,
+            "fast_reject_p95_us": 2,
+            "fast_reject_total": 6,
+            "in_flight": 3,
+            "served": 14
+          },
+          "Raydium-CLMM->DAMM-V2": {
+            "execution_p50_us": null,
+            "execution_p95_us": null,
+            "execution_p99_us": null,
+            "fast_reject_p50_us": 2,
+            "fast_reject_p95_us": 2,
+            "fast_reject_total": 2,
+            "in_flight": 0,
+            "served": 2
+          },
+          "Raydium-CLMM->Meteora-DLMM": {
+            "execution_p50_us": 10300842,
+            "execution_p95_us": 16941543,
+            "execution_p99_us": 16941543,
+            "fast_reject_p50_us": 2,
+            "fast_reject_p95_us": 4,
+            "fast_reject_total": 12,
+            "in_flight": 2,
+            "served": 29
+          },
+          "Raydium-CLMM->Raydium-AMMv4": {
+            "execution_p50_us": null,
+            "execution_p95_us": null,
+            "execution_p99_us": null,
+            "fast_reject_p50_us": 1,
+            "fast_reject_p95_us": 1,
+            "fast_reject_total": 2,
+            "in_flight": 1,
+            "served": 3
+          },
+          "Raydium-CLMM->Raydium-CLMM": {
+            "execution_p50_us": null,
+            "execution_p95_us": null,
+            "execution_p99_us": null,
+            "fast_reject_p50_us": null,
+            "fast_reject_p95_us": null,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "served": 0
+          }
+        },
+        "per_family_cap": 4,
+        "per_market": {
+          "8avjtjHAHFqp4g2RR9ALAGBpSTqKPZR8nRbzSTwZERA:So11111111111111111111111111111111111111112": {
+            "dispatched": 2,
+            "exact_completed": 2,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "8avjtjHAHFqp4g2RR9ALAGBpSTqKPZR8nRbzSTwZERA",
+            "mint_b": "So11111111111111111111111111111111111111112"
+          },
+          "JUP/SOL": {
+            "dispatched": 1,
+            "exact_completed": 1,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+            "mint_b": "So11111111111111111111111111111111111111112"
+          },
+          "METAewgxyPbgwsseH8T16a39CQ5VyVxZi9zXiDPY18m:So11111111111111111111111111111111111111112": {
+            "dispatched": 3,
+            "exact_completed": 2,
+            "fast_reject_total": 1,
+            "in_flight": 0,
+            "mint_a": "METAewgxyPbgwsseH8T16a39CQ5VyVxZi9zXiDPY18m",
+            "mint_b": "So11111111111111111111111111111111111111112"
+          },
+          "METvsvVRapdj9cFLzq4Tr43xK4tAjQfwX76z3n6mWQL:So11111111111111111111111111111111111111112": {
+            "dispatched": 3,
+            "exact_completed": 1,
+            "fast_reject_total": 2,
+            "in_flight": 0,
+            "mint_a": "METvsvVRapdj9cFLzq4Tr43xK4tAjQfwX76z3n6mWQL",
+            "mint_b": "So11111111111111111111111111111111111111112"
+          },
+          "PerPsCe2SJ7Q25CN4R5TTX4fmBdmknE2hQmqCt96fHL:So11111111111111111111111111111111111111112": {
+            "dispatched": 3,
+            "exact_completed": 1,
+            "fast_reject_total": 1,
+            "in_flight": 1,
+            "mint_a": "PerPsCe2SJ7Q25CN4R5TTX4fmBdmknE2hQmqCt96fHL",
+            "mint_b": "So11111111111111111111111111111111111111112"
+          },
+          "SOL/USDC": {
+            "dispatched": 2,
+            "exact_completed": 1,
+            "fast_reject_total": 1,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+          },
+          "SOL/USDT": {
+            "dispatched": 5,
+            "exact_completed": 0,
+            "fast_reject_total": 4,
+            "in_flight": 1,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"
+          },
+          "So11111111111111111111111111111111111111112:27G8MtK7VtTcCHkpASjSDdkWWYfoqT6ggEuKidVJidD4": {
+            "dispatched": 20,
+            "exact_completed": 7,
+            "fast_reject_total": 13,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "27G8MtK7VtTcCHkpASjSDdkWWYfoqT6ggEuKidVJidD4"
+          },
+          "So11111111111111111111111111111111111111112:2j5SaS7xy776qCBpyPQbZjyQSAtKiFgrwjfErthnW2ZM": {
+            "dispatched": 4,
+            "exact_completed": 2,
+            "fast_reject_total": 1,
+            "in_flight": 1,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "2j5SaS7xy776qCBpyPQbZjyQSAtKiFgrwjfErthnW2ZM"
+          },
+          "So11111111111111111111111111111111111111112:38PgzpJYu2HkiYvV8qePFakB8tuobPdGm2FFEn7Dpump": {
+            "dispatched": 7,
+            "exact_completed": 5,
+            "fast_reject_total": 2,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "38PgzpJYu2HkiYvV8qePFakB8tuobPdGm2FFEn7Dpump"
+          },
+          "So11111111111111111111111111111111111111112:4CxjZyMNoF1p6eXHXHv1TWpS2X47CuUmLwtGe18spump": {
+            "dispatched": 8,
+            "exact_completed": 4,
+            "fast_reject_total": 4,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "4CxjZyMNoF1p6eXHXHv1TWpS2X47CuUmLwtGe18spump"
+          },
+          "So11111111111111111111111111111111111111112:4MPGEXpxmi51CC1y57uP6rJ3SKUPvtca8m3tzLgQcBLV": {
+            "dispatched": 2,
+            "exact_completed": 0,
+            "fast_reject_total": 2,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "4MPGEXpxmi51CC1y57uP6rJ3SKUPvtca8m3tzLgQcBLV"
+          },
+          "So11111111111111111111111111111111111111112:4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R": {
+            "dispatched": 8,
+            "exact_completed": 3,
+            "fast_reject_total": 4,
+            "in_flight": 1,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R"
+          },
+          "So11111111111111111111111111111111111111112:5oVNBeEEQvYi1cX3ir8Dx5n1P7pdxydbGF2X4TxVusJm": {
+            "dispatched": 2,
+            "exact_completed": 2,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "5oVNBeEEQvYi1cX3ir8Dx5n1P7pdxydbGF2X4TxVusJm"
+          },
+          "So11111111111111111111111111111111111111112:63bpnCja1pGB2HSazkS8FAPAUkYgcXoDwYHfvZZveBot": {
+            "dispatched": 8,
+            "exact_completed": 4,
+            "fast_reject_total": 4,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "63bpnCja1pGB2HSazkS8FAPAUkYgcXoDwYHfvZZveBot"
+          },
+          "So11111111111111111111111111111111111111112:65iH8k736QNhuUHm1tt8X7yJXpJ517HPPq8BrVdwring": {
+            "dispatched": 5,
+            "exact_completed": 4,
+            "fast_reject_total": 1,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "65iH8k736QNhuUHm1tt8X7yJXpJ517HPPq8BrVdwring"
+          },
+          "So11111111111111111111111111111111111111112:6GmAFSYs4gk3FDao5FzzySQpPZaWsa4rUJHacpMpUNgx": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "6GmAFSYs4gk3FDao5FzzySQpPZaWsa4rUJHacpMpUNgx"
+          },
+          "So11111111111111111111111111111111111111112:7tbuLDPa5RFZcZDPRrJG3PaaDw2g5LEpiawkHhPDtech": {
+            "dispatched": 2,
+            "exact_completed": 2,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "7tbuLDPa5RFZcZDPRrJG3PaaDw2g5LEpiawkHhPDtech"
+          },
+          "So11111111111111111111111111111111111111112:98sMhvDwXj1RQi5c5Mndm3vPe9cBqPrbLaufMXFNMh5g": {
+            "dispatched": 1,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 1,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "98sMhvDwXj1RQi5c5Mndm3vPe9cBqPrbLaufMXFNMh5g"
+          },
+          "So11111111111111111111111111111111111111112:9Dhqtqn6CbMobNBcEZVDD6MUNJjsxdx4RNrtKWAUSoLC": {
+            "dispatched": 2,
+            "exact_completed": 2,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "9Dhqtqn6CbMobNBcEZVDD6MUNJjsxdx4RNrtKWAUSoLC"
+          },
+          "So11111111111111111111111111111111111111112:9VY2rDbtsBmTsBxoRF8hWSEUKGqnoQoe9V6W3JnjNgfm": {
+            "dispatched": 1,
+            "exact_completed": 1,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "9VY2rDbtsBmTsBxoRF8hWSEUKGqnoQoe9V6W3JnjNgfm"
+          },
+          "So11111111111111111111111111111111111111112:BPxxfRCXkUVhig4HS1Lh7kZqV6SPJhzfEk4x6fVBjPCy": {
+            "dispatched": 2,
+            "exact_completed": 1,
+            "fast_reject_total": 0,
+            "in_flight": 1,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "BPxxfRCXkUVhig4HS1Lh7kZqV6SPJhzfEk4x6fVBjPCy"
+          },
+          "So11111111111111111111111111111111111111112:C5xph2yL6gMdxmuLGxJBkGpmuDFfyi5fqkBNhvL6pump": {
+            "dispatched": 1,
+            "exact_completed": 1,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "C5xph2yL6gMdxmuLGxJBkGpmuDFfyi5fqkBNhvL6pump"
+          },
+          "So11111111111111111111111111111111111111112:CARDSccUMFKoPRZxt5vt3ksUbxEFEcnZ3H2pd3dKxYjp": {
+            "dispatched": 2,
+            "exact_completed": 2,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "CARDSccUMFKoPRZxt5vt3ksUbxEFEcnZ3H2pd3dKxYjp"
+          },
+          "So11111111111111111111111111111111111111112:Ce2gx9KGXJ6C9Mp5b5x1sn9Mg87JwEbrQby4Zqo3pump": {
+            "dispatched": 3,
+            "exact_completed": 0,
+            "fast_reject_total": 2,
+            "in_flight": 1,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "Ce2gx9KGXJ6C9Mp5b5x1sn9Mg87JwEbrQby4Zqo3pump"
+          },
+          "So11111111111111111111111111111111111111112:D25bi7oHQjqkVrzbfuM6k2gzVNHTSpBLhtakDCzCCDUB": {
+            "dispatched": 4,
+            "exact_completed": 0,
+            "fast_reject_total": 3,
+            "in_flight": 1,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "D25bi7oHQjqkVrzbfuM6k2gzVNHTSpBLhtakDCzCCDUB"
+          },
+          "So11111111111111111111111111111111111111112:DEW9dSN6QpWyNthphCpMmAbZP1Q4cEKR9xQXAri98WDP": {
+            "dispatched": 4,
+            "exact_completed": 1,
+            "fast_reject_total": 3,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "DEW9dSN6QpWyNthphCpMmAbZP1Q4cEKR9xQXAri98WDP"
+          },
+          "So11111111111111111111111111111111111111112:EsSzJa8xsyehSvVsNUy6t1KxMXgZYYaJKBAqyJxT3bid": {
+            "dispatched": 2,
+            "exact_completed": 0,
+            "fast_reject_total": 1,
+            "in_flight": 1,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "EsSzJa8xsyehSvVsNUy6t1KxMXgZYYaJKBAqyJxT3bid"
+          },
+          "So11111111111111111111111111111111111111112:Etd4QU7PGuzh4ozkzzBBjMmySNkU21BZamB7qPR1xBLV": {
+            "dispatched": 7,
+            "exact_completed": 5,
+            "fast_reject_total": 2,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "Etd4QU7PGuzh4ozkzzBBjMmySNkU21BZamB7qPR1xBLV"
+          },
+          "So11111111111111111111111111111111111111112:FjPKUGnF5zBpdEv18gT8FJCtxh3MKrFkoeYekgYr1win": {
+            "dispatched": 3,
+            "exact_completed": 0,
+            "fast_reject_total": 2,
+            "in_flight": 1,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "FjPKUGnF5zBpdEv18gT8FJCtxh3MKrFkoeYekgYr1win"
+          },
+          "So11111111111111111111111111111111111111112:GAV5a9WJVLm9geL9ti8YQGzoxgmN9AGLbkEgANAHaeCy": {
+            "dispatched": 2,
+            "exact_completed": 2,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "GAV5a9WJVLm9geL9ti8YQGzoxgmN9AGLbkEgANAHaeCy"
+          },
+          "So11111111111111111111111111111111111111112:GM8EysYT8NRSsoULdeYShbRsUdhoUoiB9EN4eW3YETCH": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "GM8EysYT8NRSsoULdeYShbRsUdhoUoiB9EN4eW3YETCH"
+          },
+          "So11111111111111111111111111111111111111112:GdZ9rwHyKcriLdbSzhtEFLe5MLs7Vk6AY1aE5ei7nsmP": {
+            "dispatched": 8,
+            "exact_completed": 4,
+            "fast_reject_total": 4,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "GdZ9rwHyKcriLdbSzhtEFLe5MLs7Vk6AY1aE5ei7nsmP"
+          },
+          "So11111111111111111111111111111111111111112:Grass7B4RdKfBCjTKgSqnXkqjwiGvQyFbuSCUJr3XXjs": {
+            "dispatched": 3,
+            "exact_completed": 3,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "Grass7B4RdKfBCjTKgSqnXkqjwiGvQyFbuSCUJr3XXjs"
+          },
+          "So11111111111111111111111111111111111111112:HZ1JovNiVvGrGNiiYvEozEVgZ58xaU3RKwX8eACQBCt3": {
+            "dispatched": 1,
+            "exact_completed": 0,
+            "fast_reject_total": 1,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "HZ1JovNiVvGrGNiiYvEozEVgZ58xaU3RKwX8eACQBCt3"
+          },
+          "So11111111111111111111111111111111111111112:HcRLc9VDgjLeK154xDawfb1dmVJ98DoSqcwTHGqiDeJR": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "HcRLc9VDgjLeK154xDawfb1dmVJ98DoSqcwTHGqiDeJR"
+          },
+          "So11111111111111111111111111111111111111112:J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn": {
+            "dispatched": 5,
+            "exact_completed": 1,
+            "fast_reject_total": 2,
+            "in_flight": 2,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn"
+          },
+          "So11111111111111111111111111111111111111112:J6pQQ3FAcJQeWPPGppWRb4nM8jU3wLyYbRrLh7feMfvd": {
+            "dispatched": 9,
+            "exact_completed": 4,
+            "fast_reject_total": 5,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "J6pQQ3FAcJQeWPPGppWRb4nM8jU3wLyYbRrLh7feMfvd"
+          },
+          "So11111111111111111111111111111111111111112:USD1ttGY1N17NEEHLmELoaybftRBUSErhqYiQzvEmuB": {
+            "dispatched": 1,
+            "exact_completed": 0,
+            "fast_reject_total": 1,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "USD1ttGY1N17NEEHLmELoaybftRBUSErhqYiQzvEmuB"
+          },
+          "So11111111111111111111111111111111111111112:cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij": {
+            "dispatched": 2,
+            "exact_completed": 0,
+            "fast_reject_total": 1,
+            "in_flight": 1,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij"
+          },
+          "So11111111111111111111111111111111111111112:he1iusmfkpAdwvxLNGV8Y1iSbj4rUy6yMhEA3fotn9A": {
+            "dispatched": 3,
+            "exact_completed": 1,
+            "fast_reject_total": 2,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "he1iusmfkpAdwvxLNGV8Y1iSbj4rUy6yMhEA3fotn9A"
+          },
+          "So11111111111111111111111111111111111111112:mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So": {
+            "dispatched": 1,
+            "exact_completed": 0,
+            "fast_reject_total": 1,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So"
+          },
+          "So11111111111111111111111111111111111111112:oreoU2P8bN6jkk3jbaiVxYnG1dCXcYxwhwyK9jSybcp": {
+            "dispatched": 1,
+            "exact_completed": 1,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "oreoU2P8bN6jkk3jbaiVxYnG1dCXcYxwhwyK9jSybcp"
+          },
+          "So11111111111111111111111111111111111111112:rndrizKT3MK1iimdxRdWabcF7Zg7AR5T4nud4EkHBof": {
+            "dispatched": 0,
+            "exact_completed": 0,
+            "fast_reject_total": 0,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "rndrizKT3MK1iimdxRdWabcF7Zg7AR5T4nud4EkHBof"
+          },
+          "WBTC/SOL": {
+            "dispatched": 2,
+            "exact_completed": 1,
+            "fast_reject_total": 1,
+            "in_flight": 0,
+            "mint_a": "So11111111111111111111111111111111111111112",
+            "mint_b": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh"
+          }
+        },
+        "scheduler_wait_p50_us": 10289038,
+        "scheduler_wait_p95_us": 26950868,
+        "scheduler_wait_p99_us": 51209992,
+        "ttl_ms": 180000,
+        "window": 13
+      }
+    }
+  }
+]

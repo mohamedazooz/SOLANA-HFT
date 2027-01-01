@@ -1,0 +1,47 @@
+﻿[
+    {
+        "exit_code":  0,
+        "inv":  "targeted",
+        "curated":  "1",
+        "start_utc":  "2026-12-30T21:24:59.5890717Z",
+        "end_utc":  "2026-12-30T21:30:30.8339348Z",
+        "watch_seconds":  120,
+        "name":  "runA-curated",
+        "scan_simulate":  "0",
+        "signer_backend":  "disabled",
+        "enable_live_submit":  "false",
+        "app_mode":  "shadow",
+        "elapsed_s":  331.24,
+        "drain_seconds":  45
+    },
+    {
+        "exit_code":  0,
+        "inv":  "targeted",
+        "curated":  "0",
+        "start_utc":  "2026-12-30T21:30:30.8509662Z",
+        "end_utc":  "2026-12-30T21:36:03.8648287Z",
+        "watch_seconds":  120,
+        "name":  "runB-targeted",
+        "scan_simulate":  "0",
+        "signer_backend":  "disabled",
+        "enable_live_submit":  "false",
+        "app_mode":  "shadow",
+        "elapsed_s":  333.01,
+        "drain_seconds":  45
+    },
+    {
+        "exit_code":  0,
+        "inv":  "targeted",
+        "curated":  "0",
+        "start_utc":  "2026-12-30T21:36:03.8664681Z",
+        "end_utc":  "2026-12-30T21:42:12.7605105Z",
+        "watch_seconds":  120,
+        "name":  "runC-targeted",
+        "scan_simulate":  "0",
+        "signer_backend":  "disabled",
+        "enable_live_submit":  "false",
+        "app_mode":  "shadow",
+        "elapsed_s":  368.9,
+        "drain_seconds":  45
+    }
+]

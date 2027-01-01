@@ -190,6 +190,70 @@ impl WsMetricsCounters {
     }
 }
 
+/// Full live feed health state for a subscribed account.
+/// Distinguishes server acknowledgement (`Confirmed`) from verified live
+/// delivery (`Healthy`), unchanged static accounts on an active slot stream,
+/// stalled connections (`Stalled`), reconnect cycles (`Reconnecting`), and
+/// hard subscription failures (`Failed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AccountFeedState {
+    /// Request transmitted; awaiting server acknowledgement.
+    Pending,
+    /// Server acknowledged the subscription; no notification received yet
+    /// (may be a healthy static account if slot heartbeat is alive).
+    Confirmed,
+    /// Acknowledged and delivering real account notifications.
+    Healthy,
+    /// Last notification exceeded the freshness threshold while feed was active.
+    Stale,
+    /// Neither account notifications nor slot heartbeats arrived within the stall deadline.
+    Stalled,
+    /// Session teardown/reconnect in progress; subscriptions awaiting re-ACK.
+    Reconnecting,
+    /// Subscribe attempt failed or timed out.
+    Failed,
+}
+
+impl AccountFeedState {
+    /// Stable lowercase label used in telemetry and reports.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Confirmed => "confirmed",
+            Self::Healthy => "healthy",
+            Self::Stale => "stale",
+            Self::Stalled => "stalled",
+            Self::Reconnecting => "reconnecting",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Per-account subscription registry record.
+///
+/// NOTE: `solana_client::nonblocking::pubsub_client::PubsubClient` does not
+/// expose the raw JSON-RPC wire subscription integer; `wire_subscription_id`
+/// stays `None` honestly instead of inventing a fake wire ID, while
+/// `session_binding_id` records the unique local binding assigned when the
+/// ACK arrived in `session_epoch`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubscriptionRegistryEntry {
+    /// Subscribed account pubkey.
+    pub pubkey: Pubkey,
+    /// Raw JSON-RPC wire subscription id when exposed by the transport (`None` if hidden by SDK).
+    pub wire_subscription_id: Option<u64>,
+    /// Local monotonic binding identifier assigned on ACK within this provider instance.
+    pub session_binding_id: Option<u64>,
+    /// Session epoch in which this binding was established.
+    pub session_epoch: u64,
+    /// Current derived [`AccountFeedState`].
+    pub feed_state: AccountFeedState,
+    /// Most recent slot observed via account notification.
+    pub last_observed_slot: Option<u64>,
+    /// Total notifications received in the current session.
+    pub notification_count: u64,
+}
+
 /// Per-account `accountSubscribe` lifecycle state. The four stages are
 /// deliberately distinct: a request can be transmitted (Pending), explicitly
 /// acknowledged by the server (Confirmed), failed (Failed/TimedOut), and
@@ -229,12 +293,29 @@ pub struct SubscriptionLifecycleSnapshot {
     pub duplicate_requests_suppressed: u64,
     /// Age of the most recent account notification, when one has arrived.
     pub last_notification_age_ms: Option<u64>,
+    /// Age of the most recent slot heartbeat, when one has arrived.
+    pub last_slot_heartbeat_age_ms: Option<u64>,
+    /// Current session epoch (increments on every reconnect/reset).
+    pub session_epoch: u64,
+    /// True when the feed is currently in a reconnect/reset cycle.
+    pub reconnecting: bool,
+    /// Count of subscriptions currently classified as `Stalled`.
+    pub stalled: usize,
+    /// Count of subscriptions currently classified as `Failed` (including timed out).
+    pub failed_current: usize,
 }
 
 #[derive(Default)]
 struct SubscriptionLifecycleInner {
     states: HashMap<Pubkey, (SubscriptionState, std::time::Instant)>,
     notified: HashSet<Pubkey>,
+    binding_ids: HashMap<Pubkey, u64>,
+    last_slots: HashMap<Pubkey, u64>,
+    notification_counts: HashMap<Pubkey, u64>,
+    next_binding_id: u64,
+    session_epoch: u64,
+    reconnecting: bool,
+    last_slot_heartbeat_at: Option<std::time::Instant>,
     failed_cumulative: u64,
     timed_out_cumulative: u64,
     duplicates_suppressed: u64,
@@ -273,6 +354,9 @@ impl SubscriptionLifecycleInner {
     }
 
     fn record_confirmed(&mut self, key: Pubkey, now: std::time::Instant) {
+        self.reconnecting = false;
+        self.next_binding_id = self.next_binding_id.saturating_add(1);
+        self.binding_ids.insert(key, self.next_binding_id);
         self.states.insert(key, (SubscriptionState::Confirmed, now));
     }
 
@@ -284,22 +368,109 @@ impl SubscriptionLifecycleInner {
             self.failed_cumulative = self.failed_cumulative.saturating_add(1);
             SubscriptionState::Failed
         };
+        self.binding_ids.remove(&key);
         self.states.insert(key, (state, now));
     }
 
     fn note_notification(&mut self, key: Pubkey, now: std::time::Instant) {
+        self.reconnecting = false;
         self.notified.insert(key);
+        *self.notification_counts.entry(key).or_insert(0) += 1;
         self.last_notification_at = Some(now);
+    }
+
+    fn note_notification_with_slot(&mut self, key: Pubkey, slot: u64, now: std::time::Instant) {
+        self.note_notification(key, now);
+        self.last_slots
+            .entry(key)
+            .and_modify(|s| *s = (*s).max(slot))
+            .or_insert(slot);
+    }
+
+    fn note_slot_heartbeat(&mut self, now: std::time::Instant) {
+        self.reconnecting = false;
+        self.last_slot_heartbeat_at = Some(now);
     }
 
     /// Session teardown: every retained key returns to Pending (it must be
     /// re-acknowledged on the next session) and notification health resets,
     /// while cumulative failure counters survive for diagnosis.
     fn reset_to_pending(&mut self, keys: impl Iterator<Item = Pubkey>, now: std::time::Instant) {
+        self.session_epoch = self.session_epoch.saturating_add(1);
+        self.reconnecting = true;
         self.notified.clear();
+        self.binding_ids.clear();
+        self.notification_counts.clear();
+        self.last_slot_heartbeat_at = None;
         for key in keys {
             self.states.insert(key, (SubscriptionState::Pending, now));
         }
+    }
+
+    /// Derive the effective [`AccountFeedState`] for `key`.
+    /// Static/unchanged accounts whose session has a live slot heartbeat stay
+    /// `Confirmed` (or `Healthy` once notified), NOT `Stalled`.
+    fn derive_feed_state(
+        &self,
+        key: &Pubkey,
+        now: std::time::Instant,
+        stall_after: Duration,
+    ) -> AccountFeedState {
+        let Some((state, since)) = self.states.get(key) else {
+            return if self.reconnecting {
+                AccountFeedState::Reconnecting
+            } else {
+                AccountFeedState::Pending
+            };
+        };
+        let slot_alive = self
+            .last_slot_heartbeat_at
+            .is_some_and(|at| now.duration_since(at) <= stall_after);
+        let notif_alive = self
+            .last_notification_at
+            .is_some_and(|at| now.duration_since(at) <= stall_after);
+        let stream_alive = slot_alive || notif_alive;
+        match state {
+            SubscriptionState::Failed | SubscriptionState::TimedOut => AccountFeedState::Failed,
+            SubscriptionState::Pending => {
+                if self.reconnecting {
+                    AccountFeedState::Reconnecting
+                } else {
+                    AccountFeedState::Pending
+                }
+            }
+            SubscriptionState::Confirmed => {
+                if self.reconnecting {
+                    AccountFeedState::Reconnecting
+                } else if !stream_alive && now.duration_since(*since) > stall_after {
+                    AccountFeedState::Stalled
+                } else if self.notified.contains(key) {
+                    AccountFeedState::Healthy
+                } else {
+                    AccountFeedState::Confirmed
+                }
+            }
+        }
+    }
+
+    fn registry_entries(
+        &self,
+        now: std::time::Instant,
+        stall_after: Duration,
+    ) -> Vec<SubscriptionRegistryEntry> {
+        self.states
+            .keys()
+            .copied()
+            .map(|pubkey| SubscriptionRegistryEntry {
+                pubkey,
+                wire_subscription_id: None,
+                session_binding_id: self.binding_ids.get(&pubkey).copied(),
+                session_epoch: self.session_epoch,
+                feed_state: self.derive_feed_state(&pubkey, now, stall_after),
+                last_observed_slot: self.last_slots.get(&pubkey).copied(),
+                notification_count: self.notification_counts.get(&pubkey).copied().unwrap_or(0),
+            })
+            .collect()
     }
 
     /// Transition Pending entries older than `ttl` to TimedOut. Returns the
@@ -318,20 +489,29 @@ impl SubscriptionLifecycleInner {
     }
 
     fn snapshot(&self, now: std::time::Instant) -> SubscriptionLifecycleSnapshot {
+        const DEFAULT_STALL_AFTER: Duration = Duration::from_secs(15);
         let mut pending = 0usize;
         let mut confirmed = 0usize;
         let mut healthy = 0usize;
+        let mut stalled = 0usize;
+        let mut failed_current = 0usize;
         for (key, (state, _)) in &self.states {
             match state {
                 SubscriptionState::Pending => pending = pending.saturating_add(1),
                 SubscriptionState::Confirmed => {
-                    if self.notified.contains(key) {
+                    if self.derive_feed_state(key, now, DEFAULT_STALL_AFTER)
+                        == AccountFeedState::Stalled
+                    {
+                        stalled = stalled.saturating_add(1);
+                    } else if self.notified.contains(key) {
                         healthy = healthy.saturating_add(1);
                     } else {
                         confirmed = confirmed.saturating_add(1);
                     }
                 }
-                SubscriptionState::Failed | SubscriptionState::TimedOut => {}
+                SubscriptionState::Failed | SubscriptionState::TimedOut => {
+                    failed_current = failed_current.saturating_add(1);
+                }
             }
         }
         SubscriptionLifecycleSnapshot {
@@ -344,6 +524,13 @@ impl SubscriptionLifecycleInner {
             last_notification_age_ms: self
                 .last_notification_at
                 .map(|at| u64::try_from(now.duration_since(at).as_millis()).unwrap_or(u64::MAX)),
+            last_slot_heartbeat_age_ms: self
+                .last_slot_heartbeat_at
+                .map(|at| u64::try_from(now.duration_since(at).as_millis()).unwrap_or(u64::MAX)),
+            session_epoch: self.session_epoch,
+            reconnecting: self.reconnecting,
+            stalled,
+            failed_current,
         }
     }
 
@@ -664,6 +851,15 @@ impl SolanaWebSocketProvider {
     /// zero gauge at sample time stays diagnosable.
     pub fn subscription_lifecycle_snapshot(&self) -> SubscriptionLifecycleSnapshot {
         lifecycle_lock(&self.subscription_lifecycle).snapshot(std::time::Instant::now())
+    }
+
+    /// Per-account subscription registry entries with derived [`AccountFeedState`]
+    /// and local session binding IDs (`wire_subscription_id` is `None` when the
+    /// underlying PubsubClient does not expose raw wire JSON-RPC ids).
+    pub fn subscription_registry_entries(&self) -> Vec<SubscriptionRegistryEntry> {
+        const DEFAULT_STALL_AFTER: Duration = Duration::from_secs(15);
+        lifecycle_lock(&self.subscription_lifecycle)
+            .registry_entries(std::time::Instant::now(), DEFAULT_STALL_AFTER)
     }
 
     /// Transition Pending subscriptions older than the configured ACK
@@ -1098,6 +1294,7 @@ fn run_worker(
                     event_tx.clone(),
                     failure_tx.clone(),
                     Arc::clone(&metrics),
+                    Arc::clone(&subscription_lifecycle),
                     &mut subscription_tasks,
                 )
                 .await?;
@@ -1768,8 +1965,11 @@ fn spawn_account_subscription(
                             };
                             // First notification proves the subscription is
                             // healthy end-to-end (acked AND delivering).
-                            lifecycle_lock(&subscription_lifecycle)
-                                .note_notification(key, std::time::Instant::now());
+                            lifecycle_lock(&subscription_lifecycle).note_notification_with_slot(
+                                key,
+                                notification.context.slot,
+                                std::time::Instant::now(),
+                            );
                             let version = write_version.fetch_add(1, Ordering::Relaxed);
                             let update = map_account_update(
                                 key,
@@ -1862,6 +2062,7 @@ async fn start_slot_subscription(
     event_tx: Sender<ArbResult<FeedEvent>>,
     failure_tx: tokio_mpsc::Sender<String>,
     metrics: Arc<WsMetricsCounters>,
+    subscription_lifecycle: SharedSubscriptionLifecycle,
     tasks: &mut Vec<tokio::task::JoinHandle<()>>,
 ) -> Result<(), String> {
     let (ready_tx, ready_rx) = oneshot::channel();
@@ -1870,6 +2071,8 @@ async fn start_slot_subscription(
             Ok((mut notifications, _unsubscribe)) => {
                 let _ = ready_tx.send(Ok(()));
                 while let Some(notification) = notifications.next().await {
+                    lifecycle_lock(&subscription_lifecycle)
+                        .note_slot_heartbeat(std::time::Instant::now());
                     if event_tx
                         .try_send(Ok(FeedEvent::Slot {
                             slot: notification.slot,
@@ -2364,6 +2567,68 @@ mod ws_resilience_tests {
         assert_eq!(snapshot.healthy_first_notification, 0);
         assert_eq!(snapshot.timed_out_cumulative, 1);
         assert!(lifecycle.is_stalled(start + Duration::from_secs(120), Duration::from_secs(60)));
+        assert_eq!(snapshot.session_epoch, 1);
+        assert!(snapshot.reconnecting);
+    }
+
+    #[test]
+    fn fault_injection_feed_state_distinguishes_static_vs_stalled_and_ack_not_healthy() {
+        let mut lifecycle = SubscriptionLifecycleInner::default();
+        let static_key = Pubkey::new_unique();
+        let active_key = Pubkey::new_unique();
+        let start = std::time::Instant::now();
+        let stall_after = Duration::from_secs(15);
+
+        // ACK alone must NOT promote Confirmed -> Healthy.
+        assert!(lifecycle.record_pending(static_key, start));
+        lifecycle.record_confirmed(static_key, start);
+        assert_eq!(
+            lifecycle.derive_feed_state(&static_key, start + Duration::from_secs(1), stall_after),
+            AccountFeedState::Confirmed
+        );
+
+        // First notification promotes Confirmed -> Healthy.
+        assert!(lifecycle.record_pending(active_key, start));
+        lifecycle.record_confirmed(active_key, start);
+        lifecycle.note_notification_with_slot(active_key, 100, start + Duration::from_secs(1));
+        assert_eq!(
+            lifecycle.derive_feed_state(&active_key, start + Duration::from_secs(2), stall_after),
+            AccountFeedState::Healthy
+        );
+
+        // 20s later WITH live slot heartbeat: static account stays Confirmed (NOT Stalled!).
+        lifecycle.note_slot_heartbeat(start + Duration::from_secs(19));
+        assert_eq!(
+            lifecycle.derive_feed_state(&static_key, start + Duration::from_secs(20), stall_after),
+            AccountFeedState::Confirmed
+        );
+        assert_eq!(
+            lifecycle.derive_feed_state(&active_key, start + Duration::from_secs(20), stall_after),
+            AccountFeedState::Healthy
+        );
+
+        // 50s later with NO slot heartbeat and NO notification: BOTH become Stalled!
+        assert_eq!(
+            lifecycle.derive_feed_state(&static_key, start + Duration::from_secs(50), stall_after),
+            AccountFeedState::Stalled
+        );
+        assert_eq!(
+            lifecycle.derive_feed_state(&active_key, start + Duration::from_secs(50), stall_after),
+            AccountFeedState::Stalled
+        );
+        let snap = lifecycle.snapshot(start + Duration::from_secs(50));
+        assert_eq!(snap.stalled, 2);
+
+        // Disconnect/reconnect transitions to Reconnecting and bumps session_epoch.
+        lifecycle.reset_to_pending(
+            [static_key, active_key].into_iter(),
+            start + Duration::from_secs(51),
+        );
+        assert_eq!(
+            lifecycle.derive_feed_state(&static_key, start + Duration::from_secs(51), stall_after),
+            AccountFeedState::Reconnecting
+        );
+        assert_eq!(lifecycle.session_epoch, 1);
     }
 }
 

@@ -271,9 +271,13 @@ mod discovery;
 mod env;
 mod evaluation;
 mod filter_gate;
+mod immutable_snapshot;
+mod integrity;
 mod kamino;
+mod opportunity_recorder;
 mod pricing;
 mod providers;
+mod recovery;
 mod run;
 mod simulation;
 mod smoke;
@@ -286,9 +290,9 @@ pub use run::run;
 pub use smoke::run_devnet_kamino_probe;
 
 use candidates::{
-    build_candidates, build_global_candidates, count_multi_pool_pairs,
-    prioritize_candidates_with_reserves, route_bottleneck_liquidity_rank, route_kind_for_dexes,
-    two_leg_candidate_identity,
+    build_candidates, build_global_candidates, build_global_candidates_with_accounting,
+    count_multi_pool_pairs, prioritize_candidates_with_reserves, route_bottleneck_liquidity_rank,
+    route_kind_for_dexes, two_leg_candidate_identity,
 };
 #[cfg(test)]
 use candidates::{build_candidates_bounded, prioritize_candidates, route_kind};

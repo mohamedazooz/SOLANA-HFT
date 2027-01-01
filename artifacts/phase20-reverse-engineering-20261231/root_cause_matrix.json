@@ -1,0 +1,156 @@
+{
+  "schema_version": "phase20_root_cause_matrix.v1",
+  "generated_date": "2026-12-31",
+  "primary_executive_conclusion": "NO SINGLE MATH BUG explains zero proven profit; instead, a compounding funnel choke prevents 97%+ of monitored pools from ever being searched, clamps loan sizing to 9 fast / 48 fallback evals with a 0.50% price-impact cap and 25k-100k lamport fixed-fee floor against 0.001 SOL trades, leaves 56.8% of exact quotes fee-cold on first evaluation, and drops ~67% of unique routes before dispatch or to uninitialized tick/bin array PDAs \u2014 on top of genuinely competitive spreads across the 134-143 WSOL-only routes actually inspected in three 120s shadow windows.",
+  "ranked_root_causes": [
+    {
+      "rank": 1,
+      "id": "RC-01",
+      "category": "A_discovery_and_route_construction",
+      "status": "Confirmed bug / severe bottleneck",
+      "priority": "P1",
+      "title": "DFS route enumeration starves 97.1% of monitored pools (9,258 pools -> 265 routes, limit_reached=true)",
+      "evidence": "Phase 19 runB/runC: monitored=9,258 pools (680 multi-pool pairs), discovered=265 routes, unique_pools_considered=270 (2.9%), limit_reached=true. After spot_screen (~50% drop), only 134-143 routes exist (0-1 Raydium-CPMM out of 594, 2 AMMv4, 0 Pump, 0 Orca, 0 DAMM-V1, 0 DLMM-Pro, 1 Kamino reserve).",
+      "affected_functions": [
+        "candidates::build_global_candidates (candidates.rs:166-539)",
+        "RouteGraph::discover_cycles (arb-strategy/src/graph/topology.rs:130-215)"
+      ],
+      "candidate_count_impacted": "8,988 of 9,258 monitored pools never reach spot_screen; >600 multi-pool pairs unsearched",
+      "confidence": "High"
+    },
+    {
+      "rank": 2,
+      "id": "RC-02",
+      "category": "D_sizing_and_constraints",
+      "status": "Confirmed bug",
+      "priority": "P0",
+      "title": "Configured SCAN_MAX_LOAN_SIZE_EVALUATIONS=2048 silently overridden to 9 (fast) / 48 (fallback) + unproven fast-path edge accepted + 50 bps impact cap",
+      "evidence": "tip_convergence.rs:195-235 clamps fallback budget to FAST_SIZING_FALLBACK_BUDGET=48 (36 coarse points across [1_000_000, 3_000_000_000]) and returns early when continuous_model_maximum_proven==false. .env sets MIN_LOAN_AMOUNT=1_000_000 and MAX_PRICE_IMPACT_BPS=50 (vs defaults 2 and 1000). 40/44 (90.9%) Phase 19 exact quotes evaluated at exactly 1_000_000 lamports (0.001 SOL).",
+      "affected_functions": [
+        "optimize_multi_hop_loan_amount_fast_scored_with_impact_limit (tip_convergence.rs:64-235)",
+        "converge_multi_hop_tip_with_sizing_scored_and_impact_limit (tip_convergence.rs:400-455)",
+        "check_price_impact_bps (risk.rs:510-536)"
+      ],
+      "candidate_count_impacted": "40/44 P19 exact quotes at 0.001 SOL; 36/36 evals impact-rejected in runA SOL/USDC",
+      "confidence": "High"
+    },
+    {
+      "rank": 3,
+      "id": "RC-03",
+      "category": "E_fee_oracle_and_cost_floor",
+      "status": "Confirmed bug / operational defect",
+      "priority": "P0",
+      "title": "Lazy fee-key registration causes 56.8% cold misses (25/44); 25k lamport fallback acts as a hard floor even on live low-fee samples",
+      "evidence": "evaluation.rs:1201-1206 calls register_active_route_fee_keys() ONLY during exact quoting, guaranteeing first-time quotes miss cache (runA 6/7 miss, runB 9/19 miss + 3 exp, runC 10/18 miss + 1 exp). pricing.rs:1125-1129 floors live samples <= 25,000 up to 25,000 lamports, creating a 3.0%-10.5% round-trip cost hurdle on 0.001 SOL trades.",
+      "affected_functions": [
+        "evaluate_candidate_inner (evaluation.rs:1201-1206)",
+        "convert_cu_price_micro_lamports_with_cap (pricing.rs:1106-1131)",
+        "schedule_proactive_fee_refreshes (pricing.rs:2403-2530)"
+      ],
+      "candidate_count_impacted": "29/44 P19 exact quotes fee-incomplete (25 miss, 4 expired); 100% of 15 fee-complete quotes charged 25k-100k priority fee",
+      "confidence": "High"
+    },
+    {
+      "rank": 4,
+      "id": "RC-04",
+      "category": "B_ws_snapshot_recovery_scheduler",
+      "status": "Confirmed bug",
+      "priority": "P0",
+      "title": "quote_result_freshness_with_certification accepts arbitrarily stale certified snapshots; optional accounts bypass certification",
+      "evidence": "quote_workers.rs:465-486 returns CertifiedImmutableSnapshot without checking result_quote_slot > latest_update_slot, clearing dirty_routes. evaluation.rs:932-940, 999 excludes optional keys (expanded BinArray/TickArray) from cert_required_keys. immutable_snapshot.rs:156-157 sets require_healthy_subscription=false and require_known_integrity=false.",
+      "affected_functions": [
+        "quote_result_freshness_with_certification (quote_workers.rs:465-486)",
+        "CaptureContext::from_live (immutable_snapshot.rs:149-162)",
+        "evaluate_candidate_inner (evaluation.rs:932-943)"
+      ],
+      "candidate_count_impacted": "All 129 certified spans in Phase 19 (unbounded staleness acceptance risk)",
+      "confidence": "High"
+    },
+    {
+      "rank": 5,
+      "id": "RC-05",
+      "category": "B_ws_snapshot_recovery_scheduler",
+      "status": "Confirmed defect",
+      "priority": "P1",
+      "title": "Missing/uninitialized tick & bin array PDAs cause 71/88 (80.7%) stale discards and 26/103 exact-quote rejections; no pre-screen on pool init",
+      "evidence": "Phase 19 runB/C expired: snapshot_missing_account=26+42 (+3 in runA = 71/88). exact_quote_rejected: snapshot_missing_account=13+13=26. evaluation.rs:849,896 collapses all missing keys to MissingUnknownAccount; recovery.rs permit dedup unique_new discarded at evaluation.rs:856-866.",
+      "affected_functions": [
+        "evaluate_candidate_inner (evaluation.rs:849-896)",
+        "try_acquire_recovery_permit (recovery.rs:275-327)",
+        "negative_cache::record_absence (recovery.rs:640-680)"
+      ],
+      "candidate_count_impacted": "71 expired + 26 rejected in Phase 19",
+      "confidence": "High"
+    },
+    {
+      "rank": 6,
+      "id": "RC-06",
+      "category": "B_scheduler_starvation_and_bugs",
+      "status": "Confirmed bug",
+      "priority": "P1",
+      "title": "Scheduler stale HeapEntry penalty, penalty never cleared on WS update, lifetime hop budget, requeue leak, and 61-67% routes never dispatched",
+      "evidence": "Phase 19 unique routes never dispatched: runA 22/43 (51.2%), runB 75/122 (61.5%), runC 82/123 (66.7%). scheduler.rs:140-165 stores stale failure_penalty inside HeapEntry without re-heapifying; clear_route_failure_penalty only called when gross_profit_raw is non-null (entry.rs:2809); requeue leaks served/dispatched_2hop/3hop counters (scheduler.rs:711-760).",
+      "affected_functions": [
+        "QuoteScheduler::enqueue/pop_next/requeue (scheduler.rs:341-760)",
+        "note_route_failure_penalty / clear_route_failure_penalty (scheduler.rs:455-465)"
+      ],
+      "candidate_count_impacted": "179/288 unique route appearances in P19 never dispatched",
+      "confidence": "High"
+    },
+    {
+      "rank": 7,
+      "id": "RC-07",
+      "category": "C_quote_math_and_adapter_bugs",
+      "status": "Confirmed bugs (mostly latent/edge in P19)",
+      "priority": "P0/P1",
+      "title": "Adapter defects: CLMM partial fill masking & unchecked AmmConfig disc/fee; CPMM 0-fee div-by-zero; AMMv4 vault hygiene; Pump.fun fee double-count & Token-2022 fail-open",
+      "evidence": "clmm.rs:1199 + swap.rs:340; pool_state.rs:326-352; cpmm.rs:229-236; arb-raydium-amm-v4/src/lib.rs:202-227; arb-pump/src/lib.rs:514-565, 956-976.",
+      "candidate_count_impacted": "0 proven distortion in P19 completed WSOL quotes (Pump has 0 pools; CPMM has 0-1 routes; CLMM partial fill hits only at MIN/MAX_SQRT_PRICE); high risk if activated",
+      "confidence": "High"
+    },
+    {
+      "rank": 8,
+      "id": "RC-08",
+      "category": "P2_observability_and_replay_bugs",
+      "status": "Confirmed bug",
+      "priority": "P2",
+      "title": "OpportunityRecorder key mismatches & opportunity_id join mismatch break forensic replay",
+      "evidence": "entry.rs:2896-2948 reads optimal_loan_raw (actual optimal_loan_amount_raw), amount_out_raw (actual output_raw), price_impact_bps (actual max_price_impact_bps/route_price_impact_bps), total_costs_lamports (actual fee_snapshot.total_lamports). entry.rs:3637 vs 2832 produces 0/44 opportunity_id overlap between CandidateDispatched and ExactQuoteCompleted. Phase 19 report compared best_gross (Run A, incomplete) vs best_net (Run C, complete).",
+      "affected_functions": [
+        "run quote harvest & dispatch recording (entry.rs:2813-2955, 3455-3655)",
+        "ExactQuoteSpanGuard call sites (evaluation.rs:1168, 1187, 2356-2361)"
+      ],
+      "candidate_count_impacted": "44/44 P19 exact quotes missing exact_output_raw and unjoinable by opportunity_id",
+      "confidence": "High"
+    },
+    {
+      "rank": 9,
+      "id": "RC-09",
+      "category": "G_missing_protocol_coverage",
+      "status": "Confirmed coverage gap",
+      "priority": "P1",
+      "title": "Missing Orca Whirlpool CLMM and PumpSwap AMM adapters; zero non-WSOL loan mints; zero DAMM-V1/DLMM-Pro/Pump/Stable pools in targeted inventory",
+      "evidence": "No crates for Orca Whirlpool or PumpSwap AMM (pAMMBay6...). targeted inventory contains only 5 DEXs (AMMv4=2). kamino_loanable_mints=1 (WSOL only; 8 reserves collapsed to 1 Pareto reserve).",
+      "affected_functions": [
+        "load_targeted_inventory",
+        "filter_pareto_reserves_per_mint (candidates.rs:573-616)"
+      ],
+      "candidate_count_impacted": "Major mainnet liquidity venues completely invisible",
+      "confidence": "High"
+    },
+    {
+      "rank": 10,
+      "id": "RC-10",
+      "category": "F_genuine_market_conditions",
+      "status": "Likely / Insufficient evidence for global conclusion",
+      "priority": "N/A",
+      "title": "On the narrow 134-143 WSOL-only routes actually evaluated during three 120s shadow windows, all 44 completed quotes were genuinely gross-negative (-164 to -685,139 lamports)",
+      "evidence": "Across the 15 fee-complete exact quotes in Phase 19, gross ranged -292 to -684,458 lamports and net matched gross - base - priority - jito_tip with 0 mismatches. Three 120s windows over 2.9% of monitored pools cannot establish that mainnet lacks profitable arbitrage.",
+      "affected_functions": [
+        "Market state (external)"
+      ],
+      "candidate_count_impacted": "44/44 completed P19 exact quotes",
+      "confidence": "Medium (valid for the 44 quotes; insufficient for mainnet-wide claim)"
+    }
+  ]
+}

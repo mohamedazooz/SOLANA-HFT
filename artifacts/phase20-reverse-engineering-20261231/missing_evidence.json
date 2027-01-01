@@ -1,0 +1,71 @@
+{
+  "schema_gaps": [
+    {
+      "field": "exact_output_raw",
+      "where": "opportunity_events.jsonl (exact_quote_completed)",
+      "reason": "entry.rs:2919 queries result.evaluation.get(\"amount_out_raw\"), which is absent/null in recorded events (44/44 missing in Phase 19, 105/105 missing in Phase 18). Cannot independently re-verify out(t) - t = gross_profit_raw from JSONL alone."
+    },
+    {
+      "field": "token_path",
+      "where": "opportunity_events.jsonl",
+      "reason": "entry.rs always writes token_path: Vec::new() for every emitted event."
+    },
+    {
+      "field": "snapshot_captured / snapshot_certified events",
+      "where": "opportunity_events.jsonl",
+      "reason": "No distinct snapshot_captured or snapshot_certified event kind is emitted; certification is only observable in aggregate phase8_immutable_snapshot_metrics."
+    },
+    {
+      "field": "per_hop_quotes & per_hop_price_impact_bps",
+      "where": "opportunity_events.jsonl",
+      "reason": "Hop-level input/output, pool fee paid, and per-hop price_impact_bps are not recorded in opportunity_events.jsonl."
+    },
+    {
+      "field": "fee_oracle_cache_key_hash / fee_sample_age_ms / fee_source",
+      "where": "opportunity_events.jsonl FeeBreakdownRecord",
+      "reason": "Cannot correlate which exact writable key set or provider response produced each priority_fee_lamports value."
+    },
+    {
+      "field": "optimizer_points_evaluated & loan_grid_curve",
+      "where": "opportunity_events.jsonl",
+      "reason": "Only the single winning/best loan amount is emitted; cannot confirm from JSONL alone whether higher loan sizes were evaluated and rejected for price impact or lower profit."
+    },
+    {
+      "field": "scheduler_sweep expired route opportunity_id",
+      "where": "entry.rs:3544",
+      "reason": "sweep_expired emits opportunity_id using current route_revision and snapshot_slot=None instead of the expired task's original revision."
+    }
+  ],
+  "lifecycle_join_gaps": [
+    {
+      "gap": "candidate_dispatched -> exact_quote_completed opportunity_id mismatch",
+      "evidence": "In Phase 19, opp_id overlap disp&eq = 0/44 across all 3 runs because entry.rs:3637 calls compute_opportunity_id(&route_id, Some(dispatch_revision), None) while entry.rs:2832 calls compute_opportunity_id(&route_id, Some(result.revision), snap_slot)."
+    },
+    {
+      "gap": "route_id missing pre-scheduler stages",
+      "evidence": "No events emitted for candidate_discovered, spot_screen_passed, or spot_screen_rejected in JSONL."
+    },
+    {
+      "gap": "Phase 18 lacks enqueue/dispatch events",
+      "evidence": "Phase 18 emitted only terminal events (483 total), so queue-to-dispatch lifecycle cannot be replayed for Phase 18."
+    },
+    {
+      "gap": "PopOutcome::Expired / Obsolete silent in JSONL",
+      "evidence": "entry.rs:3591-3606 does not emit OpportunityExpired or stale event when pop_next returns Expired or Obsolete (only sweep_expired and harvest stale emit OpportunityExpired)."
+    }
+  ],
+  "profit_reconstruction_gaps": [
+    {
+      "gap": "amount_out_raw absent from exact_quote_completed events",
+      "impact": "Prevents closed-form out(t) - t - flash_fee verification from JSONL alone."
+    },
+    {
+      "gap": "candidate_input_raw and optimized_loan_raw collapse to same field",
+      "evidence": "entry.rs:2912 reads loan_amount_raw; entry.rs:2916 reads optimal_loan_raw.or_else(loan_amount_raw); in 100% of recorded Phase 18/19 quotes optimal_loan_raw is null in report.json so both record loan_amount_raw."
+    },
+    {
+      "gap": "Missing market counterfactual data",
+      "impact": "Three 120s windows over 134-143 WSOL-only routes with MAX_SLOT_SKEW=0 cannot prove absence of profitable opportunities on Solana mainnet."
+    }
+  ]
+}

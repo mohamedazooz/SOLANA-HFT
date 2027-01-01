@@ -1,0 +1,134 @@
+﻿cargo : note: did not finalize incremental compilation session directory `\\?\C:\Users\azoozz\Projects\SOLANA-HFT\targe
+t\debug\incremental\arb_strategy-311xask5qu293\s-hpklbbauar-15zus6e-working`: The process cannot access the file
+because it is being used by another process. (os error 32)
+At line:1 char:261
++ ... STEXITCODE; cargo clippy --workspace --all-targets -- -D warnings 2>& ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (note: did not f.... (os error 32):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+
+  |
+  = help: the next build will not be able to reuse work from this compilation
+
+note: did not finalize incremental compilation session directory
+`\\?\C:\Users\azoozz\Projects\SOLANA-HFT\target\debug\incremental\arb_tx-348671m8snbl0\s-hpklbc3dfi-132lmnd-working`:
+The process cannot access the file because it is being used by another process. (os error 32)
+  |
+  = help: the next build will not be able to reuse work from this compilation
+
+note: did not finalize incremental compilation session directory `\\?\C:\Users\azoozz\Projects\SOLANA-HFT\target\debug\
+incremental\arb_raydium-1pp3yvsfo35hx\s-hpklbbi41a-167lh1z-working`: The process cannot access the file because it is
+being used by another process. (os error 32)
+  |
+  = help: the next build will not be able to reuse work from this compilation
+
+    Checking bot v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\apps\bot)
+note: did not finalize incremental compilation session directory `\\?\C:\Users\azoozz\Projects\SOLANA-HFT\target\debug\
+incremental\devnet_ata_setup-3o5ga53gwsb7b\s-hpknf12ink-1f3loi5-working`: The process cannot access the file because
+it is being used by another process. (os error 32)
+  |
+  = help: the next build will not be able to reuse work from this compilation
+
+note: did not finalize incremental compilation session directory `\\?\C:\Users\azoozz\Projects\SOLANA-HFT\target\debug\
+incremental\borrow_sizing_differential-1qdm632cawh7z\s-hpklbc610q-0noajv2-working`: The process cannot access the file
+because it is being used by another process. (os error 32)
+  |
+  = help: the next build will not be able to reuse work from this compilation
+
+note: did not finalize incremental compilation session directory `\\?\C:\Users\azoozz\Projects\SOLANA-HFT\target\debug\
+incremental\composition-19um3n4k2tysi\s-hpklbcyfs0-0wlu71h-working`: The process cannot access the file because it is
+being used by another process. (os error 32)
+  |
+  = help: the next build will not be able to reuse work from this compilation
+
+note: did not finalize incremental compilation session directory `\\?\C:\Users\azoozz\Projects\SOLANA-HFT\target\debug\
+incremental\raydium_tx_simulation-2r4oqpkvscmdw\s-hpknf12dbi-01z8fer-working`: The process cannot access the file
+because it is being used by another process. (os error 32)
+  |
+  = help: the next build will not be able to reuse work from this compilation
+
+note: did not finalize incremental compilation session directory `\\?\C:\Users\azoozz\Projects\SOLANA-HFT\target\debug\
+incremental\ws_probe-0klcmwm9wtt8h\s-hpknf27b8r-0ma1e5f-working`: The process cannot access the file because it is
+being used by another process. (os error 32)
+  |
+  = help: the next build will not be able to reuse work from this compilation
+
+note: did not finalize incremental compilation session directory
+`\\?\C:\Users\azoozz\Projects\SOLANA-HFT\target\debug\incremental\scan-0wswfaaxdm454\s-hpknf1244m-1i9qid0-working`:
+The process cannot access the file because it is being used by another process. (os error 32)
+  |
+  = help: the next build will not be able to reuse work from this compilation
+
+note: did not finalize incremental compilation session directory `\\?\C:\Users\azoozz\Projects\SOLANA-HFT\target\debug\
+incremental\raydium_ws_requote-1hr2fgpws62u5\s-hpknf1lhs8-1nhfbew-working`: The process cannot access the file because
+it is being used by another process. (os error 32)
+  |
+  = help: the next build will not be able to reuse work from this compilation
+
+note: did not finalize incremental compilation session directory `\\?\C:\Users\azoozz\Projects\SOLANA-HFT\target\debug\
+incremental\notifier-2d0skuiikrbaw\s-hpknf2jhka-0pzh64z-working`: The process cannot access the file because it is
+being used by another process. (os error 32)
+  |
+  = help: the next build will not be able to reuse work from this compilation
+
+note: did not finalize incremental compilation session directory `\\?\C:\Users\azoozz\Projects\SOLANA-HFT\target\debug\
+incremental\notifier-0oc9l3e5adwqy\s-hpknf124vv-0jeizl7-working`: The process cannot access the file because it is
+being used by another process. (os error 32)
+  |
+  = help: the next build will not be able to reuse work from this compilation
+
+note: did not finalize incremental compilation session directory
+`\\?\C:\Users\azoozz\Projects\SOLANA-HFT\target\debug\incremental\compose-3tjx7ohbwxgzj\s-hpklbcs6r1-1x5m5h6-working`:
+The process cannot access the file because it is being used by another process. (os error 32)
+  |
+  = help: the next build will not be able to reuse work from this compilation
+
+note: did not finalize incremental compilation session directory `\\?\C:\Users\azoozz\Projects\SOLANA-HFT\target\debug\
+incremental\two_pool_dlmm-09aviubatz4za\s-hpklbcv6ww-1yfbabr-working`: The process cannot access the file because it
+is being used by another process. (os error 32)
+  |
+  = help: the next build will not be able to reuse work from this compilation
+
+note: did not finalize incremental compilation session directory
+`\\?\C:\Users\azoozz\Projects\SOLANA-HFT\target\debug\incremental\arb_tx-0ae9be73w3014\s-hpklbcr2ia-0vcjg8e-working`:
+The process cannot access the file because it is being used by another process. (os error 32)
+  |
+  = help: the next build will not be able to reuse work from this compilation
+
+note: did not finalize incremental compilation session directory `\\?\C:\Users\azoozz\Projects\SOLANA-HFT\target\debug\
+incremental\pipeline_bench-0tglxbdf00eo3\s-hpknezbzep-0bxj4k3-working`: The process cannot access the file because it
+is being used by another process. (os error 32)
+  |
+  = help: the next build will not be able to reuse work from this compilation
+
+note: did not finalize incremental compilation session directory `\\?\C:\Users\azoozz\Projects\SOLANA-HFT\target\debug\
+incremental\arb_meteora_dlmm-09tb0sqo8z32u\s-hpklbdxw0m-0vskxyk-working`: The process cannot access the file because
+it is being used by another process. (os error 32)
+  |
+  = help: the next build will not be able to reuse work from this compilation
+
+note: did not finalize incremental compilation session directory `\\?\C:\Users\azoozz\Projects\SOLANA-HFT\target\debug\
+incremental\arb_raydium-27w8akxhsnc40\s-hpklbdvpmp-0uqxvs0-working`: The process cannot access the file because it is
+being used by another process. (os error 32)
+  |
+  = help: the next build will not be able to reuse work from this compilation
+
+note: did not finalize incremental compilation session directory `\\?\C:\Users\azoozz\Projects\SOLANA-HFT\target\debug\
+incremental\arb_damm_v2-3k7ol98ekvpa4\s-hpklbeprfo-0x58nux-working`: The process cannot access the file because it is
+being used by another process. (os error 32)
+  |
+  = help: the next build will not be able to reuse work from this compilation
+
+note: did not finalize incremental compilation session directory `\\?\C:\Users\azoozz\Projects\SOLANA-HFT\target\debug\
+incremental\arb_config-000itwksbw7zf\s-hpklbas158-1e1df3z-working`: The process cannot access the file because it is
+being used by another process. (os error 32)
+  |
+  = help: the next build will not be able to reuse work from this compilation
+
+note: did not finalize incremental compilation session directory `\\?\C:\Users\azoozz\Projects\SOLANA-HFT\target\debug\
+incremental\arb_errors-0e2gelpb1mljo\s-hpklbao8rl-0laa06m-working`: The process cannot access the file because it is
+being used by another process. (os error 32)
+  |
+  = help: the next build will not be able to reuse work from this compilation
+
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 10.53s

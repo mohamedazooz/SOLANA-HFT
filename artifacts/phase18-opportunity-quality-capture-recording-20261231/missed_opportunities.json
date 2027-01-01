@@ -1,0 +1,26 @@
+{
+  "runA-curated": {
+    "classifications": {
+      "disappeared_before_quote": 8,
+      "incomplete_market_data": 19,
+      "unverifiable": 27
+    },
+    "unverifiable_never_counted_as_profit": true
+  },
+  "runB-targeted": {
+    "classifications": {
+      "disappeared_before_quote": 65,
+      "incomplete_market_data": 51,
+      "unverifiable": 133
+    },
+    "unverifiable_never_counted_as_profit": true
+  },
+  "runC-targeted": {
+    "classifications": {
+      "disappeared_before_quote": 41,
+      "incomplete_market_data": 35,
+      "unverifiable": 104
+    },
+    "unverifiable_never_counted_as_profit": true
+  }
+}

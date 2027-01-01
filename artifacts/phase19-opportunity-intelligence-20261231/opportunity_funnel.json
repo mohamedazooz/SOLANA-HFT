@@ -1,0 +1,119 @@
+{
+  "runA-curated": {
+    "monitored_pools": 140,
+    "candidates_discovered": 44,
+    "discovered_by_hop": {
+      "2_hop": {
+        "discovered": 42
+      },
+      "3_hop": {
+        "discovered": 2
+      }
+    },
+    "harvested": null,
+    "accepted": null,
+    "stale_discarded": null,
+    "exact_quotes_completed": 7,
+    "guard_captured": null,
+    "guard_certified": null,
+    "guard_eq_started": null,
+    "guard_eq_completed": null,
+    "two_hop_certified": null,
+    "three_hop_certified": null,
+    "scheduler_enqueued_by_hop": {
+      "2_hop": 85,
+      "3_hop": 2
+    },
+    "scheduler_consumed_by_hop": {
+      "2_hop": 30,
+      "3_hop": 2
+    },
+    "scheduler_borrowed_by_hop": {
+      "2_hop": 26,
+      "3_hop": 2
+    },
+    "fee_complete_exact_quotes": 1,
+    "fee_incomplete_exact_quotes": 6,
+    "gross_positive": 0,
+    "net_positive": 0,
+    "qualified": 0
+  },
+  "runB-targeted": {
+    "monitored_pools": 9258,
+    "candidates_discovered": 143,
+    "discovered_by_hop": {
+      "2_hop": {
+        "discovered": 136
+      },
+      "3_hop": {
+        "discovered": 7
+      }
+    },
+    "harvested": null,
+    "accepted": null,
+    "stale_discarded": null,
+    "exact_quotes_completed": 19,
+    "guard_captured": null,
+    "guard_certified": null,
+    "guard_eq_started": null,
+    "guard_eq_completed": null,
+    "two_hop_certified": null,
+    "three_hop_certified": null,
+    "scheduler_enqueued_by_hop": {
+      "2_hop": 624,
+      "3_hop": 16
+    },
+    "scheduler_consumed_by_hop": {
+      "2_hop": 108,
+      "3_hop": 3
+    },
+    "scheduler_borrowed_by_hop": {
+      "2_hop": 108,
+      "3_hop": 0
+    },
+    "fee_complete_exact_quotes": 7,
+    "fee_incomplete_exact_quotes": 12,
+    "gross_positive": 0,
+    "net_positive": 0,
+    "qualified": 0
+  },
+  "runC-targeted": {
+    "monitored_pools": 9258,
+    "candidates_discovered": 134,
+    "discovered_by_hop": {
+      "2_hop": {
+        "discovered": 127
+      },
+      "3_hop": {
+        "discovered": 7
+      }
+    },
+    "harvested": null,
+    "accepted": null,
+    "stale_discarded": null,
+    "exact_quotes_completed": 18,
+    "guard_captured": null,
+    "guard_certified": null,
+    "guard_eq_started": null,
+    "guard_eq_completed": null,
+    "two_hop_certified": null,
+    "three_hop_certified": null,
+    "scheduler_enqueued_by_hop": {
+      "2_hop": 534,
+      "3_hop": 8
+    },
+    "scheduler_consumed_by_hop": {
+      "2_hop": 98,
+      "3_hop": 2
+    },
+    "scheduler_borrowed_by_hop": {
+      "2_hop": 98,
+      "3_hop": 0
+    },
+    "fee_complete_exact_quotes": 7,
+    "fee_incomplete_exact_quotes": 11,
+    "gross_positive": 0,
+    "net_positive": 0,
+    "qualified": 0
+  }
+}

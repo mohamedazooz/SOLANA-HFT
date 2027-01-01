@@ -719,6 +719,49 @@ fn global_route_builder_follows_singleton_intermediate_pools_for_non_wsol_loans(
 }
 
 #[test]
+fn phase21_global_builder_covers_all_pairs_before_budget_saturates() {
+    // Phase 21 regression (RC-01): with three intermediate mints and a
+    // two-hop budget of 4, the fair builder must cover every pair instead
+    // of spending the budget on the first pair's pools.
+    let loan_mint = Pubkey::new_unique();
+    let mids = [
+        Pubkey::new_unique(),
+        Pubkey::new_unique(),
+        Pubkey::new_unique(),
+    ];
+    let flash_reserve = Pubkey::new_unique();
+    let reserve = LoanReserve {
+        key: flash_reserve,
+        mint: loan_mint,
+        flash_fee_sf: 1,
+        available_liquidity: 10_000_000,
+        price_fresh: true,
+    };
+    let mut pools = Vec::new();
+    for mid in &mids {
+        for _ in 0..3 {
+            pools.push(pool(Pubkey::new_unique(), loan_mint, *mid, "Meteora-DLMM"));
+        }
+    }
+    let (candidates, _limit_reached, accounting) = build_global_candidates_with_accounting(
+        &pools,
+        &HashMap::from([(flash_reserve, reserve)]),
+        Some(Pubkey::new_unique()),
+        2,
+        4,
+        4,
+    );
+    assert_eq!(accounting.pools_input, 9);
+    assert_eq!(accounting.pools_in_graph, 9);
+    assert_eq!(accounting.pairs_in_graph, 3);
+    assert_eq!(accounting.routes_2hop_raw, 4);
+    let distinct_mids: std::collections::HashSet<Pubkey> =
+        candidates.iter().map(|c| c.mid_mint).collect();
+    assert_eq!(distinct_mids.len(), 3, "candidates: {candidates:?}");
+    assert_eq!(accounting.routes_per_first_pair.len(), 3);
+}
+
+#[test]
 fn global_route_builder_rejects_single_dex_three_hop_cycles() {
     // Hop-tier selectivity: a 3-hop cycle entirely on one DEX is not
     // admitted at generation (dominated by the direct two-hop cycle on

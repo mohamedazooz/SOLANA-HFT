@@ -22,6 +22,10 @@ pub(super) enum CandidatePhase {
     Validated,
     /// Accepted by the quote scheduler, awaiting dispatch to a worker.
     Queued,
+    /// Immutable snapshot captured from the live WS store or coherent read.
+    SnapshotCaptured,
+    /// Immutable snapshot passed integrity/freshness/coherence certification.
+    SnapshotCertified,
     /// Exact quote completed and accepted for the current revision.
     ExactQuoted,
     /// Accepted evaluation reached a non-quote rejection status.
@@ -56,6 +60,8 @@ impl CandidatePhase {
             CandidatePhase::Discovered => "discovered",
             CandidatePhase::Validated => "validated",
             CandidatePhase::Queued => "queued",
+            CandidatePhase::SnapshotCaptured => "snapshot_captured",
+            CandidatePhase::SnapshotCertified => "snapshot_certified",
             CandidatePhase::ExactQuoted => "exact_quoted",
             CandidatePhase::Rejected => "rejected",
             CandidatePhase::Stale => "stale",
@@ -67,10 +73,12 @@ impl CandidatePhase {
     }
 }
 
-const ALL_PHASES: [CandidatePhase; 10] = [
+const ALL_PHASES: [CandidatePhase; 12] = [
     CandidatePhase::Discovered,
     CandidatePhase::Validated,
     CandidatePhase::Queued,
+    CandidatePhase::SnapshotCaptured,
+    CandidatePhase::SnapshotCertified,
     CandidatePhase::ExactQuoted,
     CandidatePhase::Rejected,
     CandidatePhase::Stale,
@@ -149,6 +157,14 @@ impl CandidateLifecycle {
 
     pub(super) fn note_queued(&mut self, route_index: usize) {
         self.transition(route_index, CandidatePhase::Queued);
+    }
+
+    pub(super) fn note_snapshot_captured(&mut self, route_index: usize) {
+        self.transition(route_index, CandidatePhase::SnapshotCaptured);
+    }
+
+    pub(super) fn note_snapshot_certified(&mut self, route_index: usize) {
+        self.transition(route_index, CandidatePhase::SnapshotCertified);
     }
 
     pub(super) fn note_deferred(&mut self, route_index: usize) {
@@ -301,6 +317,8 @@ mod tests {
         }
         lifecycle.note_validated(0);
         lifecycle.note_queued(0);
+        lifecycle.note_snapshot_captured(0);
+        lifecycle.note_snapshot_certified(0);
         lifecycle.note_phase(0, CandidatePhase::ExactQuoted);
         lifecycle.note_deferred(1);
         lifecycle.note_validated(2);
@@ -432,6 +450,8 @@ pub(super) struct HarvestLifecycleAccounting {
     pub duplicate_completion_detected: u64,
     pub invalid_transition_detected: u64,
     pub terminal_reasons: BTreeMap<String, u64>,
+    pub stale_discard_reasons: BTreeMap<String, u64>,
+    pub fee_incomplete_reasons: BTreeMap<String, u64>,
     active_dispatches: HashSet<(usize, u64)>,
     completed_dispatches: HashSet<(usize, u64)>,
 }
@@ -447,7 +467,17 @@ impl HarvestLifecycleAccounting {
         self.queue_expired = self.queue_expired.saturating_add(1);
     }
 
+    #[allow(dead_code)]
     pub(super) fn note_harvested_stale(&mut self, route_index: usize, revision: u64) {
+        self.note_harvested_stale_with_reason(route_index, revision, "revision_advanced");
+    }
+
+    pub(super) fn note_harvested_stale_with_reason(
+        &mut self,
+        route_index: usize,
+        revision: u64,
+        reason_code: &str,
+    ) {
         self.harvested = self.harvested.saturating_add(1);
         self.stale_discarded = self.stale_discarded.saturating_add(1);
         if !self.active_dispatches.remove(&(route_index, revision)) {
@@ -463,6 +493,15 @@ impl HarvestLifecycleAccounting {
         *self
             .terminal_reasons
             .entry("stale_discarded".to_string())
+            .or_default() += 1;
+        let bucket = if reason_code.is_empty() {
+            "revision_advanced"
+        } else {
+            reason_code
+        };
+        *self
+            .stale_discard_reasons
+            .entry(bucket.to_string())
             .or_default() += 1;
     }
 
@@ -528,6 +567,32 @@ impl HarvestLifecycleAccounting {
                 .terminal_reasons
                 .entry("fee_incomplete".to_string())
                 .or_default() += 1;
+            if let Some(reasons) = evaluation
+                .get("typed_costs_incomplete_reasons")
+                .and_then(Value::as_array)
+            {
+                let mut recorded = false;
+                for r in reasons.iter().filter_map(Value::as_str) {
+                    if !r.is_empty() {
+                        *self
+                            .fee_incomplete_reasons
+                            .entry(r.to_string())
+                            .or_default() += 1;
+                        recorded = true;
+                    }
+                }
+                if !recorded {
+                    *self
+                        .fee_incomplete_reasons
+                        .entry("unknown_fee_incomplete".to_string())
+                        .or_default() += 1;
+                }
+            } else {
+                *self
+                    .fee_incomplete_reasons
+                    .entry("unknown_fee_incomplete".to_string())
+                    .or_default() += 1;
+            }
         } else if net_opt.unwrap_or(0) > 0 {
             self.net_positive = self.net_positive.saturating_add(1);
             *self
@@ -587,6 +652,8 @@ impl HarvestLifecycleAccounting {
             "invalid_transition_detected": self.invalid_transition_detected,
             "accounting_invariant_holds": self.invariant_holds(lifecycle_valid),
             "terminal_reasons": self.terminal_reasons,
+            "stale_discard_reasons": self.stale_discard_reasons,
+            "fee_incomplete_reasons": self.fee_incomplete_reasons,
         })
     }
 }
@@ -655,5 +722,27 @@ mod phase5_harvest_accounting_tests {
         h2.note_harvested_stale(9, 1);
         assert_eq!(h2.invalid_transition_detected, 1);
         assert!(!h2.invariant_holds(true));
+    }
+
+    #[test]
+    fn phase15_harvest_accounting_tracks_stale_and_fee_incomplete_reasons() {
+        let mut h = HarvestLifecycleAccounting::default();
+        h.note_dispatched(0, 1);
+        h.note_harvested_stale_with_reason(0, 1, "snapshot_missing_account");
+        h.note_dispatched(1, 1);
+        h.note_harvested_accepted(
+            1,
+            1,
+            &serde_json::json!({
+                "status": "quoted",
+                "gross_profit_in_loan_mint_raw": "-221",
+                "costs_complete": false,
+                "typed_costs_incomplete_reasons": ["priority_fee_cache_miss"]
+            }),
+        );
+        assert!(h.invariant_holds(true));
+        let sum = h.summary(2, 2, 0, true);
+        assert_eq!(sum["stale_discard_reasons"]["snapshot_missing_account"], 1);
+        assert_eq!(sum["fee_incomplete_reasons"]["priority_fee_cache_miss"], 1);
     }
 }

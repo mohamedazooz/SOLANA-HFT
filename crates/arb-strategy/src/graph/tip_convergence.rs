@@ -131,7 +131,23 @@ where
                 let mut min_profitable: Option<u64> = None;
                 let mut max_profitable: Option<u64> = None;
                 let mut max_safe = 0u64;
-                for amount in crate::optimizer::neighbor_amounts(root, lo, hi) {
+                let mut best_origin: &'static str = "analytical_neighbor";
+                // Phase 21: always probe the domain boundaries alongside the
+                // analytical neighbors. Interior optima are not guaranteed
+                // (tick/bin/fee-tier discontinuities), and the boundary
+                // candidates cost at most two extra exact quotes.
+                let mut probe_amounts: Vec<(u64, &'static str)> =
+                    crate::optimizer::neighbor_amounts(root, lo, hi)
+                        .into_iter()
+                        .map(|amount| (amount, "analytical_neighbor"))
+                        .collect();
+                if !probe_amounts.iter().any(|(amount, _)| *amount == lo) {
+                    probe_amounts.push((lo, "boundary_min"));
+                }
+                if !probe_amounts.iter().any(|(amount, _)| *amount == hi) {
+                    probe_amounts.push((hi, "boundary_max"));
+                }
+                for (amount, origin) in probe_amounts {
                     let plan = match evaluate_multi_hop_route_validated(
                         route,
                         flash_source,
@@ -194,10 +210,15 @@ where
                     };
                     if better {
                         best_key = Some(key);
+                        best_origin = origin;
                         best_plan = Some(plan);
                     }
                 }
-                if let Some(plan) = best_plan {
+                // RC-02: only a proven analytical maximum may terminate the
+                // search after the 9 neighbor probes. An unproven (partial
+                // coverage) root must fall through to the bounded fallback
+                // search below instead of accepting its edge as the peak.
+                if let Some(plan) = best_plan.filter(|_| sizing.continuous_model_maximum_proven) {
                     let (_, scored_net_profit) = score(&plan);
                     return Ok(MultiHopSizingReport {
                         plan,
@@ -211,9 +232,11 @@ where
                         price_impact_unknown,
                         analytical_seed: Some(root),
                         continuous_model_maximum_proven: sizing.continuous_model_maximum_proven,
-                        evaluation_budget: crate::optimizer::FAST_SIZING_MAX_QUOTES,
+                        evaluation_budget: evaluated.saturating_add(infeasible),
                         evaluation_budget_exhausted: false,
                         boundaries_complete: false,
+                        analytical_curve_segments: sizing.curve_segments,
+                        selection_reason: best_origin,
                     });
                 }
             }
@@ -222,7 +245,7 @@ where
     let fallback_budget = if max_candidates == 0 {
         crate::optimizer::FAST_SIZING_FALLBACK_BUDGET
     } else {
-        max_candidates.clamp(1, crate::optimizer::FAST_SIZING_FALLBACK_BUDGET)
+        max_candidates.clamp(1, crate::optimizer::FAST_SIZING_FALLBACK_MAX_BUDGET)
     };
     optimize_multi_hop_loan_amount_scored_with_impact_limit(
         route,
@@ -454,7 +477,7 @@ where
         price_impact_rejected: sizing.price_impact_rejected,
         price_impact_unknown: sizing.price_impact_unknown,
         passes,
-        analytical_curve_segments: 0,
+        analytical_curve_segments: sizing.analytical_curve_segments,
         analytical_seed: sizing.analytical_seed,
         continuous_model_maximum_proven: sizing.continuous_model_maximum_proven,
         evaluation_budget: sizing.evaluation_budget,

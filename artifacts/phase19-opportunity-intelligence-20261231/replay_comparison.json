@@ -1,0 +1,205 @@
+{
+  "runA-curated": {
+    "recorder_summary": {
+      "degraded": false,
+      "dropped_disconnected": 0,
+      "dropped_full": 0,
+      "dropped_total": 0,
+      "enabled": true,
+      "enqueued": 654,
+      "output_path": "artifacts\\phase19-opportunity-intelligence-20261231\\runA-curated-opportunity_events.jsonl",
+      "queue_capacity": 16384,
+      "schema_version": "opportunity_event.v1",
+      "write_errors": 0,
+      "written": 654
+    },
+    "replay_report": {
+      "by_hop_count": {
+        "2": 586,
+        "3": 2
+      },
+      "classifications": {
+        "disappeared_before_quote": 5,
+        "evaluated_unprofitable": 1,
+        "incomplete_market_data": 6,
+        "unverifiable": 576
+      },
+      "events_by_kind": {
+        "candidate_dispatched": 32,
+        "candidate_enqueued": 598,
+        "exact_quote_completed": 7,
+        "exact_quote_rejected": 12,
+        "opportunity_expired": 5
+      },
+      "exact_quote_completed_by_hop": {
+        "2": 7
+      },
+      "fee_complete_count": 1,
+      "fee_incomplete_count": 6,
+      "gross_positive_count": 0,
+      "missed_opportunity_reasons": {
+        "insufficient_liquidity": 3,
+        "marginal_spread": 1,
+        "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 7,
+        "price_impact_limit_exceeded": 8,
+        "snapshot_missing_account": 3,
+        "unclassified": 2,
+        "unverifiable": 564
+      },
+      "net_positive_count": 0,
+      "qualified_count": 0,
+      "rejection_counts": {
+        "insufficient_liquidity": 3,
+        "marginal_spread": 1,
+        "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 7,
+        "price_impact_limit_exceeded": 8,
+        "snapshot_missing_account": 3,
+        "unclassified": 2
+      },
+      "stage_latency_max_us": 17469810,
+      "stage_latency_p50_us": 317493,
+      "stage_latency_p95_us": 16045744,
+      "stage_latency_p99_us": 16881498,
+      "total_events": 654,
+      "total_opportunities": 588
+    }
+  },
+  "runB-targeted": {
+    "recorder_summary": {
+      "degraded": false,
+      "dropped_disconnected": 0,
+      "dropped_full": 0,
+      "dropped_total": 0,
+      "enabled": true,
+      "enqueued": 1406,
+      "output_path": "artifacts\\phase19-opportunity-intelligence-20261231\\runB-targeted-opportunity_events.jsonl",
+      "queue_capacity": 16384,
+      "schema_version": "opportunity_event.v1",
+      "write_errors": 0,
+      "written": 1406
+    },
+    "replay_report": {
+      "by_hop_count": {
+        "2": 1141,
+        "3": 41
+      },
+      "classifications": {
+        "disappeared_before_quote": 39,
+        "evaluated_unprofitable": 7,
+        "incomplete_market_data": 12,
+        "unverifiable": 1124
+      },
+      "events_by_kind": {
+        "candidate_dispatched": 111,
+        "candidate_enqueued": 1184,
+        "exact_quote_completed": 19,
+        "exact_quote_rejected": 53,
+        "opportunity_expired": 39
+      },
+      "exact_quote_completed_by_hop": {
+        "2": 19
+      },
+      "fee_complete_count": 7,
+      "fee_incomplete_count": 12,
+      "gross_positive_count": 0,
+      "missed_opportunity_reasons": {
+        "insufficient_bin_array_coverage": 1,
+        "insufficient_liquidity": 7,
+        "marginal_spread": 18,
+        "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 19,
+        "no_initialized_tick_in_range": 1,
+        "price_impact_limit_exceeded": 10,
+        "snapshot_missing_account": 39,
+        "stale_or_incoherent_state": 9,
+        "unclassified": 7,
+        "unverifiable": 1071
+      },
+      "net_positive_count": 0,
+      "qualified_count": 0,
+      "rejection_counts": {
+        "insufficient_bin_array_coverage": 1,
+        "insufficient_liquidity": 7,
+        "marginal_spread": 18,
+        "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 19,
+        "no_initialized_tick_in_range": 1,
+        "price_impact_limit_exceeded": 10,
+        "snapshot_missing_account": 39,
+        "stale_or_incoherent_state": 9,
+        "unclassified": 7
+      },
+      "stage_latency_max_us": 45309594,
+      "stage_latency_p50_us": 1040428,
+      "stage_latency_p95_us": 15410666,
+      "stage_latency_p99_us": 45135702,
+      "total_events": 1406,
+      "total_opportunities": 1182
+    }
+  },
+  "runC-targeted": {
+    "recorder_summary": {
+      "degraded": false,
+      "dropped_disconnected": 0,
+      "dropped_full": 0,
+      "dropped_total": 0,
+      "enabled": true,
+      "enqueued": 905,
+      "output_path": "artifacts\\phase19-opportunity-intelligence-20261231\\runC-targeted-opportunity_events.jsonl",
+      "queue_capacity": 16384,
+      "schema_version": "opportunity_event.v1",
+      "write_errors": 0,
+      "written": 905
+    },
+    "replay_report": {
+      "by_hop_count": {
+        "2": 702,
+        "3": 21
+      },
+      "classifications": {
+        "disappeared_before_quote": 44,
+        "evaluated_unprofitable": 7,
+        "incomplete_market_data": 11,
+        "unverifiable": 661
+      },
+      "events_by_kind": {
+        "candidate_dispatched": 100,
+        "candidate_enqueued": 705,
+        "exact_quote_completed": 18,
+        "exact_quote_rejected": 38,
+        "opportunity_expired": 44
+      },
+      "exact_quote_completed_by_hop": {
+        "2": 18
+      },
+      "fee_complete_count": 7,
+      "fee_incomplete_count": 11,
+      "gross_positive_count": 0,
+      "missed_opportunity_reasons": {
+        "insufficient_liquidity": 6,
+        "marginal_spread": 11,
+        "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 18,
+        "no_initialized_tick_in_range": 1,
+        "price_impact_limit_exceeded": 7,
+        "snapshot_missing_account": 55,
+        "unclassified": 2,
+        "unverifiable": 623
+      },
+      "net_positive_count": 0,
+      "qualified_count": 0,
+      "rejection_counts": {
+        "insufficient_liquidity": 6,
+        "marginal_spread": 11,
+        "no_evaluated_loan_size_has_positive_profit_after_modeled_costs": 18,
+        "no_initialized_tick_in_range": 1,
+        "price_impact_limit_exceeded": 7,
+        "snapshot_missing_account": 55,
+        "unclassified": 2
+      },
+      "stage_latency_max_us": 10397299,
+      "stage_latency_p50_us": 511677,
+      "stage_latency_p95_us": 2216503,
+      "stage_latency_p99_us": 9877507,
+      "total_events": 905,
+      "total_opportunities": 723
+    }
+  }
+}

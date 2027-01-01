@@ -1,0 +1,8 @@
+﻿cargo :    Compiling bot v0.1.0 (C:\Users\azoozz\Projects\SOLANA-HFT\apps\bot)
+At line:1 char:669
++ ... EXITCODE }; cargo build --release -p bot --bin scan_multi 2>&1 | Out- ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (   Compiling bo...A-HFT\apps\bot):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+
+    Finished `release` profile [optimized] target(s) in 4m 23s
